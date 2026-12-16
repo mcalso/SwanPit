@@ -101,15 +101,17 @@ int main(int argc, char** argv) {
 
   MMConfig mm1_cfg{};
   mm1_cfg.account_id = 10;
-  mm1_cfg.base_spread_bps_x100 = 600; // 6 bps primary MM
+  mm1_cfg.base_spread_bps_x100 = 200; // 2.0 bps tight institutional primary MM
+  mm1_cfg.level_step_bps_x100 = 200;  // 2.0 bps ladder step
   mm1_cfg.num_levels = 8;
-  mm1_cfg.base_level_qty = 12'000;    // 12 lots at touch -> ~$1.5M depth per side
+  mm1_cfg.base_level_qty = 6'000;     // 6 lots at touch, grows deeper (~$900k/side)
 
   MMConfig mm2_cfg{};
   mm2_cfg.account_id = 11;
-  mm2_cfg.base_spread_bps_x100 = 1000; // 10 bps secondary deeper MM
+  mm2_cfg.base_spread_bps_x100 = 450; // 4.5 bps secondary deeper MM
+  mm2_cfg.level_step_bps_x100 = 300;
   mm2_cfg.num_levels = 6;
-  mm2_cfg.base_level_qty = 8'000;
+  mm2_cfg.base_level_qty = 5'000;
   mm2_cfg.toxicity_threshold_ppm = 500'000; // slightly faster defense
 
   MarketMakerBot mm1(mm1_cfg);

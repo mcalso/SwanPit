@@ -41,8 +41,8 @@ struct HawkesConfig {
   double base_rate_hz = 6.0;       // mu: baseline orders/sec in neutral regime
   double excitation_alpha = 2.5;   // self-excitation jump per trade
   double decay_beta = 4.0;         // exponential decay rate (1/sec)
-  QtyLot min_order_qty = 500;      // 0.500 contracts
-  QtyLot max_order_qty = 4'000;    // 4.000 contracts
+  QtyLot min_order_qty = 800;      // 0.800 contracts
+  QtyLot max_order_qty = 7'500;    // 7.500 contracts (sweeps touch organically in calm bursts)
   uint64_t rng_seed = 0x5357414E4841574BULL;
 };
 
@@ -92,9 +92,17 @@ public:
     // Self-excite on own arrival
     excitation_r_ = std::min(25.0, excitation_r_ + 1.0);
 
-    // Sentiment skews buy probability linearly from 0.50 (neutral) to 0.15 (-1.0) or 0.85 (+1.0)
-    const double buy_prob = std::clamp(0.50 + 0.35 * sentiment_, 0.15, 0.85);
-    const Side side = (rng_.uniform01() < buy_prob) ? Side::Buy : Side::Sell;
+    // Realistic signed order-flow persistence (Lillo-Farmer child-order splitting):
+    // Short-lived micro-waves drift organically instead of alternating 50/50 bid-ask ping-pong.
+    if (rng_.uniform01() < std::min(0.35, dt_sec * 0.45)) {
+      micro_wave_ = (rng_.uniform01() * 2.0 - 1.0) * 0.24; // subtle +-24% temporary order-flow wave
+    }
+
+    // Sentiment skews buy probability from 0.50 (neutral) to 0.15 (-1.0) or 0.85 (+1.0)
+    const double base_buy_prob = std::clamp(0.50 + 0.35 * sentiment_, 0.15, 0.85);
+    const double eff_buy_prob =
+        (std::abs(sentiment_) > 0.4) ? base_buy_prob : std::clamp(base_buy_prob + micro_wave_, 0.20, 0.80);
+    const Side side = (rng_.uniform01() < eff_buy_prob) ? Side::Buy : Side::Sell;
 
     // Power-law / heavy-tailed order sizing (mostly small retail, occasional medium burst)
     const double u = rng_.uniform01();
@@ -136,6 +144,7 @@ private:
   double sentiment_ = 0.0;
   double panic_intensity_ = 0.0;
   double excitation_r_ = 0.0;
+  double micro_wave_ = 0.0;
   SimTimeNs last_ts_ns_ = 0;
   ClientOrderId next_coid_ = 200'000;
 };

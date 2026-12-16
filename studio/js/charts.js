@@ -1,23 +1,26 @@
 /**
  * SwanPit Studio High-DPI Canvas Renderers
- *  1. KlineChart: Endogenous OHLCV candlesticks + volume + mark-price trace + Shock/Liq/Guardrail markers
- *  2. DepthHeatmapChart: Scrolling L2 liquidity depth intensity heatmap (visualizes liquidity evaporation)
+ *  1. KlineChart: Endogenous OHLCV candlesticks with clean timeframe re-bucketing,
+ *     volume histogram, continuous mark-price overlay, and Wire/Liq/Guardrail markers.
+ *  2. DepthHeatmapChart: Scrolling L2 liquidity depth intensity heatmap.
  */
 
 export class KlineChart {
   constructor(canvas) {
     this.canvas = canvas;
     this.ctx = canvas.getContext("2d");
-    this.tfSec = 0.5;
-    this.candles = [];
-    this.markPoints = [];
-    this.markers = []; // { bucket, kind: 'shock'|'liquidation'|'guardrail', price, label }
-    this.maxCandles = 140;
-    this.lastPrice = 10000;
-    this._dirty = true;
+    this.tfSec = 1;
+    this.maxCandles = 120;
+    this.maxRawTrades = 6000;
+    this.maxRawMarks = 3000;
+    this.reset();
   }
 
   reset() {
+    this.baseTsNs = null;
+    this.rawTrades = [];
+    this.rawMarks = [];
+    this.rawMarkers = [];
     this.candles = [];
     this.markPoints = [];
     this.markers = [];
@@ -26,27 +29,56 @@ export class KlineChart {
   }
 
   setTimeframe(tfSec) {
-    this.tfSec = tfSec;
+    const next = Number(tfSec) || 1;
+    if (next === this.tfSec) return;
+    this.tfSec = next;
+    this._rebuildFromRaw();
+  }
+
+  _relBucket(simTsNs) {
+    if (this.baseTsNs === null) this.baseTsNs = simTsNs || 0;
+    const rel = Math.max(0, (simTsNs || 0) - this.baseTsNs);
+    return Math.floor(rel / (this.tfSec * 1e9));
+  }
+
+  _rebuildFromRaw() {
+    this.candles = [];
+    this.markPoints = [];
+    this.markers = [];
+
+    for (const t of this.rawTrades) {
+      this._applyTradeToCandles(t);
+    }
+    for (const m of this.rawMarks) {
+      this._applyMarkToPoints(m.sim_ts_ns, m.price);
+    }
+    for (const mk of this.rawMarkers) {
+      this.markers.push({
+        bucket: this._relBucket(mk.sim_ts_ns),
+        kind: mk.kind,
+        price: mk.price,
+        label: mk.label,
+      });
+    }
     this._dirty = true;
   }
 
-  _bucketOf(simTsNs) {
-    return Math.floor(simTsNs / (this.tfSec * 1e9));
-  }
-
-  onTrade(trade) {
+  _applyTradeToCandles(trade) {
     const px = Number(trade.price);
     const qty = Number(trade.qty);
     if (!Number.isFinite(px) || px <= 0) return;
     this.lastPrice = px;
-    const b = this._bucketOf(trade.sim_ts_ns || 0);
+    const b = this._relBucket(trade.sim_ts_ns);
+
     let last = this.candles[this.candles.length - 1];
     if (!last || last.bucket < b) {
+      // Standard exchange OHLC continuity: open connects smoothly from prior close
+      const openPx = last ? last.close : px;
       last = {
         bucket: b,
-        open: px,
-        high: px,
-        low: px,
+        open: openPx,
+        high: Math.max(openPx, px),
+        low: Math.min(openPx, px),
         close: px,
         vol: qty,
         buyVol: trade.side === "buy" ? qty : 0,
@@ -55,20 +87,18 @@ export class KlineChart {
       if (this.candles.length > this.maxCandles) {
         this.candles.shift();
       }
-    } else {
+    } else if (last.bucket === b) {
       if (px > last.high) last.high = px;
       if (px < last.low) last.low = px;
       last.close = px;
       last.vol += qty;
       if (trade.side === "buy") last.buyVol += qty;
     }
-    this._dirty = true;
   }
 
-  onMarkPrice(simTsNs, markPrice) {
+  _applyMarkToPoints(simTsNs, markPrice) {
     if (!Number.isFinite(markPrice) || markPrice <= 0) return;
-    const b = this._bucketOf(simTsNs || 0);
-    // Ensure flat candle exists even before first trade in quiet stretches
+    const b = this._relBucket(simTsNs);
     if (this.candles.length === 0) {
       this.candles.push({
         bucket: b,
@@ -83,17 +113,49 @@ export class KlineChart {
     const lastPt = this.markPoints[this.markPoints.length - 1];
     if (lastPt && lastPt.bucket === b) {
       lastPt.price = markPrice;
-    } else {
+    } else if (!lastPt || lastPt.bucket < b) {
       this.markPoints.push({ bucket: b, price: markPrice });
       if (this.markPoints.length > this.maxCandles) this.markPoints.shift();
     }
+  }
+
+  onTrade(trade) {
+    const px = Number(trade.price);
+    if (!Number.isFinite(px) || px <= 0) return;
+    if (this.baseTsNs === null && trade.sim_ts_ns) this.baseTsNs = trade.sim_ts_ns;
+    const rec = {
+      sim_ts_ns: trade.sim_ts_ns || 0,
+      price: px,
+      qty: Number(trade.qty) || 0,
+      side: trade.side,
+    };
+    this.rawTrades.push(rec);
+    if (this.rawTrades.length > this.maxRawTrades) this.rawTrades.shift();
+    this._applyTradeToCandles(rec);
+    this._dirty = true;
+  }
+
+  onMarkPrice(simTsNs, markPrice) {
+    const px = Number(markPrice);
+    if (!Number.isFinite(px) || px <= 0) return;
+    if (this.baseTsNs === null && simTsNs) this.baseTsNs = simTsNs;
+    const ts = simTsNs || 0;
+    const prev = this.rawMarks[this.rawMarks.length - 1];
+    if (!prev || ts - prev.sim_ts_ns >= 200e6 || Math.abs(px - prev.price) >= 0.05) {
+      this.rawMarks.push({ sim_ts_ns: ts, price: px });
+      if (this.rawMarks.length > this.maxRawMarks) this.rawMarks.shift();
+    }
+    this._applyMarkToPoints(ts, px);
     this._dirty = true;
   }
 
   addMarker(simTsNs, kind, price, label = "") {
-    const b = this._bucketOf(simTsNs || 0);
-    this.markers.push({ bucket: b, kind, price: price || this.lastPrice, label });
-    if (this.markers.length > 80) this.markers.shift();
+    const ts = simTsNs || 0;
+    const px = price || this.lastPrice;
+    this.rawMarkers.push({ sim_ts_ns: ts, kind, price: px, label });
+    if (this.rawMarkers.length > 100) this.rawMarkers.shift();
+    this.markers.push({ bucket: this._relBucket(ts), kind, price: px, label });
+    if (this.markers.length > 100) this.markers.shift();
     this._dirty = true;
   }
 
@@ -123,11 +185,11 @@ export class KlineChart {
     ctx.fillStyle = "#060a10";
     ctx.fillRect(0, 0, W, H);
 
-    const padR = 68;
+    const padR = 66;
     const padT = 12;
-    const padB = 22;
+    const padB = 20;
     const plotW = Math.max(40, W - padR);
-    const volH = Math.max(28, (H - padT - padB) * 0.2);
+    const volH = Math.max(26, (H - padT - padB) * 0.2);
     const priceH = Math.max(40, H - padT - padB - volH - 6);
 
     const candles = this.candles;
@@ -140,7 +202,7 @@ export class KlineChart {
       return;
     }
 
-    // Price domain with breathing room
+    // Price domain with minimum sensible zoom span so tight bid-ask noise doesn't look stretched
     let minP = Infinity;
     let maxP = -Infinity;
     let maxVol = 1e-6;
@@ -149,13 +211,22 @@ export class KlineChart {
       if (c.high > maxP) maxP = c.high;
       if (c.vol > maxVol) maxVol = c.vol;
     }
+    const minBucket = candles[0].bucket;
     for (const mp of this.markPoints) {
+      if (mp.bucket < minBucket) continue;
       if (mp.price < minP) minP = mp.price;
       if (mp.price > maxP) maxP = mp.price;
     }
-    const span = Math.max(maxP - minP, Math.max(2.0, minP * 0.0012));
-    minP -= span * 0.12;
-    maxP += span * 0.12;
+    const midDomain = (minP + maxP) * 0.5;
+    const rawSpan = maxP - minP;
+    const minSpan = Math.max(15.0, midDomain * 0.002); // >= $20 minimum vertical span at $10k
+    if (rawSpan < minSpan) {
+      minP = midDomain - minSpan * 0.5;
+      maxP = midDomain + minSpan * 0.5;
+    } else {
+      minP -= rawSpan * 0.12;
+      maxP += rawSpan * 0.12;
+    }
 
     const yOf = (p) => padT + ((maxP - p) / (maxP - minP)) * priceH;
 
@@ -172,7 +243,7 @@ export class KlineChart {
       ctx.moveTo(0, Math.round(y) + 0.5);
       ctx.lineTo(plotW, Math.round(y) + 0.5);
       ctx.stroke();
-      ctx.fillText(`$${p.toFixed(1)}`, plotW + 6, y + 3);
+      ctx.fillText(`$${p.toFixed(1)}`, plotW + 5, y + 3);
     }
 
     // Volume separator line
@@ -183,8 +254,8 @@ export class KlineChart {
     ctx.lineTo(W, volTop);
     ctx.stroke();
 
-    const slotW = Math.max(5, Math.min(26, (plotW - 24) / Math.max(16, candles.length)));
-    const candleW = Math.max(3, Math.floor(slotW * 0.64));
+    const slotW = Math.max(5, Math.min(20, (plotW - 20) / Math.max(20, candles.length)));
+    const candleW = Math.max(3, Math.floor(slotW * 0.62));
     const startX = Math.max(8, plotW - candles.length * slotW - 8);
 
     const bucketToX = new Map();
@@ -222,7 +293,7 @@ export class KlineChart {
       }
     }
 
-    // Mark Price overlay trace
+    // Monotonic Mark Price overlay trace (strictly sorted by bucket!)
     if (this.markPoints.length > 1) {
       ctx.strokeStyle = "#38bdf8";
       ctx.lineWidth = 1.4;
@@ -297,9 +368,9 @@ export class KlineChart {
     ctx.fillRect(plotW + 2, yNow - 8, padR - 4, 16);
     ctx.fillStyle = "#041014";
     ctx.font = "bold 10px JetBrains Mono, monospace";
-    ctx.fillText(lastC.close.toFixed(1), plotW + 6, yNow + 3);
+    ctx.fillText(lastC.close.toFixed(1), plotW + 5, yNow + 3);
 
-    // Bottom sim time ticks
+    // Bottom relative sim-time ticks
     ctx.fillStyle = "#64748b";
     ctx.font = "9px JetBrains Mono, monospace";
     const stepIdx = Math.max(1, Math.floor(candles.length / 6));
@@ -307,7 +378,7 @@ export class KlineChart {
       const c = candles[i];
       const cx = startX + i * slotW;
       const secs = (c.bucket * this.tfSec).toFixed(this.tfSec < 1 ? 1 : 0);
-      ctx.fillText(`${secs}s`, cx, H - 6);
+      ctx.fillText(`${secs}s`, cx, H - 5);
     }
 
     ctx.restore();
@@ -375,7 +446,7 @@ export class DepthHeatmapChart {
       return;
     }
 
-    const padR = 68;
+    const padR = 66;
     const plotW = Math.max(40, W - padR);
 
     let minP = Infinity;
@@ -393,33 +464,34 @@ export class DepthHeatmapChart {
         if (q > maxQty) maxQty = q;
       }
     }
-    const span = Math.max(maxP - minP, Math.max(5.0, minP * 0.002));
-    minP -= span * 0.08;
-    maxP += span * 0.08;
+    const span = Math.max(maxP - minP, Math.max(20.0, minP * 0.0025));
+    const center = (minP + maxP) * 0.5;
+    minP = center - span * 0.56;
+    maxP = center + span * 0.56;
 
     const yOf = (p) => 4 + ((maxP - p) / (maxP - minP)) * (H - 8);
     const colW = plotW / this.maxCols;
     const startIdx = this.maxCols - cols.length;
-    const cellH = Math.max(2.5, (H - 8) / 24);
+    const cellH = Math.max(2.0, (H - 8) / 28);
 
     for (let i = 0; i < cols.length; i++) {
       const col = cols[i];
       const x = (startIdx + i) * colW;
       for (const [p, q] of col.bids) {
-        const intensity = Math.min(0.92, Math.sqrt(q / maxQty) * 0.9);
+        const intensity = Math.min(0.68, Math.sqrt(q / maxQty) * 0.65);
         ctx.fillStyle = `rgba(16, 185, 129, ${intensity.toFixed(3)})`;
         ctx.fillRect(x, yOf(p) - cellH * 0.5, colW + 0.6, cellH);
       }
       for (const [p, q] of col.asks) {
-        const intensity = Math.min(0.92, Math.sqrt(q / maxQty) * 0.9);
+        const intensity = Math.min(0.68, Math.sqrt(q / maxQty) * 0.65);
         ctx.fillStyle = `rgba(244, 63, 94, ${intensity.toFixed(3)})`;
         ctx.fillRect(x, yOf(p) - cellH * 0.5, colW + 0.6, cellH);
       }
     }
 
     // Mid-price trace over heatmap
-    ctx.strokeStyle = "rgba(226, 232, 240, 0.85)";
-    ctx.lineWidth = 1.2;
+    ctx.strokeStyle = "rgba(226, 232, 240, 0.9)";
+    ctx.lineWidth = 1.3;
     ctx.beginPath();
     for (let i = 0; i < cols.length; i++) {
       const x = (startIdx + i + 0.5) * colW;
@@ -432,9 +504,9 @@ export class DepthHeatmapChart {
     // Right price labels
     ctx.fillStyle = "#7e8fa8";
     ctx.font = "9.5px JetBrains Mono, monospace";
-    ctx.fillText(`$${maxP.toFixed(0)}`, plotW + 6, 12);
-    ctx.fillText(`$${((maxP + minP) / 2).toFixed(0)}`, plotW + 6, H / 2 + 3);
-    ctx.fillText(`$${minP.toFixed(0)}`, plotW + 6, H - 5);
+    ctx.fillText(`$${maxP.toFixed(0)}`, plotW + 5, 12);
+    ctx.fillText(`$${((maxP + minP) / 2).toFixed(0)}`, plotW + 5, H / 2 + 3);
+    ctx.fillText(`$${minP.toFixed(0)}`, plotW + 5, H - 5);
 
     ctx.restore();
     this._dirty = false;
