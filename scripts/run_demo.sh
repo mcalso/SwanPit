@@ -67,15 +67,22 @@ fi
 UDS_PATH="/tmp/swanpit/exchange.sock"
 SHM_NAME="/swanpit_md_ring"
 PIDS=()
+CLEANED_UP=0
 
 cleanup() {
+  if [[ "$CLEANED_UP" -eq 1 ]]; then
+    return
+  fi
+  CLEANED_UP=1
   echo ""
   echo ">>> Shutting down SwanPit processes cleanly..."
-  for pid in "${PIDS[@]:-}"; do
-    if kill -0 "$pid" 2>/dev/null; then
-      kill -INT "$pid" 2>/dev/null || true
-    fi
-  done
+  if [[ ${#PIDS[@]} -gt 0 ]]; then
+    for pid in "${PIDS[@]}"; do
+      if [[ -n "$pid" ]] && kill -0 "$pid" 2>/dev/null; then
+        kill -INT "$pid" 2>/dev/null || true
+      fi
+    done
+  fi
   wait 2>/dev/null || true
   echo ">>> Done."
 }
@@ -105,6 +112,7 @@ echo "  Provider: ${PROVIDER} | Clock: ${CLOCK}"
 echo "  Press Ctrl+C to stop all processes cleanly."
 echo "=================================================================="
 "$PYTHON_BIN" -m swarm "${SWARM_ARGS[@]}" &
-PIDS+=($!)
+SWARM_PID=$!
+PIDS+=("$SWARM_PID")
 
-wait "${PIDS[-1]}"
+wait "$SWARM_PID"
