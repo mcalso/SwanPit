@@ -251,6 +251,7 @@ private:
       }
       if (now_wall - last_tel_wall >= kTelIntervalNs) {
         sequencer_.emit_telemetry(0, 0);
+        sequencer_.emit_all_registered_account_states();
         last_tel_wall = now_wall;
       }
 

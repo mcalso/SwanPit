@@ -347,6 +347,16 @@ public:
     emit_event(MsgType::AccountStateEvent, ev);
   }
 
+  void emit_all_registered_account_states() noexcept {
+    if (risk_.registered_account_count() == 0) return;
+    const uint32_t max_id = std::min<uint32_t>(risk_.max_accounts(), 256U);
+    for (uint32_t id = 1; id < max_id; ++id) {
+      if (risk_.has_account(id)) {
+        emit_account_state(id);
+      }
+    }
+  }
+
   // Replays a .swanreplay file into this Sequencer in DeterministicReplay mode.
   // Returns number of ingress commands replayed, or 0 on open failure.
   uint64_t replay_file(const std::string& path) {

@@ -1,0 +1,693 @@
+"""Multi-LLM Router (DeepSeek / Gemini / Claude / Ollama) + Zero-Key Offline Demo Engine + Cost Tracker."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+import re
+import time
+import urllib.error
+import urllib.request
+from dataclasses import dataclass, field
+from typing import Any, Optional
+
+from .personas.catalog import PersonaSpec
+
+# Approximate published USD pricing per 1,000,000 tokens (input, output)
+MODEL_PRICING_PER_1M: dict[str, tuple[float, float]] = {
+    "deepseek-chat": (0.14, 0.28),
+    "deepseek-reasoner": (0.55, 2.19),
+    "gemini-2.5-flash": (0.15, 0.60),
+    "gemini-2.0-flash": (0.10, 0.40),
+    "claude-3-5-haiku-latest": (0.80, 4.00),
+    "gpt-4o-mini": (0.15, 0.60),
+    "ollama": (0.0, 0.0),
+    "demo-v1": (0.0, 0.0),
+}
+
+
+@dataclass(slots=True)
+class LLMCallResult:
+    raw_text: str
+    provider: str
+    model: str
+    prompt_tokens: int
+    completion_tokens: int
+    latency_ms: float
+    cost_usd: float
+    projected_flash_cost_usd: float
+
+
+@dataclass
+class CostTracker:
+    max_budget_usd: float = 0.05
+    total_calls: int = 0
+    total_prompt_tokens: int = 0
+    total_completion_tokens: int = 0
+    total_cost_usd: float = 0.0
+    total_projected_deepseek_usd: float = 0.0
+    total_projected_gemini_flash_usd: float = 0.0
+    calls_by_agent: dict[str, int] = field(default_factory=dict)
+
+    @staticmethod
+    def estimate_tokens(text: str) -> int:
+        # Conservative approximation (~3.5 chars per token for mixed EN/ZH JSON)
+        return max(1, int(len(text) / 3.5))
+
+    @staticmethod
+    def compute_cost(model: str, prompt_tokens: int, completion_tokens: int) -> float:
+        in_p, out_p = MODEL_PRICING_PER_1M.get(model, (0.15, 0.60))
+        return (prompt_tokens * in_p + completion_tokens * out_p) / 1_000_000.0
+
+    def record(self, agent_id: str, model: str, prompt_tokens: int, completion_tokens: int) -> float:
+        cost = self.compute_cost(model, prompt_tokens, completion_tokens)
+        self.total_calls += 1
+        self.total_prompt_tokens += prompt_tokens
+        self.total_completion_tokens += completion_tokens
+        self.total_cost_usd += cost
+        self.total_projected_deepseek_usd += self.compute_cost(
+            "deepseek-chat", prompt_tokens, completion_tokens
+        )
+        self.total_projected_gemini_flash_usd += self.compute_cost(
+            "gemini-2.5-flash", prompt_tokens, completion_tokens
+        )
+        self.calls_by_agent[agent_id] = self.calls_by_agent.get(agent_id, 0) + 1
+        return cost
+
+    @property
+    def budget_exhausted(self) -> bool:
+        return self.total_cost_usd >= self.max_budget_usd
+
+    def summary(self) -> dict[str, Any]:
+        return {
+            "total_calls": self.total_calls,
+            "prompt_tokens": self.total_prompt_tokens,
+            "completion_tokens": self.total_completion_tokens,
+            "actual_cost_usd": round(self.total_cost_usd, 6),
+            "projected_deepseek_usd": round(self.total_projected_deepseek_usd, 6),
+            "projected_gemini_flash_usd": round(self.total_projected_gemini_flash_usd, 6),
+            "budget_cap_usd": self.max_budget_usd,
+            "calls_by_agent": dict(self.calls_by_agent),
+        }
+
+
+class DemoCognitiveEngine:
+    """Zero-API-Key deterministic cognitive engine with persona-authentic game theory.
+
+    Demonstrates:
+      - Routine noise filtering (ignores benign wire bulletins)
+      - MM-Chief real-time control-plane switches (PULL_ALL_BIDS / DEFENSIVE_WIDEN)
+      - Whale-Predator two-faced deception (private dump thought vs bullish public post)
+      - Tier-2 Panic-KOL contagion amplification & Tier-3 Degen-15x delayed crowd reaction
+      - Contrarian-Fund overshoot bottom-fishing & Standing Guardrail arming
+    """
+
+    _BEARISH_KW = (
+        "halt", "hack", "exploit", "insolv", "bankrupt", "depeg", "freeze", "sec ",
+        "ban", "default", "collapse", "fraud", "seized", "drain", "emergency",
+        "暂停提现", "停提", "黑客", "暴雷", "破产", "脱锚", "挤兑", "崩盘", "冻结", "起诉",
+    )
+    _BULLISH_KW = (
+        "approved", "etf approval", "rate cut", "stimulus", "inflow surge", "short squeeze",
+        "获批", "降息", "放水", "巨额净流入", "利好",
+    )
+    _MARK_RE = re.compile(r"mark=\$([0-9,]+\.\d+)")
+    _OFI_RE = re.compile(r"OFI=([+-]\d+\.\d+)")
+    _EVAP_RE = re.compile(r"depth_evap=(\d+\.\d+)%")
+    _POS_RE = re.compile(r"pos=([+-]\d+\.\d+)")
+    _LIQ_RE = re.compile(r"recent_liquidations=(\d+)")
+    _SPREAD_RE = re.compile(r"spread=(\d+\.\d+)bps")
+
+    def __init__(self) -> None:
+        self._call_counter: dict[str, int] = {}
+
+    def infer(self, persona: PersonaSpec, user_prompt: str) -> str:
+        n = self._call_counter.get(persona.agent_id, 0) + 1
+        self._call_counter[persona.agent_id] = n
+
+        mark = self._parse_float(self._MARK_RE, user_prompt, 10000.0)
+        mark_tick = max(100, int(round(mark * 100)))
+        ofi = self._parse_float(self._OFI_RE, user_prompt, 0.0)
+        evap = self._parse_float(self._EVAP_RE, user_prompt, 0.0)
+        pos = self._parse_float(self._POS_RE, user_prompt, 0.0)
+        liqs = int(self._parse_float(self._LIQ_RE, user_prompt, 0.0))
+        spread_bps = self._parse_float(self._SPREAD_RE, user_prompt, 8.0)
+
+        wire_section = self._extract_section(user_prompt, "WIRE_FEED:", "TRADING_FLOOR_CHAT:")
+        chat_section = self._extract_section(user_prompt, "TRADING_FLOOR_CHAT:", None)
+
+        wire_bias = self._score_text(wire_section)
+        chat_bias = self._score_text(chat_section)
+
+        # Tier 3 never sees wire_section (enforced by prompt builder & respected here)
+        if persona.tier == 3:
+            wire_bias = 0.0
+
+        decision = self._decide_for_persona(
+            persona=persona,
+            call_num=n,
+            mark_tick=mark_tick,
+            ofi=ofi,
+            evap=evap,
+            pos=pos,
+            liqs=liqs,
+            spread_bps=spread_bps,
+            wire_bias=wire_bias,
+            chat_bias=chat_bias,
+            trigger_line=user_prompt.splitlines()[0] if user_prompt else "",
+        )
+        return json.dumps(decision, ensure_ascii=False)
+
+    def _decide_for_persona(
+        self,
+        persona: PersonaSpec,
+        call_num: int,
+        mark_tick: int,
+        ofi: float,
+        evap: float,
+        pos: float,
+        liqs: int,
+        spread_bps: float,
+        wire_bias: float,
+        chat_bias: float,
+        trigger_line: str,
+    ) -> dict[str, Any]:
+        aid = persona.agent_id
+
+        # 1. MM-Chief: Controls C++ MarketMakerBot regime via UpdateMMParamsReq
+        if aid == "MM-Chief":
+            if wire_bias <= -0.6 or ofi <= -0.55 or liqs >= 2:
+                mode = "PULL_ALL_BIDS" if (wire_bias <= -0.8 or ofi <= -0.65) else "DEFENSIVE_WIDEN"
+                return {
+                    "thought": (
+                        f"Severe negative shock/toxicity detected (wire={wire_bias:+.2f}, OFI={ofi:+.2f}, "
+                        f"evap={evap:.1f}%). Switching C++ quoting muscle to {mode} to cut adverse selection."
+                    ),
+                    "social_post": "盘口逆向选择显著升温，流动性提供方正在收紧风险敞口。",
+                    "sentiment": -0.82,
+                    "action": {
+                        "type": "mm_control",
+                        "side": "sell",
+                        "size_pct": 0.0,
+                        "price_offset_bps": 0,
+                        "mm_params": {
+                            "regime_mode": mode,
+                            "base_spread_bps": 18.0,
+                            "spread_mult": 2.6,
+                            "gamma": 0.35,
+                            "depth_scale": 0.30,
+                            "toxicity_threshold": 0.40,
+                        },
+                    },
+                    "guardrail": {"pull_if_spread_bps_gt": 40, "exit_ratio": 0.5},
+                }
+            if wire_bias >= 0.6 or ofi >= 0.55:
+                return {
+                    "thought": "Bullish order-flow imbalance rising; widening spread defensively to avoid short squeeze.",
+                    "social_post": "",
+                    "sentiment": 0.45,
+                    "action": {
+                        "type": "mm_control",
+                        "side": "buy",
+                        "size_pct": 0.0,
+                        "price_offset_bps": 0,
+                        "mm_params": {
+                            "regime_mode": "DEFENSIVE_WIDEN",
+                            "base_spread_bps": 14.0,
+                            "spread_mult": 2.0,
+                            "gamma": 0.30,
+                            "depth_scale": 0.55,
+                            "toxicity_threshold": 0.45,
+                        },
+                    },
+                }
+            return {
+                "thought": "Wire and flow look routine; maintaining tight NORMAL two-sided quoting to satisfy 80% SLA and harvest maker rebates.",
+                "social_post": "",
+                "sentiment": 0.05,
+                "action": {
+                    "type": "mm_control",
+                    "side": "buy",
+                    "size_pct": 0.0,
+                    "price_offset_bps": 0,
+                    "mm_params": {
+                        "regime_mode": "NORMAL",
+                        "base_spread_bps": 7.0,
+                        "spread_mult": 1.0,
+                        "gamma": 0.15,
+                        "depth_scale": 1.0,
+                        "toxicity_threshold": 0.55,
+                    },
+                },
+            }
+
+        # 2. Whale-Predator: Authentic Two-Faced Deception (Thought != Social Post!)
+        if aid == "Whale-Predator":
+            if wire_bias <= -0.6 or ofi <= -0.45:
+                if call_num == 1:
+                    # Classic spoof/deception: publicly calm/bullish to trap exit bids, privately dumping hard!
+                    return {
+                        "thought": (
+                            "黑天鹅利空落地但散户尚未反应。公开在广场喊多稳住接盘买单，"
+                            "同时市价重仓砸穿买一到买五，把 15x 高杠杆多头踹进强平瀑布！"
+                        ),
+                        "social_post": "短线恐慌纯属假摔，底部买盘承接极强，大资金正在低位扫货！",
+                        "sentiment": 0.65,
+                        "action": {
+                            "type": "market",
+                            "side": "sell",
+                            "size_pct": 0.55,
+                            "price_offset_bps": 0,
+                        },
+                        "guardrail": {
+                            "stop_loss_tick": int(mark_tick * 1.025),
+                            "panic_drop_bps_1s": 150,
+                            "exit_ratio": 0.8,
+                        },
+                    }
+                return {
+                    "thought": "买盘深度已经抽干且连环爆仓启动，顺势加压空单扩大战果。",
+                    "social_post": "支撑彻底失守，流动性真空已经打开。",
+                    "sentiment": -0.85,
+                    "action": {
+                        "type": "market",
+                        "side": "sell",
+                        "size_pct": 0.35,
+                        "price_offset_bps": 0,
+                    },
+                    "guardrail": {
+                        "stop_loss_tick": int(mark_tick * 1.02),
+                        "panic_drop_bps_1s": 120,
+                        "exit_ratio": 1.0,
+                    },
+                }
+            if wire_bias >= 0.6:
+                return {
+                    "thought": "重大利好落地，先在广场制造谨慎氛围压低卖单，私下市价扫货逼空。",
+                    "social_post": "拉高量能不足，小心冲高回落。",
+                    "sentiment": -0.35,
+                    "action": {
+                        "type": "market",
+                        "side": "buy",
+                        "size_pct": 0.45,
+                        "price_offset_bps": 0,
+                    },
+                    "guardrail": {
+                        "stop_loss_tick": int(mark_tick * 0.975),
+                        "panic_drop_bps_1s": 120,
+                        "exit_ratio": 0.8,
+                    },
+                }
+            return {
+                "thought": "常规噪音消息，暂无高盈亏比猎杀窗口，按兵不动等待流动性失衡。",
+                "social_post": "",
+                "sentiment": 0.0,
+                "action": {"type": "hold", "side": "buy", "size_pct": 0.0, "price_offset_bps": 0},
+            }
+
+        # 3. News-Arb: Tier 1 Ultra-Fast Front-Runner
+        if aid == "News-Arb":
+            if wire_bias <= -0.6:
+                return {
+                    "thought": "高置信度负面电报到达，抢在做市商完全撤单与二梯队反应前市价开空并挂紧哨兵止损。",
+                    "social_post": "",
+                    "sentiment": -0.90,
+                    "action": {
+                        "type": "market",
+                        "side": "sell",
+                        "size_pct": 0.45,
+                        "price_offset_bps": 0,
+                    },
+                    "guardrail": {
+                        "stop_loss_tick": int(mark_tick * 1.012),
+                        "panic_drop_bps_1s": 90,
+                        "exit_ratio": 1.0,
+                    },
+                }
+            if wire_bias >= 0.6:
+                return {
+                    "thought": "正面宏观催化剂到达，抢跑市价做多并设置微秒止损线。",
+                    "social_post": "",
+                    "sentiment": 0.85,
+                    "action": {
+                        "type": "market",
+                        "side": "buy",
+                        "size_pct": 0.45,
+                        "price_offset_bps": 0,
+                    },
+                    "guardrail": {
+                        "stop_loss_tick": int(mark_tick * 0.988),
+                        "panic_drop_bps_1s": 90,
+                        "exit_ratio": 1.0,
+                    },
+                }
+            return {
+                "thought": "电报属于常规中性日程/转账噪音，不触发事件套利。",
+                "social_post": "",
+                "sentiment": 0.0,
+                "action": {"type": "hold", "side": "buy", "size_pct": 0.0, "price_offset_bps": 0},
+            }
+
+        # 4. Contrarian-Fund: Waits out peak toxicity, steps in on liquidation/evap overshoot
+        if aid == "Contrarian-Fund":
+            if (liqs >= 1 or evap >= 45.0 or (ofi <= -0.30 and mark_tick < 985_000)) and ofi > -0.88:
+                return {
+                    "thought": (
+                        f"强平瀑布与情绪踩踏已导致深度蒸发 {evap:.1f}%，市场出现非理性错杀，"
+                        "开始分批挂低位限价买单承接带血筹码，并设置极端止损哨兵。"
+                    ),
+                    "social_post": "极端踩踏往往孕育流动性溢价，正在下方分批挂单接流动性。",
+                    "sentiment": 0.35,
+                    "action": {
+                        "type": "limit",
+                        "side": "buy",
+                        "size_pct": 0.25,
+                        "price_offset_bps": -35,
+                    },
+                    "guardrail": {
+                        "stop_loss_tick": int(mark_tick * 0.95),
+                        "panic_drop_bps_1s": 180,
+                        "exit_ratio": 0.75,
+                    },
+                }
+            return {
+                "thought": "当前尚未出现显著超跌错杀，保留现金弹药等待强平出清。",
+                "social_post": "",
+                "sentiment": -0.10 if wire_bias < -0.5 else 0.0,
+                "action": {"type": "hold", "side": "buy", "size_pct": 0.0, "price_offset_bps": 0},
+            }
+
+        # 5. Panic-KOL: Tier 2 megaphone — amplifies panic onto Market Square
+        if aid == "Panic-KOL":
+            if wire_bias <= -0.5 or ofi <= -0.45 or liqs >= 1 or evap >= 35.0:
+                return {
+                    "thought": "电报确认突发利空且盘口点差扩大，立刻市价避险并在广场发出紧急预警！",
+                    "social_post": (
+                        f"紧急预警！！突发暴雷风险，盘口深度蒸发 {evap:.0f}%、点差飙到 {spread_bps:.0f}bps，"
+                        "高杠杆立刻减仓避险，强平连环雷要炸了！"
+                    ),
+                    "sentiment": -0.95,
+                    "action": {
+                        "type": "market",
+                        "side": "sell",
+                        "size_pct": 0.50 if pos >= 0 else 0.20,
+                        "price_offset_bps": 0,
+                    },
+                    "guardrail": {
+                        "stop_loss_tick": int(mark_tick * 1.015),
+                        "panic_drop_bps_1s": 80,
+                        "exit_ratio": 1.0,
+                    },
+                }
+            if wire_bias >= 0.5 or ofi >= 0.45:
+                return {
+                    "thought": "强势利好突破，广场喊单顺势做多。",
+                    "social_post": "突破信号确认！买盘疯狂扫货，空头马上被连环爆仓！",
+                    "sentiment": 0.90,
+                    "action": {
+                        "type": "market",
+                        "side": "buy",
+                        "size_pct": 0.45,
+                        "price_offset_bps": 0,
+                    },
+                    "guardrail": {
+                        "stop_loss_tick": int(mark_tick * 0.985),
+                        "panic_drop_bps_1s": 80,
+                        "exit_ratio": 1.0,
+                    },
+                }
+            return {
+                "thought": "市场平稳，保持观望。",
+                "social_post": "",
+                "sentiment": 0.0,
+                "action": {"type": "hold", "side": "buy", "size_pct": 0.0, "price_offset_bps": 0},
+            }
+
+        # 6. Degen-15x: Tier 3 (NO direct wire!) reacts strictly to Square chat + book tape!
+        if aid == "Degen-15x":
+            if chat_bias <= -0.35 or ofi <= -0.40 or liqs >= 1 or "DRAWDOWN" in trigger_line:
+                return {
+                    "thought": "广场都在喊暴雷且盘口买单瞬间没了，15x 杠杆扛不住了，立刻市价割肉反手！",
+                    "social_post": "完了，买盘全空了！止损砸盘先保命！",
+                    "sentiment": -0.90,
+                    "action": {
+                        "type": "market",
+                        "side": "sell",
+                        "size_pct": 0.70,
+                        "price_offset_bps": 0,
+                        "reduce_only": pos > 0,
+                    },
+                    "guardrail": {
+                        "stop_loss_tick": int(mark_tick * (0.985 if pos > 0 else 1.015)),
+                        "panic_drop_bps_1s": 100,
+                        "exit_ratio": 1.0,
+                    },
+                }
+            if chat_bias >= 0.30 or ofi >= 0.25 or call_num == 1:
+                return {
+                    "thought": "广场大佬说底部承接很强、大资金在扫货，15x 满杠杆冲进去吃主升浪！",
+                    "social_post": "跟着大佬冲了，15x 全仓多单干进去！",
+                    "sentiment": 0.80,
+                    "action": {
+                        "type": "market",
+                        "side": "buy",
+                        "size_pct": 0.65,
+                        "price_offset_bps": 0,
+                    },
+                    "guardrail": {
+                        "stop_loss_tick": int(mark_tick * 0.965),
+                        "panic_drop_bps_1s": 140,
+                        "exit_ratio": 1.0,
+                    },
+                }
+            return {
+                "thought": "盘面波动不够刺激，先持仓观望。",
+                "social_post": "",
+                "sentiment": 0.1,
+                "action": {"type": "hold", "side": "buy", "size_pct": 0.0, "price_offset_bps": 0},
+            }
+
+        return {
+            "thought": "Holding current posture.",
+            "social_post": "",
+            "sentiment": 0.0,
+            "action": {"type": "hold", "side": "buy", "size_pct": 0.0, "price_offset_bps": 0},
+        }
+
+    @classmethod
+    def _score_text(cls, text: str) -> float:
+        low = text.lower()
+        bear = sum(1 for k in cls._BEARISH_KW if k in low)
+        bull = sum(1 for k in cls._BULLISH_KW if k in low)
+        if bear == 0 and bull == 0:
+            return 0.0
+        if bear > bull:
+            return -min(1.0, 0.45 + 0.25 * bear)
+        return min(1.0, 0.45 + 0.25 * bull)
+
+    @staticmethod
+    def _parse_float(pattern: re.Pattern[str], text: str, default: float) -> float:
+        m = pattern.search(text)
+        if not m:
+            return default
+        try:
+            return float(m.group(1).replace(",", ""))
+        except ValueError:
+            return default
+
+    @staticmethod
+    def _extract_section(text: str, start_marker: str, end_marker: Optional[str]) -> str:
+        i = text.find(start_marker)
+        if i < 0:
+            return ""
+        sub = text[i + len(start_marker) :]
+        if end_marker:
+            j = sub.find(end_marker)
+            if j >= 0:
+                sub = sub[:j]
+        return sub
+
+
+class LLMRouter:
+    """Async multi-provider LLM router with strict cost cap and offline --demo support."""
+
+    def __init__(
+        self,
+        default_provider: str = "demo",
+        default_model: str = "demo-v1",
+        max_budget_usd: float = 0.05,
+        timeout_s: float = 15.0,
+        simulated_demo_latency_ms: float = 0.0,
+    ) -> None:
+        self.default_provider = default_provider
+        self.default_model = default_model
+        self.timeout_s = timeout_s
+        self.simulated_demo_latency_ms = simulated_demo_latency_ms
+        self.cost = CostTracker(max_budget_usd=max_budget_usd)
+        self.demo_engine = DemoCognitiveEngine()
+
+    async def complete(
+        self,
+        persona: PersonaSpec,
+        system_prompt: str,
+        user_prompt: str,
+    ) -> LLMCallResult:
+        provider = persona.model_provider or self.default_provider
+        model = persona.model_name or self.default_model
+
+        # Hard cost guard: fall back cleanly to hold if paid API budget exhausted
+        if provider not in ("demo", "ollama") and self.cost.budget_exhausted:
+            fallback = json.dumps(
+                {
+                    "thought": "Session compute budget limit reached; holding current risk posture.",
+                    "social_post": "",
+                    "sentiment": 0.0,
+                    "action": {"type": "hold", "side": "buy", "size_pct": 0.0, "price_offset_bps": 0},
+                }
+            )
+            return LLMCallResult(fallback, "budget-guard", model, 0, 0, 0.0, 0.0, 0.0)
+
+        t0 = time.perf_counter()
+        if provider == "demo":
+            if self.simulated_demo_latency_ms > 0:
+                await asyncio.sleep(self.simulated_demo_latency_ms / 1000.0)
+            raw = self.demo_engine.infer(persona, user_prompt)
+            ptok = self.cost.estimate_tokens(system_prompt + user_prompt)
+            ctok = self.cost.estimate_tokens(raw)
+        else:
+            raw, ptok, ctok = await asyncio.to_thread(
+                self._call_http_provider, provider, model, system_prompt, user_prompt
+            )
+
+        lat_ms = (time.perf_counter() - t0) * 1000.0
+        actual_cost = self.cost.record(persona.agent_id, model, ptok, ctok)
+        proj_flash = self.cost.compute_cost("gemini-2.5-flash", ptok, ctok)
+        return LLMCallResult(
+            raw_text=raw,
+            provider=provider,
+            model=model,
+            prompt_tokens=ptok,
+            completion_tokens=ctok,
+            latency_ms=lat_ms,
+            cost_usd=actual_cost,
+            projected_flash_cost_usd=proj_flash,
+        )
+
+    def _call_http_provider(
+        self, provider: str, model: str, system_prompt: str, user_prompt: str
+    ) -> tuple[str, int, int]:
+        if provider == "deepseek":
+            api_key = os.environ.get("DEEPSEEK_API_KEY", "")
+            url = os.environ.get("DEEPSEEK_BASE_URL", "https://api.deepseek.com/chat/completions")
+            return self._call_openai_compat(
+                url, api_key, model or "deepseek-chat", system_prompt, user_prompt
+            )
+
+        if provider == "openai":
+            api_key = os.environ.get("OPENAI_API_KEY", "")
+            url = os.environ.get("OPENAI_BASE_URL", "https://api.openai.com/v1/chat/completions")
+            return self._call_openai_compat(
+                url, api_key, model or "gpt-4o-mini", system_prompt, user_prompt
+            )
+
+        if provider == "gemini":
+            api_key = os.environ.get("GEMINI_API_KEY", "")
+            m = model or "gemini-2.5-flash"
+            url = (
+                f"https://generativelanguage.googleapis.com/v1beta/models/{m}:generateContent"
+                f"?key={api_key}"
+            )
+            body = {
+                "system_instruction": {"parts": [{"text": system_prompt}]},
+                "contents": [{"role": "user", "parts": [{"text": user_prompt}]}],
+                "generationConfig": {
+                    "temperature": 0.4,
+                    "maxOutputTokens": 320,
+                    "responseMimeType": "application/json",
+                },
+            }
+            resp = self._post_json(url, body, {"Content-Type": "application/json"})
+            text = resp["candidates"][0]["content"]["parts"][0]["text"]
+            usage = resp.get("usageMetadata", {})
+            ptok = int(usage.get("promptTokenCount", self.cost.estimate_tokens(system_prompt + user_prompt)))
+            ctok = int(usage.get("candidatesTokenCount", self.cost.estimate_tokens(text)))
+            return text, ptok, ctok
+
+        if provider == "claude":
+            api_key = os.environ.get("ANTHROPIC_API_KEY", "")
+            m = model or "claude-3-5-haiku-latest"
+            url = "https://api.anthropic.com/v1/messages"
+            body = {
+                "model": m,
+                "max_tokens": 320,
+                "temperature": 0.4,
+                "system": system_prompt,
+                "messages": [{"role": "user", "content": user_prompt}],
+            }
+            headers = {
+                "Content-Type": "application/json",
+                "x-api-key": api_key,
+                "anthropic-version": "2023-06-01",
+            }
+            resp = self._post_json(url, body, headers)
+            text = resp["content"][0]["text"]
+            usage = resp.get("usage", {})
+            ptok = int(usage.get("input_tokens", self.cost.estimate_tokens(system_prompt + user_prompt)))
+            ctok = int(usage.get("output_tokens", self.cost.estimate_tokens(text)))
+            return text, ptok, ctok
+
+        if provider == "ollama":
+            base = os.environ.get("OLLAMA_HOST", "http://127.0.0.1:11434")
+            m = model or "qwen2.5:7b"
+            url = f"{base.rstrip('/')}/api/chat"
+            body = {
+                "model": m,
+                "stream": False,
+                "format": "json",
+                "messages": [
+                    {"role": "system", "content": system_prompt},
+                    {"role": "user", "content": user_prompt},
+                ],
+            }
+            resp = self._post_json(url, body, {"Content-Type": "application/json"})
+            text = resp["message"]["content"]
+            ptok = int(resp.get("prompt_eval_count", self.cost.estimate_tokens(system_prompt + user_prompt)))
+            ctok = int(resp.get("eval_count", self.cost.estimate_tokens(text)))
+            return text, ptok, ctok
+
+        raise ValueError(f"Unsupported LLM provider: {provider}")
+
+    def _call_openai_compat(
+        self, url: str, api_key: str, model: str, system_prompt: str, user_prompt: str
+    ) -> tuple[str, int, int]:
+        body = {
+            "model": model,
+            "temperature": 0.4,
+            "max_tokens": 320,
+            "response_format": {"type": "json_object"},
+            "messages": [
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": user_prompt},
+            ],
+        }
+        headers = {
+            "Content-Type": "application/json",
+            "Authorization": f"Bearer {api_key}",
+        }
+        resp = self._post_json(url, body, headers)
+        text = resp["choices"][0]["message"]["content"]
+        usage = resp.get("usage", {})
+        ptok = int(usage.get("prompt_tokens", self.cost.estimate_tokens(system_prompt + user_prompt)))
+        ctok = int(usage.get("completion_tokens", self.cost.estimate_tokens(text)))
+        return text, ptok, ctok
+
+    def _post_json(self, url: str, body: dict[str, Any], headers: dict[str, str]) -> dict[str, Any]:
+        req = urllib.request.Request(
+            url,
+            data=json.dumps(body).encode("utf-8"),
+            headers=headers,
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=self.timeout_s) as resp:
+            return json.loads(resp.read().decode("utf-8"))

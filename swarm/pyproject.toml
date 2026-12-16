@@ -1,0 +1,13 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "swanpit-swarm"
+version = "0.4.0"
+description = "SwanPit Asynchronous Cognitive Swarm Runtime & WebSocket Gateway"
+requires-python = ">=3.10"
+dependencies = []
+
+[project.scripts]
+swanpit-swarm = "swarm.__main__:main"

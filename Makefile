@@ -26,7 +26,7 @@ HEADERS := $(wildcard proto/*.hpp) \
            $(wildcard engine/include/swanpit/*.hpp) \
            $(wildcard bots_cpp/include/swanpit_bots/*.hpp)
 
-.PHONY: all release debug test test-asan bench clean
+.PHONY: all release debug test test-asan test-phase2 bench clean
 
 all: release
 
@@ -55,6 +55,9 @@ test: $(BUILD_DIR)/swanpit-tests
 
 test-asan: $(BUILD_DIR)/swanpit-tests-asan
 	./$(BUILD_DIR)/swanpit-tests-asan
+
+test-phase2: release
+	python3 -m unittest discover -s swarm/tests -p "test_*.py" -v
 
 bench: $(BUILD_DIR)/swanpit-bench
 	./$(BUILD_DIR)/swanpit-bench

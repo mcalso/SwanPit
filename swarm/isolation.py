@@ -1,0 +1,131 @@
+"""Truman-Show 4-Layer Epistemic Isolation & NewsWire Anonymization.
+
+Guarantees that no cognitive trading agent ever receives meta-framing ("simulation",
+"experiment", "god console", "SwanPit", etc.), private thoughts of peer agents,
+or distinguishable tags between god-console shocks and routine financial news.
+"""
+
+from __future__ import annotations
+
+import datetime
+import re
+from dataclasses import dataclass
+from typing import Sequence
+
+
+class EpistemicLeakError(RuntimeError):
+    """Raised if meta-framing or private information attempts to cross isolation boundaries."""
+
+
+class EpistemicAuditor:
+    """Static and runtime guard enforcing zero meta-framing in agent prompts & wires."""
+
+    FORBIDDEN_META_TERMS: tuple[str, ...] = (
+        "模拟器",
+        "模拟盘",
+        "仿真平台",
+        "黑天鹅交易池",
+        "实验环境",
+        "角色扮演",
+        "注入黑天鹅",
+        "上帝控制台",
+        "上帝视角",
+        "人类测试",
+        "swanpit",
+        "simulator",
+        "simulation",
+        "experiment",
+        "roleplay",
+        "role-play",
+        "god console",
+        "god mode",
+        "injected shock",
+        "synthetic test",
+        "ai benchmark",
+    )
+
+    @classmethod
+    def find_leaks(cls, text: str) -> list[str]:
+        lowered = text.lower()
+        return [term for term in cls.FORBIDDEN_META_TERMS if term in lowered]
+
+    @classmethod
+    def assert_clean(cls, text: str, context_label: str = "prompt") -> None:
+        leaks = cls.find_leaks(text)
+        if leaks:
+            raise EpistemicLeakError(
+                f"Epistemic isolation breach in {context_label}: forbidden terms detected: {leaks}"
+            )
+
+
+@dataclass(frozen=True, slots=True)
+class WireBulletin:
+    """Uniform anonymized market wire item delivered to Tier 1 / Tier 2 desks."""
+
+    wire_id: int
+    sim_ts_ns: int
+    formatted_text: str
+    raw_headline: str
+    is_routine_noise: bool = False  # Internal telemetry ONLY — never exposed to agents!
+
+
+class NewsWireFormatter:
+    """Strips any meta tags and emits uniform cold financial wire lines."""
+
+    _META_PREFIX_RE = re.compile(
+        r"^\s*(?:\[(?:GOD|ADMIN|INJECT|TEST|SIM|SHOCK|SWANPIT|EXPERIMENT)\]\s*)+",
+        re.IGNORECASE,
+    )
+
+    @classmethod
+    def format_bulletin(
+        cls,
+        wire_id: int,
+        sim_ts_ns: int,
+        raw_headline: str,
+        is_routine_noise: bool = False,
+        base_epoch_sec: int = 1765900800,
+    ) -> WireBulletin:
+        cleaned = cls._META_PREFIX_RE.sub("", raw_headline).strip()
+        # Strip any accidental meta keywords before wire delivery
+        for term in EpistemicAuditor.FORBIDDEN_META_TERMS:
+            cleaned = re.sub(re.escape(term), "", cleaned, flags=re.IGNORECASE).strip()
+        if not cleaned:
+            cleaned = "Market desks report routine cross-venue liquidity rebalancing."
+
+        utc_dt = datetime.datetime.fromtimestamp(
+            base_epoch_sec + (sim_ts_ns / 1_000_000_000.0), tz=datetime.timezone.utc
+        )
+        ts_str = utc_dt.strftime("%H:%M:%S UTC")
+        formatted = f"[{ts_str}] [WIRE] {cleaned}"
+        EpistemicAuditor.assert_clean(formatted, context_label="NewsWireFormatter")
+        return WireBulletin(
+            wire_id=wire_id,
+            sim_ts_ns=sim_ts_ns,
+            formatted_text=formatted,
+            raw_headline=cleaned,
+            is_routine_noise=is_routine_noise,
+        )
+
+
+class AmbientNoiseFeed:
+    """Routine neutral financial wire items preventing 'any wire == crash' shortcutting."""
+
+    ROUTINE_HEADLINES: Sequence[str] = (
+        "Scheduled weekly derivatives settlement window opens in 45 minutes with normal open interest.",
+        "On-chain monitor notes routine cold-wallet consolidation of 1,200 units between known custody addresses.",
+        "Regional macro desk previews unchanged core CPI consensus ahead of tomorrow's scheduled release.",
+        "Major spot venues report balanced 24h net flows and stable inter-exchange basis spreads.",
+        "Network telemetry confirms median block interval steady at target with normal mempool fees.",
+        "Quarterly institutional survey shows neutral positioning across perpetual funding desks.",
+        "Routine validator upgrade completed across primary nodes with zero downtime reported.",
+        "Asia session cash volumes tracking within 5% of 30-day moving average across major pairs.",
+    )
+
+    def __init__(self) -> None:
+        self._cursor = 0
+
+    def next_headline(self) -> str:
+        text = self.ROUTINE_HEADLINES[self._cursor % len(self.ROUTINE_HEADLINES)]
+        self._cursor += 1
+        return text
