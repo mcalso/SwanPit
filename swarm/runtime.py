@@ -330,9 +330,9 @@ class SwarmRuntime:
                 "AGGRESSIVE_UNWIND": MMRegimeMode.AggressiveUnwind,
             }
             req = UpdateMMParamsReq(
-                account_id=int(cmd.get("account_id", 10)),
+                account_id=int(cmd.get("account_id", 0)),
                 regime_mode=mode_map.get(mode_name, MMRegimeMode.Normal),
-                base_spread_bps_x100=int(round(float(cmd.get("base_spread_bps", 8.0)) * 100)),
+                base_spread_bps_x100=int(round(float(cmd.get("base_spread_bps", 0.0)) * 100)),
                 spread_mult_ppm=int(round(float(cmd.get("spread_mult", 1.0)) * RATE_SCALE)),
                 inventory_skew_gamma_ppm=int(round(float(cmd.get("gamma", 0.15)) * RATE_SCALE)),
                 depth_scale_ppm=int(round(float(cmd.get("depth_scale", 1.0)) * RATE_SCALE)),
@@ -341,7 +341,12 @@ class SwarmRuntime:
                 ),
             )
             await self.client.update_mm_params(req)
-            return {"type": "cmd_ack", "cmd": "update_mm_params"}
+            # Hold manual God Console MM override for 12s so MM-Chief does not immediately revert it
+            if req.regime_mode == MMRegimeMode.Normal:
+                self.scheduler.manual_mm_override_until_ns = 0
+            else:
+                self.scheduler.manual_mm_override_until_ns = self.scheduler._sim_ts_ns + 12_000_000_000
+            return {"type": "cmd_ack", "cmd": "update_mm_params", "regime_mode": req.regime_mode.name}
 
         if action == "get_autopsy":
             return {"type": "autopsy", "data": generate_crash_autopsy(self.scheduler)}

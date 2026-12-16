@@ -65,7 +65,7 @@ struct MMConfig {
   uint32_t num_levels = 8;
   int32_t level_step_bps_x100 = 300;        // 3.00 bps spacing between levels
   QtyLot base_level_qty = 10'000;           // 10.000 contracts at touch, grows deeper
-  QtyLot max_inventory_qty = 150'000;       // 150.000 contracts max inventory limit
+  QtyLot max_inventory_qty = 500'000;       // 500.000 contracts max inventory limit
 
   // Auto-defense thresholds
   double vol_widen_threshold_bps = 15.0;    // short-term EWMA return std > 15 bps widens quotes

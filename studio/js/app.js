@@ -1,4 +1,4 @@
-import { DepthHeatmapChart, KlineChart } from "./charts.js";
+import { CumulativeDepthChart, DepthHeatmapChart, KlineChart } from "./charts.js";
 import { ReplayController } from "./replay.js";
 
 const INITIAL_DESKS = [
@@ -13,10 +13,12 @@ const INITIAL_DESKS = [
 const $ = (id) => document.getElementById(id);
 
 const kline = new KlineChart($("klineCanvas"));
-const heatmap = new DepthHeatmapChart($("heatmapCanvas"));
+const depthCurve = new CumulativeDepthChart($("depthCanvas"));
+const heatmap = new DepthHeatmapChart($("depthCanvas"));
 
 const state = {
   mode: "live", // live | replay
+  depthView: "curve", // curve | heatmap
   ws: null,
   paused: false,
   clockMode: "REALTIME",
@@ -50,6 +52,7 @@ function initDeskMap() {
 function resetVisualState() {
   initDeskMap();
   kline.reset();
+  depthCurve.reset();
   heatmap.reset();
   state.simBaseNs = null;
   state.lastSimTsNs = 0;
@@ -218,6 +221,7 @@ function ingestEvent(type, data, isFastForward = false) {
   if (type === "book_l2") {
     const mark = data.mark_price || data.mid_price || 0;
     kline.onMarkPrice(data.sim_ts_ns, mark);
+    depthCurve.onBookSnapshot(data);
     heatmap.onBookSnapshot(data);
     if (!isFastForward) renderBook(data);
 
@@ -245,7 +249,8 @@ function ingestEvent(type, data, isFastForward = false) {
     kline.onTrade(data);
     const c = kline.latestCandle();
     if (c) {
-      $("ohlcReadout").textContent = `O ${c.open.toFixed(1)}  H ${c.high.toFixed(1)}  L ${c.low.toFixed(1)}  C ${c.close.toFixed(1)}`;
+      const tfLabel = kline.tfSec < 1 ? `${kline.tfSec}S` : `${kline.tfSec}S`;
+      $("ohlcReadout").textContent = `[${tfLabel}] O ${c.open.toFixed(1)}  H ${c.high.toFixed(1)}  L ${c.low.toFixed(1)}  C ${c.close.toFixed(1)}`;
     }
     $("tradeCountBadge").textContent = `${state.tradeCount} FILLS`;
     if (!isFastForward) {
@@ -444,7 +449,8 @@ const replayCtrl = new ReplayController({
       }
     }
     kline.render(true);
-    heatmap.render(true);
+    if (state.depthView === "curve") depthCurve.render(true);
+    else heatmap.render(true);
   },
 });
 
@@ -537,6 +543,21 @@ function bindEvents() {
       document.querySelectorAll(".tf-btn").forEach((b) => b.classList.remove("active"));
       btn.classList.add("active");
       kline.setTimeframe(Number(btn.dataset.tf));
+      const c = kline.latestCandle();
+      if (c) {
+        $("ohlcReadout").textContent = `[${btn.textContent}] O ${c.open.toFixed(1)}  H ${c.high.toFixed(1)}  L ${c.low.toFixed(1)}  C ${c.close.toFixed(1)}`;
+      }
+      kline.render(true);
+    };
+  });
+
+  document.querySelectorAll(".depth-btn").forEach((btn) => {
+    btn.onclick = () => {
+      document.querySelectorAll(".depth-btn").forEach((b) => b.classList.remove("active"));
+      btn.classList.add("active");
+      state.depthView = btn.dataset.depth;
+      if (state.depthView === "curve") depthCurve.render(true);
+      else heatmap.render(true);
     };
   });
 
@@ -593,12 +614,14 @@ function bindEvents() {
     sendGodCmd({ cmd: "clock_control", action: "speed", speed: Number(e.target.value) });
   };
 
-  // MM-Chief Manual Override
+  // MM-Chief Manual Override (account_id=0 applies to ALL C++ market makers simultaneously!)
   document.querySelectorAll("[data-mm]").forEach((btn) => {
     btn.onclick = () => {
+      document.querySelectorAll("[data-mm]").forEach((b) => b.classList.remove("active"));
+      btn.classList.add("active");
       sendGodCmd({
         cmd: "update_mm_params",
-        account_id: 10,
+        account_id: 0,
         regime_mode: btn.dataset.mm,
         spread_mult: btn.dataset.mm === "NORMAL" ? 1.0 : 2.5,
         depth_scale: btn.dataset.mm === "NORMAL" ? 1.0 : 0.35,
@@ -630,7 +653,13 @@ function bindEvents() {
     }
   };
   $("btnCloseAutopsy").onclick = () => $("autopsyModal").classList.add("hidden");
-  $("btnCopyAutopsy").onclick = () => navigator.clipboard?.writeText(state.lastAutopsyMarkdown);
+  $("btnCopyAutopsy").onclick = () => {
+    navigator.clipboard?.writeText(state.lastAutopsyMarkdown);
+    $("btnCopyAutopsy").textContent = "COPIED!";
+    setTimeout(() => {
+      $("btnCopyAutopsy").textContent = "COPY MD";
+    }, 1200);
+  };
   $("btnDownloadAutopsy").onclick = () => {
     const blob = new Blob([state.lastAutopsyMarkdown], { type: "text/markdown;charset=utf-8" });
     const a = document.createElement("a");
@@ -641,7 +670,8 @@ function bindEvents() {
 
   window.addEventListener("resize", () => {
     kline.render(true);
-    heatmap.render(true);
+    if (state.depthView === "curve") depthCurve.render(true);
+    else heatmap.render(true);
   });
 }
 
@@ -649,7 +679,8 @@ function bindEvents() {
 function startRenderLoop() {
   function frame() {
     kline.render(false);
-    heatmap.render(false);
+    if (state.depthView === "curve") depthCurve.render(false);
+    else heatmap.render(false);
     requestAnimationFrame(frame);
   }
   requestAnimationFrame(frame);

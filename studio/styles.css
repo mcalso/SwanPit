@@ -213,7 +213,18 @@ html, body {
 .hdr-left {
   display: flex;
   align-items: center;
-  gap: 10px;
+  gap: 8px;
+  white-space: nowrap;
+  min-width: 0;
+  overflow: hidden;
+}
+
+.legend-inline {
+  display: flex;
+  gap: 8px;
+  font-size: 9px;
+  white-space: nowrap;
+  flex-shrink: 0;
 }
 
 .badge {
@@ -339,7 +350,7 @@ html, body {
   border-radius: 3px;
   overflow: hidden;
 }
-.tf-btn {
+.tf-btn, .depth-btn {
   background: transparent;
   border: none;
   color: var(--muted);
@@ -348,14 +359,13 @@ html, body {
   padding: 2px 6px;
   cursor: pointer;
 }
-.tf-btn.active {
+.tf-btn.active, .depth-btn.active {
   background: var(--bg-3);
   color: var(--cyan);
 }
 
-.ohlc-readout { font-size: 10px; font-weight: 500; }
+.ohlc-readout { font-size: 10px; font-weight: 500; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 
-.legend-inline { display: flex; gap: 10px; font-size: 9px; }
 .leg-cyan { color: var(--cyan); }
 .leg-cyan-dash { color: #7dd3fc; }
 .leg-red { color: var(--crimson); }
@@ -441,6 +451,7 @@ html, body {
 .chip-red { border-color: rgba(244, 63, 94, 0.45); color: #fda4af; background: rgba(244, 63, 94, 0.09); }
 .chip-green { border-color: rgba(16, 185, 129, 0.45); color: #6ee7b7; background: rgba(16, 185, 129, 0.09); }
 .chip-amber { border-color: rgba(245, 158, 11, 0.45); color: #fcd34d; background: rgba(245, 158, 11, 0.09); }
+.chip-mm.active { box-shadow: inset 0 0 0 1px var(--cyan); color: var(--cyan); background: var(--cyan-bg); }
 .chip:hover { filter: brightness(1.2); }
 
 .mini-select {

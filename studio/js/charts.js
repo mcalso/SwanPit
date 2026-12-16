@@ -1,28 +1,56 @@
 /**
  * SwanPit Studio High-DPI Canvas Renderers
- *  1. KlineChart: Endogenous OHLCV candlesticks with clean timeframe re-bucketing,
- *     volume histogram, continuous mark-price overlay, and Wire/Liq/Guardrail markers.
- *  2. DepthHeatmapChart: Scrolling L2 liquidity depth intensity heatmap.
+ *  1. KlineChart: Strict uniform-time OHLCV candlesticks (exact tfSec per candle,
+ *     full historical re-aggregation on timeframe switch, interactive hover crosshair).
+ *  2. CumulativeDepthChart: Classic intuitive Bid (emerald) vs Ask (crimson) cumulative
+ *     order-book depth mountain centered on Mid Price, with hover tooltip & evap alert.
+ *  3. DepthHeatmapChart: Optional time x price L2 depth heatmap view.
  */
+
+function fmtTimeSec(totalSec) {
+  const s = Math.max(0, totalSec);
+  const mins = Math.floor(s / 60);
+  const rem = s - mins * 60;
+  return `${String(mins).padStart(2, "0")}:${rem.toFixed(rem % 1 === 0 ? 0 : 1).padStart(2, "0")}`;
+}
 
 export class KlineChart {
   constructor(canvas) {
     this.canvas = canvas;
     this.ctx = canvas.getContext("2d");
     this.tfSec = 1;
-    this.maxCandles = 120;
-    this.maxRawTrades = 6000;
-    this.maxRawMarks = 3000;
+    this.maxCandles = 96;
+    this.maxRawTrades = 8000;
+    this.maxRawMarks = 4000;
+    this.hoverX = null;
+    this.hoverY = null;
+    this._layout = null;
     this.reset();
+    this._bindMouse();
+  }
+
+  _bindMouse() {
+    this.canvas.addEventListener("mousemove", (e) => {
+      const r = this.canvas.getBoundingClientRect();
+      this.hoverX = e.clientX - r.left;
+      this.hoverY = e.clientY - r.top;
+      this._dirty = true;
+    });
+    this.canvas.addEventListener("mouseleave", () => {
+      this.hoverX = null;
+      this.hoverY = null;
+      this._dirty = true;
+    });
   }
 
   reset() {
     this.baseTsNs = null;
+    this.latestTsNs = 0;
     this.rawTrades = [];
     this.rawMarks = [];
     this.rawMarkers = [];
     this.candles = [];
-    this.markPoints = [];
+    this.markByBucket = new Map();
     this.markers = [];
     this.lastPrice = 10000;
     this._dirty = true;
@@ -41,17 +69,69 @@ export class KlineChart {
     return Math.floor(rel / (this.tfSec * 1e9));
   }
 
+  _ensureUniformBucketsUpTo(targetBucket, seedPrice) {
+    if (this.candles.length === 0) {
+      const px = seedPrice > 0 ? seedPrice : this.lastPrice;
+      this.candles.push({
+        bucket: targetBucket,
+        open: px,
+        high: px,
+        low: px,
+        close: px,
+        vol: 0,
+        buyVol: 0,
+        trades: 0,
+      });
+      return;
+    }
+    let last = this.candles[this.candles.length - 1];
+    // Fill every missing time interval with a flat carry-forward bar so X-axis is 100% uniform time!
+    const maxGapFill = 240;
+    if (targetBucket - last.bucket > maxGapFill) {
+      this.candles = [];
+      this._ensureUniformBucketsUpTo(targetBucket, seedPrice);
+      return;
+    }
+    while (last.bucket < targetBucket) {
+      const nextB = last.bucket + 1;
+      const carry = last.close;
+      last = {
+        bucket: nextB,
+        open: carry,
+        high: carry,
+        low: carry,
+        close: carry,
+        vol: 0,
+        buyVol: 0,
+        trades: 0,
+      };
+      this.candles.push(last);
+      if (this.candles.length > this.maxCandles) {
+        this.candles.shift();
+      }
+    }
+  }
+
   _rebuildFromRaw() {
     this.candles = [];
-    this.markPoints = [];
+    this.markByBucket.clear();
     this.markers = [];
+
+    for (const m of this.rawMarks) {
+      const b = this._relBucket(m.sim_ts_ns);
+      this.markByBucket.set(b, m.price);
+    }
 
     for (const t of this.rawTrades) {
       this._applyTradeToCandles(t);
     }
-    for (const m of this.rawMarks) {
-      this._applyMarkToPoints(m.sim_ts_ns, m.price);
+
+    if (this.latestTsNs > 0 && this.baseTsNs !== null) {
+      const latestB = this._relBucket(this.latestTsNs);
+      const fallbackPx = this.rawMarks.length ? this.rawMarks[this.rawMarks.length - 1].price : this.lastPrice;
+      this._ensureUniformBucketsUpTo(latestB, fallbackPx);
     }
+
     for (const mk of this.rawMarkers) {
       this.markers.push({
         bucket: this._relBucket(mk.sim_ts_ns),
@@ -70,61 +150,39 @@ export class KlineChart {
     this.lastPrice = px;
     const b = this._relBucket(trade.sim_ts_ns);
 
-    let last = this.candles[this.candles.length - 1];
-    if (!last || last.bucket < b) {
-      // Standard exchange OHLC continuity: open connects smoothly from prior close
-      const openPx = last ? last.close : px;
-      last = {
-        bucket: b,
-        open: openPx,
-        high: Math.max(openPx, px),
-        low: Math.min(openPx, px),
-        close: px,
-        vol: qty,
-        buyVol: trade.side === "buy" ? qty : 0,
-      };
-      this.candles.push(last);
-      if (this.candles.length > this.maxCandles) {
-        this.candles.shift();
+    this._ensureUniformBucketsUpTo(b, px);
+    const last = this.candles[this.candles.length - 1];
+    if (!last || last.bucket !== b) return;
+
+    if (last.trades === 0) {
+      // First fill inside this interval: keep open continuous from prior candle (or set if very first)
+      if (this.candles.length === 1) {
+        last.open = px;
+        last.high = px;
+        last.low = px;
+      } else {
+        last.high = Math.max(last.open, px);
+        last.low = Math.min(last.open, px);
       }
-    } else if (last.bucket === b) {
+    } else {
       if (px > last.high) last.high = px;
       if (px < last.low) last.low = px;
-      last.close = px;
-      last.vol += qty;
-      if (trade.side === "buy") last.buyVol += qty;
     }
-  }
-
-  _applyMarkToPoints(simTsNs, markPrice) {
-    if (!Number.isFinite(markPrice) || markPrice <= 0) return;
-    const b = this._relBucket(simTsNs);
-    if (this.candles.length === 0) {
-      this.candles.push({
-        bucket: b,
-        open: markPrice,
-        high: markPrice,
-        low: markPrice,
-        close: markPrice,
-        vol: 0,
-        buyVol: 0,
-      });
-    }
-    const lastPt = this.markPoints[this.markPoints.length - 1];
-    if (lastPt && lastPt.bucket === b) {
-      lastPt.price = markPrice;
-    } else if (!lastPt || lastPt.bucket < b) {
-      this.markPoints.push({ bucket: b, price: markPrice });
-      if (this.markPoints.length > this.maxCandles) this.markPoints.shift();
-    }
+    last.close = px;
+    last.vol += qty;
+    if (trade.side === "buy") last.buyVol += qty;
+    last.trades += 1;
   }
 
   onTrade(trade) {
     const px = Number(trade.price);
     if (!Number.isFinite(px) || px <= 0) return;
-    if (this.baseTsNs === null && trade.sim_ts_ns) this.baseTsNs = trade.sim_ts_ns;
+    const ts = trade.sim_ts_ns || 0;
+    if (this.baseTsNs === null && ts > 0) this.baseTsNs = ts;
+    if (ts > this.latestTsNs) this.latestTsNs = ts;
+
     const rec = {
-      sim_ts_ns: trade.sim_ts_ns || 0,
+      sim_ts_ns: ts,
       price: px,
       qty: Number(trade.qty) || 0,
       side: trade.side,
@@ -138,14 +196,18 @@ export class KlineChart {
   onMarkPrice(simTsNs, markPrice) {
     const px = Number(markPrice);
     if (!Number.isFinite(px) || px <= 0) return;
-    if (this.baseTsNs === null && simTsNs) this.baseTsNs = simTsNs;
     const ts = simTsNs || 0;
+    if (this.baseTsNs === null && ts > 0) this.baseTsNs = ts;
+    if (ts > this.latestTsNs) this.latestTsNs = ts;
+
     const prev = this.rawMarks[this.rawMarks.length - 1];
-    if (!prev || ts - prev.sim_ts_ns >= 200e6 || Math.abs(px - prev.price) >= 0.05) {
+    if (!prev || ts - prev.sim_ts_ns >= 180e6 || Math.abs(px - prev.price) >= 0.05) {
       this.rawMarks.push({ sim_ts_ns: ts, price: px });
       if (this.rawMarks.length > this.maxRawMarks) this.rawMarks.shift();
     }
-    this._applyMarkToPoints(ts, px);
+    const b = this._relBucket(ts);
+    this.markByBucket.set(b, px);
+    this._ensureUniformBucketsUpTo(b, px);
     this._dirty = true;
   }
 
@@ -186,8 +248,8 @@ export class KlineChart {
     ctx.fillRect(0, 0, W, H);
 
     const padR = 66;
-    const padT = 12;
-    const padB = 20;
+    const padT = 14;
+    const padB = 22;
     const plotW = Math.max(40, W - padR);
     const volH = Math.max(26, (H - padT - padB) * 0.2);
     const priceH = Math.max(40, H - padT - padB - volH - 6);
@@ -202,30 +264,35 @@ export class KlineChart {
       return;
     }
 
-    // Price domain with minimum sensible zoom span so tight bid-ask noise doesn't look stretched
+    // Determine visible window: fixed crisp slot width so bars NEVER overlap or squish!
+    const slotW = candles.length <= 45 ? Math.min(22, Math.max(10, (plotW - 24) / Math.max(18, candles.length))) : Math.max(6, (plotW - 20) / candles.length);
+    const candleW = Math.max(3, Math.floor(slotW * 0.62));
+    const maxVisible = Math.max(1, Math.floor((plotW - 18) / slotW));
+    const visible = candles.length > maxVisible ? candles.slice(candles.length - maxVisible) : candles;
+
+    // Price domain
     let minP = Infinity;
     let maxP = -Infinity;
     let maxVol = 1e-6;
-    for (const c of candles) {
+    for (const c of visible) {
       if (c.low < minP) minP = c.low;
       if (c.high > maxP) maxP = c.high;
       if (c.vol > maxVol) maxVol = c.vol;
-    }
-    const minBucket = candles[0].bucket;
-    for (const mp of this.markPoints) {
-      if (mp.bucket < minBucket) continue;
-      if (mp.price < minP) minP = mp.price;
-      if (mp.price > maxP) maxP = mp.price;
+      const mp = this.markByBucket.get(c.bucket);
+      if (mp !== undefined) {
+        if (mp < minP) minP = mp;
+        if (mp > maxP) maxP = mp;
+      }
     }
     const midDomain = (minP + maxP) * 0.5;
     const rawSpan = maxP - minP;
-    const minSpan = Math.max(15.0, midDomain * 0.002); // >= $20 minimum vertical span at $10k
+    const minSpan = Math.max(16.0, midDomain * 0.002);
     if (rawSpan < minSpan) {
       minP = midDomain - minSpan * 0.5;
       maxP = midDomain + minSpan * 0.5;
     } else {
-      minP -= rawSpan * 0.12;
-      maxP += rawSpan * 0.12;
+      minP -= rawSpan * 0.14;
+      maxP += rawSpan * 0.14;
     }
 
     const yOf = (p) => padT + ((maxP - p) / (maxP - minP)) * priceH;
@@ -246,28 +313,27 @@ export class KlineChart {
       ctx.fillText(`$${p.toFixed(1)}`, plotW + 5, y + 3);
     }
 
-    // Volume separator line
+    // Volume separator
     const volTop = padT + priceH + 6;
-    ctx.strokeStyle = "rgba(30, 42, 59, 0.8)";
+    ctx.strokeStyle = "rgba(30, 42, 59, 0.85)";
     ctx.beginPath();
     ctx.moveTo(0, volTop);
     ctx.lineTo(W, volTop);
     ctx.stroke();
 
-    const slotW = Math.max(5, Math.min(20, (plotW - 20) / Math.max(20, candles.length)));
-    const candleW = Math.max(3, Math.floor(slotW * 0.62));
-    const startX = Math.max(8, plotW - candles.length * slotW - 8);
-
+    // Right-aligned live stream (standard exchange chart layout)
+    const startX = Math.max(8, plotW - visible.length * slotW - 10);
     const bucketToX = new Map();
 
-    // Draw candles & volume bars
-    for (let i = 0; i < candles.length; i++) {
-      const c = candles[i];
+    // Candles & Volume
+    for (let i = 0; i < visible.length; i++) {
+      const c = visible[i];
       const cx = startX + i * slotW + slotW * 0.5;
       bucketToX.set(c.bucket, cx);
 
       const isUp = c.close >= c.open;
-      const color = isUp ? "#10b981" : "#f43f5e";
+      const isFlat = c.trades === 0;
+      const color = isFlat ? "#475569" : isUp ? "#10b981" : "#f43f5e";
 
       // Wick
       ctx.strokeStyle = color;
@@ -285,35 +351,35 @@ export class KlineChart {
       ctx.fillStyle = color;
       ctx.fillRect(cx - candleW * 0.5, bodyTop, candleW, bodyH);
 
-      // Volume histogram
+      // Volume bar
       if (c.vol > 0) {
-        const vh = (c.vol / maxVol) * (volH - 4);
-        ctx.fillStyle = isUp ? "rgba(16, 185, 129, 0.42)" : "rgba(244, 63, 94, 0.45)";
+        const vh = Math.max(2, (c.vol / maxVol) * (volH - 4));
+        ctx.fillStyle = isUp ? "rgba(16, 185, 129, 0.44)" : "rgba(244, 63, 94, 0.46)";
         ctx.fillRect(cx - candleW * 0.5, volTop + volH - vh, candleW, vh);
       }
     }
 
-    // Monotonic Mark Price overlay trace (strictly sorted by bucket!)
-    if (this.markPoints.length > 1) {
-      ctx.strokeStyle = "#38bdf8";
-      ctx.lineWidth = 1.4;
-      ctx.beginPath();
-      let started = false;
-      for (const mp of this.markPoints) {
-        const x = bucketToX.get(mp.bucket);
-        if (x === undefined) continue;
-        const y = yOf(mp.price);
-        if (!started) {
-          ctx.moveTo(x, y);
-          started = true;
-        } else {
-          ctx.lineTo(x, y);
-        }
+    // Smooth monotonic Mark Price curve
+    ctx.strokeStyle = "#38bdf8";
+    ctx.lineWidth = 1.4;
+    ctx.beginPath();
+    let markStarted = false;
+    for (let i = 0; i < visible.length; i++) {
+      const c = visible[i];
+      const mp = this.markByBucket.get(c.bucket);
+      if (mp === undefined) continue;
+      const x = startX + i * slotW + slotW * 0.5;
+      const y = yOf(mp);
+      if (!markStarted) {
+        ctx.moveTo(x, y);
+        markStarted = true;
+      } else {
+        ctx.lineTo(x, y);
       }
-      ctx.stroke();
     }
+    if (markStarted) ctx.stroke();
 
-    // Overlay Shock / Liquidation / Guardrail Markers
+    // Event markers (WIRE / LIQ / GUARD)
     for (const m of this.markers) {
       const x = bucketToX.get(m.bucket);
       if (x === undefined) continue;
@@ -354,7 +420,7 @@ export class KlineChart {
     }
 
     // Current price dashed line & pill
-    const lastC = candles[candles.length - 1];
+    const lastC = visible[visible.length - 1];
     const yNow = yOf(lastC.close);
     ctx.strokeStyle = "rgba(226, 232, 240, 0.35)";
     ctx.setLineDash([2, 3]);
@@ -370,15 +436,348 @@ export class KlineChart {
     ctx.font = "bold 10px JetBrains Mono, monospace";
     ctx.fillText(lastC.close.toFixed(1), plotW + 5, yNow + 3);
 
-    // Bottom relative sim-time ticks
+    // Uniform X-axis time ticks (exact tfSec per bar)
     ctx.fillStyle = "#64748b";
     ctx.font = "9px JetBrains Mono, monospace";
-    const stepIdx = Math.max(1, Math.floor(candles.length / 6));
-    for (let i = 0; i < candles.length; i += stepIdx) {
-      const c = candles[i];
+    const stepIdx = Math.max(1, Math.ceil(visible.length / 7));
+    for (let i = 0; i < visible.length; i += stepIdx) {
+      const c = visible[i];
       const cx = startX + i * slotW;
-      const secs = (c.bucket * this.tfSec).toFixed(this.tfSec < 1 ? 1 : 0);
-      ctx.fillText(`${secs}s`, cx, H - 5);
+      ctx.fillText(fmtTimeSec(c.bucket * this.tfSec), cx, H - 5);
+    }
+
+    // Interactive Hover Crosshair + Candle Interval Tooltip
+    if (this.hoverX !== null && this.hoverX >= startX && this.hoverX <= plotW) {
+      const idx = Math.floor((this.hoverX - startX) / slotW);
+      if (idx >= 0 && idx < visible.length) {
+        const hc = visible[idx];
+        const hx = startX + idx * slotW + slotW * 0.5;
+
+        ctx.save();
+        ctx.strokeStyle = "rgba(148, 163, 184, 0.35)";
+        ctx.setLineDash([3, 3]);
+        ctx.beginPath();
+        ctx.moveTo(hx, padT);
+        ctx.lineTo(hx, volTop + volH);
+        ctx.stroke();
+        if (this.hoverY >= padT && this.hoverY <= padT + priceH) {
+          ctx.beginPath();
+          ctx.moveTo(0, this.hoverY);
+          ctx.lineTo(plotW, this.hoverY);
+          ctx.stroke();
+        }
+        ctx.restore();
+
+        const t0 = fmtTimeSec(hc.bucket * this.tfSec);
+        const t1 = fmtTimeSec((hc.bucket + 1) * this.tfSec);
+        const tip = `[${t0}–${t1}]  O:${hc.open.toFixed(1)}  H:${hc.high.toFixed(1)}  L:${hc.low.toFixed(1)}  C:${hc.close.toFixed(1)}  V:${hc.vol.toFixed(1)}`;
+        ctx.font = "10px JetBrains Mono, monospace";
+        const tw = ctx.measureText(tip).width + 14;
+        const bx = Math.min(plotW - tw - 6, Math.max(8, hx - tw / 2));
+        ctx.fillStyle = "rgba(11, 16, 24, 0.94)";
+        ctx.strokeStyle = "#2d3e57";
+        ctx.fillRect(bx, padT + 2, tw, 18);
+        ctx.strokeRect(bx, padT + 2, tw, 18);
+        ctx.fillStyle = "#e2e8f0";
+        ctx.fillText(tip, bx + 7, padT + 14);
+      }
+    }
+
+    ctx.restore();
+    this._dirty = false;
+  }
+}
+
+export class CumulativeDepthChart {
+  constructor(canvas) {
+    this.canvas = canvas;
+    this.ctx = canvas.getContext("2d");
+    this.snap = null;
+    this.hoverX = null;
+    this._dirty = true;
+    this._bindMouse();
+  }
+
+  _bindMouse() {
+    this.canvas.addEventListener("mousemove", (e) => {
+      const r = this.canvas.getBoundingClientRect();
+      this.hoverX = e.clientX - r.left;
+      this._dirty = true;
+    });
+    this.canvas.addEventListener("mouseleave", () => {
+      this.hoverX = null;
+      this._dirty = true;
+    });
+  }
+
+  reset() {
+    this.snap = null;
+    this._dirty = true;
+  }
+
+  onBookSnapshot(snap) {
+    this.snap = snap;
+    this._dirty = true;
+  }
+
+  render(force = false) {
+    if (!force && !this._dirty) return;
+    const rect = this.canvas.getBoundingClientRect();
+    if (rect.width < 10 || rect.height < 10) return;
+
+    const dpr = window.devicePixelRatio || 1;
+    const w = Math.round(rect.width * dpr);
+    const h = Math.round(rect.height * dpr);
+    if (this.canvas.width !== w || this.canvas.height !== h) {
+      this.canvas.width = w;
+      this.canvas.height = h;
+    }
+
+    const ctx = this.ctx;
+    ctx.save();
+    ctx.scale(dpr, dpr);
+    const W = rect.width;
+    const H = rect.height;
+
+    ctx.fillStyle = "#060a10";
+    ctx.fillRect(0, 0, W, H);
+
+    const snap = this.snap;
+    if (!snap || (!snap.mid_price && !snap.mark_price)) {
+      ctx.fillStyle = "#475569";
+      ctx.font = "10.5px JetBrains Mono, monospace";
+      ctx.fillText("Waiting for L2 order book depth...", 14, H / 2);
+      ctx.restore();
+      this._dirty = false;
+      return;
+    }
+
+    const mid = snap.mid_price || snap.mark_price;
+    const rawBids = (snap.bids || []).slice(0, 12); // descending price
+    const rawAsks = (snap.asks || []).slice(0, 12); // ascending price
+
+    // Build cumulative step arrays
+    const bidPts = [];
+    let cumB = 0;
+    for (const [p, q] of rawBids) {
+      cumB += q;
+      bidPts.push({ price: p, cum: cumB, qty: q });
+    }
+    const askPts = [];
+    let cumA = 0;
+    for (const [p, q] of rawAsks) {
+      cumA += q;
+      askPts.push({ price: p, cum: cumA, qty: q });
+    }
+
+    const padL = 44;
+    const padR = 14;
+    const padT = 16;
+    const padB = 20;
+    const plotW = Math.max(60, W - padL - padR);
+    const plotH = Math.max(30, H - padT - padB);
+
+    // Symmetric price span centered on Mid so bid/ask collapse is immediately obvious
+    let maxDist = Math.max(12.0, mid * 0.0022);
+    if (bidPts.length) maxDist = Math.max(maxDist, Math.abs(mid - bidPts[bidPts.length - 1].price) * 1.08);
+    if (askPts.length) maxDist = Math.max(maxDist, Math.abs(askPts[askPts.length - 1].price - mid) * 1.08);
+    const minP = mid - maxDist;
+    const maxP = mid + maxDist;
+    const maxCum = Math.max(20, cumB, cumA) * 1.15;
+
+    const xOf = (p) => padL + ((p - minP) / (maxP - minP)) * plotW;
+    const yOf = (q) => padT + plotH - (q / maxCum) * plotH;
+    const baseY = padT + plotH;
+
+    // Subtle horizontal depth gridlines + Y-axis labels
+    ctx.strokeStyle = "rgba(30, 42, 59, 0.5)";
+    ctx.lineWidth = 1;
+    ctx.font = "9.5px JetBrains Mono, monospace";
+    ctx.fillStyle = "#64748b";
+    for (let i = 0; i <= 3; i++) {
+      const y = padT + (plotH * i) / 3;
+      const val = maxCum * (1 - i / 3);
+      ctx.beginPath();
+      ctx.moveTo(padL, Math.round(y) + 0.5);
+      ctx.lineTo(W - padR, Math.round(y) + 0.5);
+      ctx.stroke();
+      ctx.fillText(`${val.toFixed(0)}`, 6, y + 3);
+    }
+
+    // Center Mid-Price dashed axis
+    const midX = xOf(mid);
+    ctx.save();
+    ctx.strokeStyle = "rgba(148, 163, 184, 0.35)";
+    ctx.setLineDash([3, 3]);
+    ctx.beginPath();
+    ctx.moveTo(midX, padT);
+    ctx.lineTo(midX, baseY);
+    ctx.stroke();
+    ctx.restore();
+
+    // Draw Left Emerald Bid Mountain (step area)
+    if (bidPts.length > 0) {
+      const gradB = ctx.createLinearGradient(0, padT, 0, baseY);
+      gradB.addColorStop(0, "rgba(16, 185, 129, 0.42)");
+      gradB.addColorStop(1, "rgba(16, 185, 129, 0.04)");
+
+      ctx.beginPath();
+      ctx.moveTo(xOf(bidPts[0].price), baseY);
+      for (let i = 0; i < bidPts.length; i++) {
+        const x = Math.max(padL, xOf(bidPts[i].price));
+        const y = yOf(bidPts[i].cum);
+        if (i === 0) {
+          ctx.lineTo(x, y);
+        } else {
+          ctx.lineTo(x, yOf(bidPts[i - 1].cum));
+          ctx.lineTo(x, y);
+        }
+      }
+      ctx.lineTo(padL, yOf(bidPts[bidPts.length - 1].cum));
+      ctx.lineTo(padL, baseY);
+      ctx.closePath();
+      ctx.fillStyle = gradB;
+      ctx.fill();
+
+      // Stroke top edge
+      ctx.beginPath();
+      for (let i = 0; i < bidPts.length; i++) {
+        const x = Math.max(padL, xOf(bidPts[i].price));
+        const y = yOf(bidPts[i].cum);
+        if (i === 0) ctx.moveTo(x, y);
+        else {
+          ctx.lineTo(x, yOf(bidPts[i - 1].cum));
+          ctx.lineTo(x, y);
+        }
+      }
+      ctx.lineTo(padL, yOf(bidPts[bidPts.length - 1].cum));
+      ctx.strokeStyle = "#10b981";
+      ctx.lineWidth = 1.6;
+      ctx.stroke();
+    } else {
+      // Visual vacuum callout on left when bids completely evaporated!
+      ctx.fillStyle = "rgba(244, 63, 94, 0.12)";
+      ctx.fillRect(padL, padT, midX - padL, plotH);
+      ctx.fillStyle = "#fb7185";
+      ctx.font = "bold 10.5px JetBrains Mono, monospace";
+      ctx.fillText("⚠ BID VACUUM (0 DEPTH)", padL + 16, padT + plotH * 0.54);
+    }
+
+    // Draw Right Crimson Ask Mountain (step area)
+    if (askPts.length > 0) {
+      const gradA = ctx.createLinearGradient(0, padT, 0, baseY);
+      gradA.addColorStop(0, "rgba(244, 63, 94, 0.42)");
+      gradA.addColorStop(1, "rgba(244, 63, 94, 0.04)");
+
+      ctx.beginPath();
+      ctx.moveTo(xOf(askPts[0].price), baseY);
+      for (let i = 0; i < askPts.length; i++) {
+        const x = Math.min(W - padR, xOf(askPts[i].price));
+        const y = yOf(askPts[i].cum);
+        if (i === 0) {
+          ctx.lineTo(x, y);
+        } else {
+          ctx.lineTo(x, yOf(askPts[i - 1].cum));
+          ctx.lineTo(x, y);
+        }
+      }
+      ctx.lineTo(W - padR, yOf(askPts[askPts.length - 1].cum));
+      ctx.lineTo(W - padR, baseY);
+      ctx.closePath();
+      ctx.fillStyle = gradA;
+      ctx.fill();
+
+      ctx.beginPath();
+      for (let i = 0; i < askPts.length; i++) {
+        const x = Math.min(W - padR, xOf(askPts[i].price));
+        const y = yOf(askPts[i].cum);
+        if (i === 0) ctx.moveTo(x, y);
+        else {
+          ctx.lineTo(x, yOf(askPts[i - 1].cum));
+          ctx.lineTo(x, y);
+        }
+      }
+      ctx.lineTo(W - padR, yOf(askPts[askPts.length - 1].cum));
+      ctx.strokeStyle = "#f43f5e";
+      ctx.lineWidth = 1.6;
+      ctx.stroke();
+    } else {
+      ctx.fillStyle = "rgba(244, 63, 94, 0.12)";
+      ctx.fillRect(midX, padT, W - padR - midX, plotH);
+      ctx.fillStyle = "#fb7185";
+      ctx.font = "bold 10.5px JetBrains Mono, monospace";
+      ctx.fillText("⚠ ASK VACUUM (0 DEPTH)", midX + 16, padT + plotH * 0.54);
+    }
+
+    // Bottom X-axis price ticks (5 symmetric labels centered on MID)
+    ctx.fillStyle = "#7e8fa8";
+    ctx.font = "9.5px JetBrains Mono, monospace";
+    const ticks = [
+      { p: minP + maxDist * 0.1, lbl: `$${(minP + maxDist * 0.1).toFixed(0)}` },
+      { p: minP + maxDist * 0.55, lbl: `$${(minP + maxDist * 0.55).toFixed(0)}` },
+      { p: mid, lbl: `MID $${mid.toFixed(1)}`, hi: true },
+      { p: maxP - maxDist * 0.55, lbl: `$${(maxP - maxDist * 0.55).toFixed(0)}` },
+      { p: maxP - maxDist * 0.1, lbl: `$${(maxP - maxDist * 0.1).toFixed(0)}` },
+    ];
+    for (const t of ticks) {
+      const tx = xOf(t.p);
+      ctx.fillStyle = t.hi ? "#e2e8f0" : "#64748b";
+      const tw = ctx.measureText(t.lbl).width;
+      ctx.fillText(t.lbl, Math.max(padL, Math.min(W - padR - tw, tx - tw / 2)), H - 5);
+    }
+
+    // Legend & Live Evacuation Warning Banner
+    ctx.font = "9.5px JetBrains Mono, monospace";
+    ctx.fillStyle = "#10b981";
+    ctx.fillText(`BIDS ${cumB.toFixed(1)} lots ($${((cumB * mid) / 1000).toFixed(0)}k)`, padL + 6, 12);
+    const askTxt = `ASKS ${cumA.toFixed(1)} lots ($${((cumA * mid) / 1000).toFixed(0)}k)`;
+    ctx.fillStyle = "#f43f5e";
+    ctx.fillText(askTxt, W - padR - ctx.measureText(askTxt).width - 4, 12);
+
+    const evap = snap.liq_evap_pct || 0;
+    if (evap >= 25) {
+      const warnTxt = `⚡ LIQUIDITY EVAPORATED ${evap.toFixed(0)}%`;
+      const wt = ctx.measureText(warnTxt).width + 12;
+      const wx = midX - wt / 2;
+      ctx.fillStyle = evap >= 60 ? "rgba(244, 63, 94, 0.25)" : "rgba(245, 158, 11, 0.22)";
+      ctx.fillRect(wx, 1, wt, 14);
+      ctx.fillStyle = evap >= 60 ? "#fda4af" : "#fcd34d";
+      ctx.fillText(warnTxt, wx + 6, 11);
+    }
+
+    // Hover Tooltip inspecting exact cumulative support/resistance at cursor price
+    if (this.hoverX !== null && this.hoverX >= padL && this.hoverX <= W - padR) {
+      const hp = minP + ((this.hoverX - padL) / plotW) * (maxP - minP);
+      const isBidSide = hp <= mid;
+      let matchCum = 0;
+      if (isBidSide) {
+        for (const pt of bidPts) {
+          if (pt.price >= hp) matchCum = pt.cum;
+        }
+      } else {
+        for (const pt of askPts) {
+          if (pt.price <= hp) matchCum = pt.cum;
+        }
+      }
+
+      ctx.save();
+      ctx.strokeStyle = "rgba(226, 232, 240, 0.4)";
+      ctx.setLineDash([2, 2]);
+      ctx.beginPath();
+      ctx.moveTo(this.hoverX, padT);
+      ctx.lineTo(this.hoverX, baseY);
+      ctx.stroke();
+      ctx.restore();
+
+      const tip = `${isBidSide ? "BID" : "ASK"} @ $${hp.toFixed(1)} · Cum ${matchCum.toFixed(1)} lots ($${((matchCum * hp) / 1000).toFixed(0)}k)`;
+      const tw = ctx.measureText(tip).width + 12;
+      const tx = Math.min(W - padR - tw - 4, Math.max(padL + 4, this.hoverX - tw / 2));
+      ctx.fillStyle = "rgba(11, 16, 24, 0.94)";
+      ctx.strokeStyle = isBidSide ? "#10b981" : "#f43f5e";
+      ctx.fillRect(tx, padT + 4, tw, 17);
+      ctx.strokeRect(tx, padT + 4, tw, 17);
+      ctx.fillStyle = "#e2e8f0";
+      ctx.fillText(tip, tx + 6, padT + 16);
     }
 
     ctx.restore();
@@ -489,7 +888,6 @@ export class DepthHeatmapChart {
       }
     }
 
-    // Mid-price trace over heatmap
     ctx.strokeStyle = "rgba(226, 232, 240, 0.9)";
     ctx.lineWidth = 1.3;
     ctx.beginPath();
@@ -501,7 +899,6 @@ export class DepthHeatmapChart {
     }
     ctx.stroke();
 
-    // Right price labels
     ctx.fillStyle = "#7e8fa8";
     ctx.font = "9.5px JetBrains Mono, monospace";
     ctx.fillText(`$${maxP.toFixed(0)}`, plotW + 5, 12);

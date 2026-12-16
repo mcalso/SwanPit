@@ -91,11 +91,12 @@
         <div class="panel panel-kline">
           <div class="panel-hdr">
             <div class="hdr-left">
-              <span>ENDOGENOUS K-LINE</span>
+              <span>K-LINE</span>
               <div class="tf-group">
                 <button class="tf-btn" data-tf="0.5">0.5S</button>
                 <button class="tf-btn active" data-tf="1">1S</button>
                 <button class="tf-btn" data-tf="5">5S</button>
+                <button class="tf-btn" data-tf="15">15S</button>
               </div>
               <span id="ohlcReadout" class="ohlc-readout mono muted">O — H — L — C —</span>
             </div>
@@ -113,11 +114,17 @@
 
         <div class="panel panel-heatmap">
           <div class="panel-hdr">
-            <span>L2 LIQUIDITY DEPTH HEATMAP <small class="muted">(BID EMERALD / ASK CRIMSON)</small></span>
+            <div class="hdr-left">
+              <span>MARKET DEPTH</span>
+              <div class="tf-group">
+                <button class="depth-btn active" data-depth="curve">DEPTH CURVE</button>
+                <button class="depth-btn" data-depth="heatmap">HEATMAP</button>
+              </div>
+            </div>
             <span id="peakEvapBadge" class="badge mono">PEAK EVAP 0.0%</span>
           </div>
           <div class="canvas-wrap">
-            <canvas id="heatmapCanvas"></canvas>
+            <canvas id="depthCanvas"></canvas>
           </div>
         </div>
 
@@ -156,10 +163,10 @@
               </div>
               <div class="action-row mm-row">
                 <span class="muted mini-label">MM OVERRIDE:</span>
-                <button class="chip" data-mm="NORMAL">NORMAL</button>
-                <button class="chip chip-amber" data-mm="DEFENSIVE_WIDEN">WIDEN</button>
-                <button class="chip chip-red" data-mm="PULL_ALL_BIDS">PULL BIDS</button>
-                <button class="chip chip-red" data-mm="PULL_ALL">PULL ALL</button>
+                <button class="chip chip-mm active" data-mm="NORMAL">NORMAL</button>
+                <button class="chip chip-mm chip-amber" data-mm="DEFENSIVE_WIDEN">WIDEN</button>
+                <button class="chip chip-mm chip-red" data-mm="PULL_ALL_BIDS">PULL BIDS</button>
+                <button class="chip chip-mm chip-red" data-mm="PULL_ALL">PULL ALL</button>
               </div>
             </div>
           </div>

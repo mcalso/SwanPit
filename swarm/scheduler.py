@@ -91,6 +91,7 @@ class SwarmScheduler:
         self.mm_control_history: list[dict[str, Any]] = []
         self.peak_liq_evap_pct: float = 0.0
         self.peak_spread_bps: float = 0.0
+        self.manual_mm_override_until_ns: int = 0
 
         self._sim_ts_ns: int = 0
         self._barrier_seq: int = 0
@@ -521,6 +522,8 @@ class SwarmScheduler:
 
         # 2. Execute primary action
         if act.action_type == "mm_control" and persona.can_control_mm and act.mm_params is not None:
+            if self._sim_ts_ns < self.manual_mm_override_until_ns:
+                return
             mp = act.mm_params
             req = UpdateMMParamsReq(
                 account_id=persona.account_id,
