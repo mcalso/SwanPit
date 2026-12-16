@@ -399,6 +399,26 @@ html, body {
   flex: 1 1 auto;
 }
 
+.leg-toggle {
+  background: transparent;
+  border: 1px solid transparent;
+  border-radius: 3px;
+  font-family: var(--mono);
+  font-size: 9px;
+  font-weight: 700;
+  padding: 1px 4px;
+  cursor: pointer;
+  transition: opacity 0.12s, background 0.12s;
+}
+.leg-toggle:hover {
+  background: var(--bg-3);
+  border-color: var(--border);
+}
+.leg-toggle.off {
+  opacity: 0.34;
+  text-decoration: line-through;
+}
+
 .leg-cyan { color: var(--cyan); }
 .leg-cyan-dash { color: #7dd3fc; }
 .leg-red { color: var(--crimson); }

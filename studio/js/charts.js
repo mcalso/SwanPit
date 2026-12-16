@@ -24,11 +24,17 @@ export class KlineChart {
     this.maxRawTrades = 30000;
     this.maxRawMarks = 12000;
 
-    // Interactive viewport state (TradingView-style zoom & pan)
-    this.barSpacing = 12;      // px per candle [3.5 .. 46]
-    this.autoZoom = true;      // auto-fit spacing until user zooms manually
-    this.rightOffsetBars = 0;  // 0 = pinned to live latest candle; >0 = panned left into history
-    this.yScaleMult = 1.0;     // 1.0 = auto-fit Y to visible bars; drag right axis to stretch/compress
+    // Interactive viewport state (exact continuous TradingView-style zoom & pan)
+    this.barSpacing = 12;      // px per candle [3.0 .. 64]
+    this.autoZoom = true;      // auto-fit spacing until user zooms/pans manually
+    this.rightOffsetBars = 0;  // float: 0 = pinned to live latest bar; >0 = panned left; <0 = right whitespace
+    this.yScaleMult = 1.0;     // 1.0 = auto-fit Y strictly to visible bars; drag right axis to stretch
+    this.overlays = {
+      mark: false,             // Off by default so OHLC candlesticks stay razor-sharp; toggle in legend
+      wire: true,              // Real Black Swan shocks only (drawn subtly behind candles)
+      liq: true,
+      guard: true,
+    };
     this.hoverX = null;
     this.hoverY = null;
     this._dragMode = null;     // null | 'pan' | 'yscale'
@@ -43,41 +49,84 @@ export class KlineChart {
     this._bindMouse();
   }
 
+  setOverlay(name, enabled) {
+    if (name in this.overlays) {
+      this.overlays[name] = Boolean(enabled);
+      this._dirty = true;
+    }
+  }
+
+  toggleOverlay(name) {
+    if (name in this.overlays) {
+      this.overlays[name] = !this.overlays[name];
+      this._dirty = true;
+      return this.overlays[name];
+    }
+    return false;
+  }
+
   onViewChange(cb) {
     this._onViewChange = cb;
+  }
+
+  _rightEdgeX(plotW) {
+    return plotW - 14;
+  }
+
+  _indexToX(idx, plotW) {
+    const rightIdx = this.candles.length - 1 - this.rightOffsetBars;
+    return this._rightEdgeX(plotW) - (rightIdx - idx) * this.barSpacing - this.barSpacing * 0.5;
+  }
+
+  _xToIndex(mx, plotW) {
+    const rightIdx = this.candles.length - 1 - this.rightOffsetBars;
+    return rightIdx - (this._rightEdgeX(plotW) - mx) / this.barSpacing + 0.5;
+  }
+
+  _clampOffset(offset, plotW, spacing) {
+    const visibleCapacity = plotW / Math.max(3, spacing);
+    const minOffset = -Math.max(4, visibleCapacity * 0.55);
+    const maxOffset = Math.max(0, this.candles.length - 2);
+    return Math.max(minOffset, Math.min(maxOffset, offset));
   }
 
   _notifyViewChange() {
     if (this._onViewChange) {
       this._onViewChange({
-        isLiveEdge: this.rightOffsetBars < 0.5,
-        isCustomZoom: !this.autoZoom || Math.abs(this.yScaleMult - 1.0) > 0.02 || this.rightOffsetBars >= 0.5,
+        isLiveEdge: Math.abs(this.rightOffsetBars) < 0.5,
+        isCustomZoom: !this.autoZoom || Math.abs(this.yScaleMult - 1.0) > 0.02 || Math.abs(this.rightOffsetBars) >= 0.5,
         barSpacing: this.barSpacing,
       });
     }
   }
 
-  zoomBy(factor, anchorRatio = 0.85) {
+  zoomAtPixel(factor, anchorPx = null) {
+    if (this.candles.length === 0) return;
     const rect = this.canvas.getBoundingClientRect();
     const plotW = Math.max(40, rect.width - this._padR);
     const oldSpacing = this.barSpacing;
-    // Prevent zooming out far past available history into a huge empty left void
-    const fitAllSpacing = (plotW - 20) / Math.max(20, this.candles.length);
-    const minSpacing = factor < 1 ? Math.min(oldSpacing, Math.max(3.5, Math.min(10, fitAllSpacing))) : 3.5;
-    const nextSpacing = Math.max(minSpacing, Math.min(46, oldSpacing * factor));
-    if (Math.abs(nextSpacing - oldSpacing) < 0.01) return;
+    const nextSpacing = Math.max(3.0, Math.min(64.0, oldSpacing * factor));
+    if (Math.abs(nextSpacing - oldSpacing) < 0.005) return;
+
+    // Default anchor to dead center of the plot (for +/- buttons); cursor X for wheel/pinch!
+    const mx = anchorPx === null ? plotW * 0.5 : Math.max(4, Math.min(plotW - 4, anchorPx));
+    // Exact fractional bar index currently under pixel mx (0.00px drift!)
+    const anchorIdx = this._xToIndex(mx, plotW);
 
     this.autoZoom = false;
-    // Keep candle under anchorRatio (e.g. cursor X) anchored while zooming
-    const barsFromRight = ((1 - anchorRatio) * plotW) / oldSpacing;
-    const newBarsFromRight = ((1 - anchorRatio) * plotW) / nextSpacing;
-    if (this.rightOffsetBars > 0 || anchorRatio < 0.92) {
-      const maxOffset = Math.max(0, this.candles.length - 5);
-      this.rightOffsetBars = Math.max(0, Math.min(maxOffset, this.rightOffsetBars + (barsFromRight - newBarsFromRight)));
-    }
     this.barSpacing = nextSpacing;
+    const newRightIdx = anchorIdx + (this._rightEdgeX(plotW) - mx) / nextSpacing - 0.5;
+    const targetOffset = this.candles.length - 1 - newRightIdx;
+    this.rightOffsetBars = this._clampOffset(targetOffset, plotW, nextSpacing);
+
     this._dirty = true;
     this._notifyViewChange();
+  }
+
+  zoomBy(factor, anchorRatio = 0.5) {
+    const rect = this.canvas.getBoundingClientRect();
+    const plotW = Math.max(40, rect.width - this._padR);
+    this.zoomAtPixel(factor, plotW * anchorRatio);
   }
 
   resetView() {
@@ -105,21 +154,21 @@ export class KlineChart {
         const mx = e.clientX - r.left;
         const plotW = Math.max(40, r.width - this._padR);
 
-        // Horizontal trackpad swipe pans history; vertical wheel/pinch zooms X-axis!
-        if (Math.abs(e.deltaX) > Math.abs(e.deltaY) && Math.abs(e.deltaX) > 2) {
-          const maxOffset = Math.max(0, this.candles.length - 5);
-          this.rightOffsetBars = Math.max(
-            0,
-            Math.min(maxOffset, this.rightOffsetBars - e.deltaX / Math.max(4, this.barSpacing))
-          );
+        // Horizontal trackpad swipe pans history smoothly
+        if (!e.ctrlKey && Math.abs(e.deltaX) > Math.abs(e.deltaY) && Math.abs(e.deltaX) > 1.5) {
+          this.autoZoom = false;
+          const nextOff = this.rightOffsetBars - e.deltaX / Math.max(3, this.barSpacing);
+          this.rightOffsetBars = this._clampOffset(nextOff, plotW, this.barSpacing);
           this._dirty = true;
           this._notifyViewChange();
           return;
         }
 
-        const anchorRatio = Math.max(0.05, Math.min(0.98, mx / plotW));
-        const factor = e.deltaY < 0 ? 1.18 : 1 / 1.18;
-        this.zoomBy(factor, anchorRatio);
+        // Smooth proportional exponential zoom for BOTH mouse wheel notches AND MacBook trackpad/pinch!
+        const clampedDy = Math.max(-120, Math.min(120, e.deltaY));
+        const sensitivity = e.ctrlKey ? 0.0085 : 0.0028;
+        const factor = Math.exp(-clampedDy * sensitivity);
+        this.zoomAtPixel(factor, mx);
       },
       { passive: false }
     );
@@ -148,14 +197,12 @@ export class KlineChart {
       const r = this.canvas.getBoundingClientRect();
       const mx = e.clientX - r.left;
       const my = e.clientY - r.top;
+      const plotW = Math.max(40, r.width - this._padR);
 
       if (this._dragMode === "pan") {
         const dx = mx - this._dragStartX;
-        const maxOffset = Math.max(0, this.candles.length - 5);
-        this.rightOffsetBars = Math.max(
-          0,
-          Math.min(maxOffset, this._dragStartOffset + dx / Math.max(3.5, this.barSpacing))
-        );
+        const nextOff = this._dragStartOffset + dx / Math.max(3.0, this.barSpacing);
+        this.rightOffsetBars = this._clampOffset(nextOff, plotW, this.barSpacing);
         this._dirty = true;
         this._notifyViewChange();
         return;
@@ -268,13 +315,14 @@ export class KlineChart {
         trades: 0,
       };
       this.candles.push(last);
-      if (this.rightOffsetBars > 0) {
-        // Keep viewport anchored on historical candles while new live bars append on right!
+      const freezeView = Math.abs(this.rightOffsetBars) >= 0.5;
+      if (freezeView) {
+        // Keep candles frozen in place while live bars grow into right whitespace or off-screen!
         this.rightOffsetBars += 1;
       }
       if (this.candles.length > this.maxCandles) {
         this.candles.shift();
-        if (this.rightOffsetBars > 0) this.rightOffsetBars = Math.max(0, this.rightOffsetBars - 1);
+        if (freezeView) this.rightOffsetBars -= 1;
       }
     }
   }
@@ -431,39 +479,47 @@ export class KlineChart {
       return;
     }
 
-    // Compute visible slice using interactive barSpacing & rightOffsetBars!
+    // Exact continuous viewport math (zero integer snapping or slice-edge teleporting!)
     if (this.autoZoom) {
       const targetBars = Math.max(20, Math.min(110, candles.length));
-      const ideal = (plotW - 22) / targetBars;
+      const ideal = (plotW - 24) / targetBars;
       this.barSpacing = Math.max(4.5, Math.min(22, ideal));
     }
     const slotW = this.barSpacing;
-    const candleW = Math.max(2, Math.floor(slotW * 0.64));
-    const maxVisible = Math.max(4, Math.floor((plotW - 14) / slotW));
+    const candleW = Math.max(2, Math.floor(slotW * 0.66));
 
-    const maxOffset = Math.max(0, candles.length - 5);
-    const offsetInt = Math.min(maxOffset, Math.max(0, Math.round(this.rightOffsetBars)));
-    const endIdx = Math.max(1, candles.length - offsetInt);
-    const startIdx = Math.max(0, endIdx - maxVisible);
-    const visible = candles.slice(startIdx, endIdx);
+    // Determine exact visible bar index span [startIdx .. endIdx] from continuous coordinate map
+    const rawStart = Math.floor(this._xToIndex(0, plotW)) - 1;
+    const rawEnd = Math.ceil(this._xToIndex(plotW, plotW)) + 1;
+    const startIdx = Math.max(0, Math.min(candles.length - 1, rawStart));
+    const endIdx = Math.max(startIdx, Math.min(candles.length - 1, rawEnd));
 
     // Dynamic Y-axis auto-fit STRICTLY to currently visible bars (multiplied by optional manual yScaleMult)
     let minP = Infinity;
     let maxP = -Infinity;
     let maxVol = 1e-6;
-    for (const c of visible) {
+    for (let i = startIdx; i <= endIdx; i++) {
+      const c = candles[i];
+      const cx = this._indexToX(i, plotW);
+      if (cx + slotW < 0 || cx - slotW > plotW) continue;
       if (c.low < minP) minP = c.low;
       if (c.high > maxP) maxP = c.high;
       if (c.vol > maxVol) maxVol = c.vol;
-      const mp = this.markByBucket.get(c.bucket);
-      if (mp !== undefined) {
-        if (mp < minP) minP = mp;
-        if (mp > maxP) maxP = mp;
+      if (this.overlays.mark) {
+        const mp = this.markByBucket.get(c.bucket);
+        if (mp !== undefined) {
+          if (mp < minP) minP = mp;
+          if (mp > maxP) maxP = mp;
+        }
       }
+    }
+    if (!Number.isFinite(minP) || !Number.isFinite(maxP)) {
+      const fb = candles[candles.length - 1];
+      minP = fb.low;
+      maxP = fb.high;
     }
     const midDomain = (minP + maxP) * 0.5;
     const rawSpan = maxP - minP;
-    // Allow microscopic zoom down to $6 vertical span when zoomed into quiet bars!
     const minSpan = Math.max(6.0, midDomain * 0.0006);
     const baseSpan = rawSpan < minSpan ? minSpan : rawSpan * 1.24;
     const effSpan = baseSpan * this.yScaleMult;
@@ -473,7 +529,7 @@ export class KlineChart {
     const yOf = (p) => padT + ((maxP - p) / (maxP - minP)) * priceH;
 
     // Horizontal gridlines & right price axis
-    ctx.strokeStyle = "rgba(30, 42, 59, 0.55)";
+    ctx.strokeStyle = "rgba(30, 42, 59, 0.45)";
     ctx.lineWidth = 1;
     ctx.font = "10px JetBrains Mono, monospace";
     ctx.fillStyle = "#7e8fa8";
@@ -496,16 +552,73 @@ export class KlineChart {
     ctx.lineTo(W, volTop);
     ctx.stroke();
 
-    // Right-aligned live stream (standard exchange chart layout)
-    const startX = Math.max(8, plotW - visible.length * slotW - 10);
+    // Clip plot area so partially panned edge candles never bleed into the right price axis
+    ctx.save();
+    ctx.beginPath();
+    ctx.rect(0, 0, plotW, volTop + volH);
+    ctx.clip();
+
     const bucketToX = new Map();
+    for (let i = startIdx; i <= endIdx; i++) {
+      bucketToX.set(candles[i].bucket, this._indexToX(i, plotW));
+    }
 
-    // Candles & Volume
-    for (let i = 0; i < visible.length; i++) {
-      const c = visible[i];
-      const cx = startX + i * slotW + slotW * 0.5;
-      bucketToX.set(c.bucket, cx);
+    // 1. Subtle WIRE shock hairlines BEHIND candles (never loud or obstructing!)
+    if (this.overlays.wire) {
+      let lastWireLabelX = -1e9;
+      const drawnShockBuckets = new Set();
+      for (const m of this.markers) {
+        if (m.kind !== "shock") continue;
+        const x = bucketToX.get(m.bucket);
+        if (x === undefined || drawnShockBuckets.has(m.bucket)) continue;
+        drawnShockBuckets.add(m.bucket);
+        ctx.save();
+        ctx.strokeStyle = "rgba(56, 189, 248, 0.24)";
+        ctx.setLineDash([2, 5]);
+        ctx.lineWidth = 1;
+        ctx.beginPath();
+        ctx.moveTo(Math.round(x) + 0.5, padT + 14);
+        ctx.lineTo(Math.round(x) + 0.5, padT + priceH);
+        ctx.stroke();
+        ctx.setLineDash([]);
+        if (x - lastWireLabelX >= 44) {
+          ctx.fillStyle = "rgba(56, 189, 248, 0.14)";
+          ctx.fillRect(x - 16, padT, 32, 12);
+          ctx.fillStyle = "#38bdf8";
+          ctx.font = "bold 8px JetBrains Mono, monospace";
+          ctx.fillText("WIRE", x - 11, padT + 9);
+          lastWireLabelX = x;
+        }
+        ctx.restore();
+      }
+    }
 
+    // 2. Optional Mark Price curve BEHIND candles (toggleable via header legend)
+    if (this.overlays.mark) {
+      ctx.strokeStyle = "rgba(56, 189, 248, 0.55)";
+      ctx.lineWidth = 1.1;
+      ctx.beginPath();
+      let markStarted = false;
+      for (let i = startIdx; i <= endIdx; i++) {
+        const c = candles[i];
+        const mp = this.markByBucket.get(c.bucket);
+        if (mp === undefined) continue;
+        const x = this._indexToX(i, plotW);
+        const y = yOf(mp);
+        if (!markStarted) {
+          ctx.moveTo(x, y);
+          markStarted = true;
+        } else {
+          ctx.lineTo(x, y);
+        }
+      }
+      if (markStarted) ctx.stroke();
+    }
+
+    // 3. Crisp OHLC Candlesticks & Volume (always the clean visual hero!)
+    for (let i = startIdx; i <= endIdx; i++) {
+      const c = candles[i];
+      const cx = this._indexToX(i, plotW);
       const isUp = c.close >= c.open;
       const isFlat = c.trades === 0;
       const color = isFlat ? "#475569" : isUp ? "#10b981" : "#f43f5e";
@@ -534,64 +647,20 @@ export class KlineChart {
       }
     }
 
-    // Smooth monotonic Mark Price curve
-    ctx.strokeStyle = "#38bdf8";
-    ctx.lineWidth = 1.4;
-    ctx.beginPath();
-    let markStarted = false;
-    for (let i = 0; i < visible.length; i++) {
-      const c = visible[i];
-      const mp = this.markByBucket.get(c.bucket);
-      if (mp === undefined) continue;
-      const x = startX + i * slotW + slotW * 0.5;
-      const y = yOf(mp);
-      if (!markStarted) {
-        ctx.moveTo(x, y);
-        markStarted = true;
-      } else {
-        ctx.lineTo(x, y);
-      }
-    }
-    if (markStarted) ctx.stroke();
-
-    // Event markers (WIRE / LIQ / GUARD) with label collision guard & cluster deduplication
-    let lastWireLabelX = -1e9;
-    const drawnShockBuckets = new Set();
+    // 4. Clustered LIQ / GUARD markers (clean deduplication, toggleable)
     const pointClusters = new Map();
-
     for (const m of this.markers) {
+      if (m.kind === "liquidation" && !this.overlays.liq) continue;
+      if (m.kind === "guardrail" && !this.overlays.guard) continue;
+      if (m.kind !== "liquidation" && m.kind !== "guardrail") continue;
       const x = bucketToX.get(m.bucket);
       if (x === undefined) continue;
-      if (m.kind === "shock") {
-        if (drawnShockBuckets.has(m.bucket)) continue;
-        drawnShockBuckets.add(m.bucket);
-        ctx.save();
-        ctx.strokeStyle = "rgba(56, 189, 248, 0.78)";
-        ctx.setLineDash([4, 3]);
-        ctx.lineWidth = 1.2;
-        ctx.beginPath();
-        ctx.moveTo(x, padT);
-        ctx.lineTo(x, padT + priceH);
-        ctx.stroke();
-        ctx.setLineDash([]);
-        if (x - lastWireLabelX >= 40) {
-          ctx.fillStyle = "#38bdf8";
-          ctx.font = "bold 9px JetBrains Mono, monospace";
-          ctx.fillText("WIRE", x + 3, padT + 10);
-          lastWireLabelX = x;
-        }
-        ctx.restore();
-      } else if (m.kind === "liquidation" || m.kind === "guardrail") {
-        const y = Math.min(padT + priceH - 6, Math.max(padT + 8, yOf(m.price)));
-        const yBin = Math.round(y / 11);
-        const key = `${m.kind}:${m.bucket}:${yBin}`;
-        const prev = pointClusters.get(key);
-        if (prev) {
-          prev.count += 1;
-        } else {
-          pointClusters.set(key, { kind: m.kind, x, y, count: 1 });
-        }
-      }
+      const y = Math.min(padT + priceH - 6, Math.max(padT + 8, yOf(m.price)));
+      const yBin = Math.round(y / 11);
+      const key = `${m.kind}:${m.bucket}:${yBin}`;
+      const prev = pointClusters.get(key);
+      if (prev) prev.count += 1;
+      else pointClusters.set(key, { kind: m.kind, x, y, count: 1 });
     }
 
     for (const cl of pointClusters.values()) {
@@ -606,9 +675,9 @@ export class KlineChart {
       } else {
         ctx.fillStyle = "#f59e0b";
         ctx.beginPath();
-        ctx.moveTo(cl.x, cl.y - 5);
+        ctx.moveTo(cl.x, cl.y - 4.5);
         ctx.lineTo(cl.x + 4, cl.y);
-        ctx.lineTo(cl.x, cl.y + 5);
+        ctx.lineTo(cl.x, cl.y + 4.5);
         ctx.lineTo(cl.x - 4, cl.y);
         ctx.closePath();
         ctx.fill();
@@ -620,11 +689,13 @@ export class KlineChart {
       }
     }
 
-    // Current price dashed line & pill (always shows latest live close if inside visible Y range)
+    ctx.restore(); // end plot clip
+
+    // Current price subtle dashed line & right-axis pill
     const liveC = candles[candles.length - 1];
     const yNow = Math.max(padT + 8, Math.min(padT + priceH - 8, yOf(liveC.close)));
-    ctx.strokeStyle = "rgba(226, 232, 240, 0.35)";
-    ctx.setLineDash([2, 3]);
+    ctx.strokeStyle = "rgba(148, 163, 184, 0.28)";
+    ctx.setLineDash([2, 4]);
     ctx.beginPath();
     ctx.moveTo(0, yNow);
     ctx.lineTo(plotW, yNow);
@@ -637,50 +708,60 @@ export class KlineChart {
     ctx.font = "bold 10px JetBrains Mono, monospace";
     ctx.fillText(liveC.close.toFixed(1), plotW + 5, yNow + 3);
 
-    // Uniform X-axis time ticks (exact tfSec per bar)
+    // Uniform X-axis time ticks spaced cleanly (>= 64px apart)
     ctx.fillStyle = "#64748b";
     ctx.font = "9px JetBrains Mono, monospace";
-    const stepIdx = Math.max(1, Math.ceil(visible.length / 7));
-    for (let i = 0; i < visible.length; i += stepIdx) {
-      const c = visible[i];
-      const cx = startX + i * slotW;
-      ctx.fillText(fmtTimeSec(c.bucket * this.tfSec), cx, H - 5);
+    const stepBars = Math.max(1, Math.ceil(68 / Math.max(3, slotW)));
+    const firstTickIdx = Math.ceil(startIdx / stepBars) * stepBars;
+    for (let i = firstTickIdx; i <= endIdx; i += stepBars) {
+      const cx = this._indexToX(i, plotW);
+      if (cx < 6 || cx > plotW - 32) continue;
+      ctx.fillText(fmtTimeSec(candles[i].bucket * this.tfSec), cx - 14, H - 5);
     }
 
-    // Interactive Hover Crosshair + Candle Interval Tooltip
-    if (this.hoverX !== null && this.hoverX >= startX && this.hoverX <= plotW) {
-      const idx = Math.floor((this.hoverX - startX) / slotW);
-      if (idx >= 0 && idx < visible.length) {
-        const hc = visible[idx];
-        const hx = startX + idx * slotW + slotW * 0.5;
-
-        ctx.save();
-        ctx.strokeStyle = "rgba(148, 163, 184, 0.35)";
-        ctx.setLineDash([3, 3]);
-        ctx.beginPath();
-        ctx.moveTo(hx, padT);
-        ctx.lineTo(hx, volTop + volH);
-        ctx.stroke();
-        if (this.hoverY >= padT && this.hoverY <= padT + priceH) {
+    // Interactive Hover Crosshair + Candle Interval Tooltip (exact _xToIndex mapping!)
+    if (this.hoverX !== null && this.hoverX >= 0 && this.hoverX <= plotW) {
+      const idx = Math.round(this._xToIndex(this.hoverX, plotW));
+      if (idx >= 0 && idx < candles.length) {
+        const hc = candles[idx];
+        const hx = this._indexToX(idx, plotW);
+        if (hx >= 0 && hx <= plotW) {
+          ctx.save();
+          ctx.strokeStyle = "rgba(148, 163, 184, 0.32)";
+          ctx.setLineDash([3, 3]);
           ctx.beginPath();
-          ctx.moveTo(0, this.hoverY);
-          ctx.lineTo(plotW, this.hoverY);
+          ctx.moveTo(Math.round(hx) + 0.5, padT);
+          ctx.lineTo(Math.round(hx) + 0.5, volTop + volH);
           ctx.stroke();
-        }
-        ctx.restore();
+          if (this.hoverY >= padT && this.hoverY <= padT + priceH) {
+            ctx.beginPath();
+            ctx.moveTo(0, Math.round(this.hoverY) + 0.5);
+            ctx.lineTo(plotW, Math.round(this.hoverY) + 0.5);
+            ctx.stroke();
+            // Hover price pill on right axis
+            const hp = maxP - ((this.hoverY - padT) / priceH) * (maxP - minP);
+            ctx.setLineDash([]);
+            ctx.fillStyle = "#1e293b";
+            ctx.fillRect(plotW + 2, this.hoverY - 7, padR - 4, 14);
+            ctx.fillStyle = "#e2e8f0";
+            ctx.font = "9px JetBrains Mono, monospace";
+            ctx.fillText(hp.toFixed(1), plotW + 5, this.hoverY + 3);
+          }
+          ctx.restore();
 
-        const t0 = fmtTimeSec(hc.bucket * this.tfSec);
-        const t1 = fmtTimeSec((hc.bucket + 1) * this.tfSec);
-        const tip = `[${t0}–${t1}]  O:${hc.open.toFixed(1)}  H:${hc.high.toFixed(1)}  L:${hc.low.toFixed(1)}  C:${hc.close.toFixed(1)}  V:${hc.vol.toFixed(1)}`;
-        ctx.font = "10px JetBrains Mono, monospace";
-        const tw = ctx.measureText(tip).width + 14;
-        const bx = Math.min(plotW - tw - 6, Math.max(8, hx - tw / 2));
-        ctx.fillStyle = "rgba(11, 16, 24, 0.94)";
-        ctx.strokeStyle = "#2d3e57";
-        ctx.fillRect(bx, padT + 2, tw, 18);
-        ctx.strokeRect(bx, padT + 2, tw, 18);
-        ctx.fillStyle = "#e2e8f0";
-        ctx.fillText(tip, bx + 7, padT + 14);
+          const t0 = fmtTimeSec(hc.bucket * this.tfSec);
+          const t1 = fmtTimeSec((hc.bucket + 1) * this.tfSec);
+          const tip = `[${t0}–${t1}]  O:${hc.open.toFixed(1)}  H:${hc.high.toFixed(1)}  L:${hc.low.toFixed(1)}  C:${hc.close.toFixed(1)}  V:${hc.vol.toFixed(1)}`;
+          ctx.font = "10px JetBrains Mono, monospace";
+          const tw = ctx.measureText(tip).width + 14;
+          const bx = Math.min(plotW - tw - 6, Math.max(8, hx - tw / 2));
+          ctx.fillStyle = "rgba(11, 16, 24, 0.94)";
+          ctx.strokeStyle = "#2d3e57";
+          ctx.fillRect(bx, padT + 2, tw, 18);
+          ctx.strokeRect(bx, padT + 2, tw, 18);
+          ctx.fillStyle = "#e2e8f0";
+          ctx.fillText(tip, bx + 7, padT + 14);
+        }
       }
     }
 

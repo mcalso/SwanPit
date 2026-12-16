@@ -553,18 +553,26 @@ function bindEvents() {
       kline.setTimeframe(Number(btn.dataset.tf));
       const c = kline.latestCandle();
       if (c) {
-        $("ohlcReadout").textContent = `[${btn.textContent}] O ${c.open.toFixed(1)}  H ${c.high.toFixed(1)}  L ${c.low.toFixed(1)}  C ${c.close.toFixed(1)}`;
+        $("ohlcReadout").textContent = `O ${c.open.toFixed(1)} H ${c.high.toFixed(1)} L ${c.low.toFixed(1)} C ${c.close.toFixed(1)}`;
       }
       kline.render(true);
     };
   });
 
+  document.querySelectorAll(".leg-toggle[data-overlay]").forEach((btn) => {
+    btn.onclick = () => {
+      const on = kline.toggleOverlay(btn.dataset.overlay);
+      btn.classList.toggle("off", !on);
+      kline.render(true);
+    };
+  });
+
   $("btnZoomIn").onclick = () => {
-    kline.zoomBy(1.35, 0.88);
+    kline.zoomBy(1.35, 0.5);
     kline.render(true);
   };
   $("btnZoomOut").onclick = () => {
-    kline.zoomBy(1 / 1.35, 0.88);
+    kline.zoomBy(1 / 1.35, 0.5);
     kline.render(true);
   };
   $("btnZoomFit").onclick = () => {

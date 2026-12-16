@@ -202,9 +202,12 @@ public:
       on_batch_cancel(bc);
     }
 
+    const QtyLot hard_cap = cfg_.max_inventory_qty * 3;
+    const bool over_long_soft = (position_qty_ >= cfg_.max_inventory_qty);
+    const bool over_short_soft = (position_qty_ <= -cfg_.max_inventory_qty);
     const bool quote_bids = (effective != MMRegimeMode::PullAllBids) &&
-                            (position_qty_ < cfg_.max_inventory_qty);
-    const bool quote_asks = (position_qty_ > -cfg_.max_inventory_qty);
+                            (position_qty_ < hard_cap);
+    const bool quote_asks = (position_qty_ > -hard_cap);
     if (effective == MMRegimeMode::PullAllBids) {
       ++toxicity_pull_count_;
     }
@@ -242,14 +245,19 @@ public:
         1.0,
         80.0);
 
+    const double bid_extra_bps = over_long_soft ? 18.0 : 0.0;
+    const double ask_extra_bps = over_short_soft ? 18.0 : 0.0;
+    const double bid_size_scale = over_long_soft ? 0.30 : 1.0;
+    const double ask_size_scale = over_short_soft ? 0.30 : 1.0;
+
     const PriceTick best_bid_q = std::max<PriceTick>(
         1,
         reservation_px - static_cast<PriceTick>(std::llround(
-                             static_cast<double>(ref_mid) * half_spread_bps / 10'000.0)));
+                             static_cast<double>(ref_mid) * (half_spread_bps + bid_extra_bps) / 10'000.0)));
     const PriceTick best_ask_q = std::max<PriceTick>(
         best_bid_q + 1,
         reservation_px + static_cast<PriceTick>(std::llround(
-                             static_cast<double>(ref_mid) * half_spread_bps / 10'000.0)));
+                             static_cast<double>(ref_mid) * (half_spread_bps + ask_extra_bps) / 10'000.0)));
 
     const int32_t quoted_spread_bps =
         static_cast<int32_t>(std::llround(static_cast<double>(best_ask_q - best_bid_q) * 10'000.0 /
@@ -261,11 +269,11 @@ public:
           std::llround(static_cast<double>(ref_mid) * (step_bps * lvl) / 10'000.0));
       // Deeper levels carry gradually larger size (1.0x -> 2.4x)
       const double lvl_size_mult = (1.0 + 0.2 * static_cast<double>(lvl)) * depth_scale;
-      const QtyLot lvl_qty =
-          std::max<QtyLot>(kQtyScale, static_cast<QtyLot>(std::llround(
-                                          static_cast<double>(cfg_.base_level_qty) * lvl_size_mult)));
 
       if (quote_bids) {
+        const QtyLot bid_qty =
+            std::max<QtyLot>(kQtyScale, static_cast<QtyLot>(std::llround(
+                                            static_cast<double>(cfg_.base_level_qty) * lvl_size_mult * bid_size_scale)));
         const PriceTick bp = std::max<PriceTick>(1, best_bid_q - offset_ticks);
         NewOrderReq ord{};
         ord.client_order_id = ++next_coid_;
@@ -274,11 +282,14 @@ public:
         ord.order_type = OrderType::Limit;
         ord.tif = TimeInForce::PostOnly;
         ord.price = bp;
-        ord.qty = lvl_qty;
+        ord.qty = bid_qty;
         on_new_order(ord);
       }
 
       if (quote_asks) {
+        const QtyLot ask_qty =
+            std::max<QtyLot>(kQtyScale, static_cast<QtyLot>(std::llround(
+                                            static_cast<double>(cfg_.base_level_qty) * lvl_size_mult * ask_size_scale)));
         const PriceTick ap = best_ask_q + offset_ticks;
         NewOrderReq ord{};
         ord.client_order_id = ++next_coid_;
@@ -287,7 +298,7 @@ public:
         ord.order_type = OrderType::Limit;
         ord.tif = TimeInForce::PostOnly;
         ord.price = ap;
-        ord.qty = lvl_qty;
+        ord.qty = ask_qty;
         on_new_order(ord);
       }
     }
