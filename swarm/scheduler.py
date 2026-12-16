@@ -381,14 +381,23 @@ class SwarmScheduler:
         try:
             if st.eliminated:
                 return
-            visible_wires = self.wire_history if persona.tier in (1, 2) else ()
+            # Only surface FRESH wires (<= 15s old) so old shocks are treated as priced-in
+            # and desks don't endlessly re-short stale headlines into a perpetual death spiral!
+            fresh_cutoff_ns = self._sim_ts_ns - 15_000_000_000
+            visible_wires = (
+                [w for w in self.wire_history[-8:] if w.sim_ts_ns >= fresh_cutoff_ns]
+                if persona.tier in (1, 2)
+                else ()
+            )
             user_prompt = build_agent_user_prompt(
                 persona=persona,
                 trigger_reason=trigger_reason,
                 book=self.latest_book,
                 account_state=self.account_states.get(persona.account_id),
                 visible_wires=visible_wires,
-                public_square_posts=self.social_bus.recent_public_posts(limit=6),
+                public_square_posts=self.social_bus.recent_public_posts(
+                    limit=6, now_sim_ts_ns=self._sim_ts_ns, max_age_s=15.0
+                ),
                 recent_liq_count=len(self.liquidation_events),
                 last_guardrail_note=st.last_guardrail_note,
             )

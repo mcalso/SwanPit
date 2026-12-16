@@ -68,8 +68,9 @@ struct MMConfig {
   QtyLot max_inventory_qty = 500'000;       // 500.000 contracts max inventory limit
 
   // Auto-defense thresholds
-  double vol_widen_threshold_bps = 15.0;    // short-term EWMA return std > 15 bps widens quotes
-  double vol_pull_threshold_bps = 45.0;     // extreme shock > 45 bps triggers emergency pull
+  double vol_widen_threshold_bps = 18.0;    // short-term EWMA return std > 18 bps widens quotes
+  double vol_pull_threshold_bps = 60.0;     // extreme shock > 60 bps triggers emergency pull
+  bool allow_auto_bid_pull = true;          // false for deeper passive cushion MM2
   uint64_t quote_refresh_ns = 100'000'000ULL; // 100 ms normal refresh cadence
 };
 
@@ -129,8 +130,9 @@ public:
     // Assess real-time toxicity from OFI and realized volatility
     const int32_t ofi = snap.ofi_ppm;
     const double vol_bps = std::sqrt(ewma_var_bps2_);
-    const bool toxic_sell_dump = (ofi <= -cfg_.toxicity_threshold_ppm);
-    const bool toxic_buy_squeeze = (ofi >= cfg_.toxicity_threshold_ppm);
+    const int32_t pull_thresh = std::max<int32_t>(cfg_.toxicity_threshold_ppm, 820'000);
+    const bool extreme_sell_dump = (ofi <= -pull_thresh);
+    const bool moderate_toxic_flow = (std::abs(ofi) >= cfg_.toxicity_threshold_ppm);
     const bool extreme_vol = (vol_bps >= cfg_.vol_pull_threshold_bps);
     const bool elevated_vol = (vol_bps >= cfg_.vol_widen_threshold_bps);
 
@@ -138,10 +140,10 @@ public:
     MMRegimeMode effective = cfg_.regime_mode;
     if (effective == MMRegimeMode::Normal) {
       if (extreme_vol) {
-        effective = MMRegimeMode::PullAll;
-      } else if (toxic_sell_dump) {
+        effective = cfg_.allow_auto_bid_pull ? MMRegimeMode::PullAll : MMRegimeMode::DefensiveWiden;
+      } else if (extreme_sell_dump && cfg_.allow_auto_bid_pull) {
         effective = MMRegimeMode::PullAllBids;
-      } else if (toxic_buy_squeeze || elevated_vol) {
+      } else if (moderate_toxic_flow || elevated_vol) {
         effective = MMRegimeMode::DefensiveWiden;
       }
     }
@@ -158,7 +160,7 @@ public:
     last_quote_ts_ns_ = snap.sim_ts_ns;
     force_refresh_ = false;
 
-    const bool is_normal_vol = (!extreme_vol && !elevated_vol && !toxic_sell_dump && !toxic_buy_squeeze);
+    const bool is_normal_vol = (!extreme_vol && !elevated_vol && !moderate_toxic_flow);
 
     // 1. Handle immediate defensive quote pulls (single-frame BatchCancel!)
     if (effective == MMRegimeMode::PullAll) {
@@ -215,8 +217,8 @@ public:
             std::max<double>(1.0, static_cast<double>(cfg_.max_inventory_qty)),
         -1.5,
         1.5);
-    const double sigma_bps = std::clamp(vol_bps, 2.0, 80.0);
-    const double skew_bps = std::clamp(gamma * q_norm * (sigma_bps * sigma_bps) * 0.15, -120.0, 120.0);
+    const double sigma_bps = std::clamp(vol_bps, 2.0, 60.0);
+    const double skew_bps = std::clamp(gamma * q_norm * (sigma_bps * sigma_bps) * 0.08, -45.0, 45.0);
     const PriceTick reservation_px = std::max<PriceTick>(
         1,
         ref_mid - static_cast<PriceTick>(std::llround(

@@ -344,6 +344,23 @@ html, body {
   display: block;
 }
 
+.jump-live-btn {
+  position: absolute;
+  right: 76px;
+  bottom: 28px;
+  z-index: 5;
+  background: rgba(11, 16, 24, 0.92);
+  color: var(--cyan);
+  border: 1px solid rgba(56, 189, 248, 0.55);
+  border-radius: 3px;
+  font-family: var(--mono);
+  font-size: 10px;
+  font-weight: 700;
+  padding: 3px 8px;
+  cursor: pointer;
+}
+.jump-live-btn:hover { background: var(--cyan-bg); }
+
 .tf-group {
   display: inline-flex;
   border: 1px solid var(--border);

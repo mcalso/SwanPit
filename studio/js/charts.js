@@ -11,7 +11,8 @@ function fmtTimeSec(totalSec) {
   const s = Math.max(0, totalSec);
   const mins = Math.floor(s / 60);
   const rem = s - mins * 60;
-  return `${String(mins).padStart(2, "0")}:${rem.toFixed(rem % 1 === 0 ? 0 : 1).padStart(2, "0")}`;
+  const remStr = rem % 1 === 0 ? String(Math.floor(rem)).padStart(2, "0") : rem.toFixed(1).padStart(4, "0");
+  return `${String(mins).padStart(2, "0")}:${remStr}`;
 }
 
 export class KlineChart {
@@ -19,27 +20,177 @@ export class KlineChart {
     this.canvas = canvas;
     this.ctx = canvas.getContext("2d");
     this.tfSec = 1;
-    this.maxCandles = 96;
-    this.maxRawTrades = 8000;
-    this.maxRawMarks = 4000;
+    this.maxCandles = 1200;
+    this.maxRawTrades = 30000;
+    this.maxRawMarks = 12000;
+
+    // Interactive viewport state (TradingView-style zoom & pan)
+    this.barSpacing = 12;      // px per candle [3.5 .. 46]
+    this.autoZoom = true;      // auto-fit spacing until user zooms manually
+    this.rightOffsetBars = 0;  // 0 = pinned to live latest candle; >0 = panned left into history
+    this.yScaleMult = 1.0;     // 1.0 = auto-fit Y to visible bars; drag right axis to stretch/compress
     this.hoverX = null;
     this.hoverY = null;
-    this._layout = null;
+    this._dragMode = null;     // null | 'pan' | 'yscale'
+    this._dragStartX = 0;
+    this._dragStartY = 0;
+    this._dragStartOffset = 0;
+    this._dragStartYScale = 1.0;
+    this._padR = 66;
+    this._onViewChange = null;
+
     this.reset();
     this._bindMouse();
   }
 
+  onViewChange(cb) {
+    this._onViewChange = cb;
+  }
+
+  _notifyViewChange() {
+    if (this._onViewChange) {
+      this._onViewChange({
+        isLiveEdge: this.rightOffsetBars < 0.5,
+        isCustomZoom: !this.autoZoom || Math.abs(this.yScaleMult - 1.0) > 0.02 || this.rightOffsetBars >= 0.5,
+        barSpacing: this.barSpacing,
+      });
+    }
+  }
+
+  zoomBy(factor, anchorRatio = 0.85) {
+    const rect = this.canvas.getBoundingClientRect();
+    const plotW = Math.max(40, rect.width - this._padR);
+    const oldSpacing = this.barSpacing;
+    const nextSpacing = Math.max(3.5, Math.min(46, oldSpacing * factor));
+    if (Math.abs(nextSpacing - oldSpacing) < 0.01) return;
+
+    this.autoZoom = false;
+    // Keep candle under anchorRatio (e.g. cursor X) anchored while zooming
+    const barsFromRight = ((1 - anchorRatio) * plotW) / oldSpacing;
+    const newBarsFromRight = ((1 - anchorRatio) * plotW) / nextSpacing;
+    if (this.rightOffsetBars > 0 || anchorRatio < 0.92) {
+      const maxOffset = Math.max(0, this.candles.length - 5);
+      this.rightOffsetBars = Math.max(0, Math.min(maxOffset, this.rightOffsetBars + (barsFromRight - newBarsFromRight)));
+    }
+    this.barSpacing = nextSpacing;
+    this._dirty = true;
+    this._notifyViewChange();
+  }
+
+  resetView() {
+    this.autoZoom = true;
+    this.rightOffsetBars = 0;
+    this.yScaleMult = 1.0;
+    this._dirty = true;
+    this._notifyViewChange();
+  }
+
+  jumpToLive() {
+    this.rightOffsetBars = 0;
+    this._dirty = true;
+    this._notifyViewChange();
+  }
+
   _bindMouse() {
-    this.canvas.addEventListener("mousemove", (e) => {
+    this.canvas.style.cursor = "crosshair";
+
+    this.canvas.addEventListener(
+      "wheel",
+      (e) => {
+        e.preventDefault();
+        const r = this.canvas.getBoundingClientRect();
+        const mx = e.clientX - r.left;
+        const plotW = Math.max(40, r.width - this._padR);
+
+        // Horizontal trackpad swipe pans history; vertical wheel/pinch zooms X-axis!
+        if (Math.abs(e.deltaX) > Math.abs(e.deltaY) && Math.abs(e.deltaX) > 2) {
+          const maxOffset = Math.max(0, this.candles.length - 5);
+          this.rightOffsetBars = Math.max(
+            0,
+            Math.min(maxOffset, this.rightOffsetBars - e.deltaX / Math.max(4, this.barSpacing))
+          );
+          this._dirty = true;
+          this._notifyViewChange();
+          return;
+        }
+
+        const anchorRatio = Math.max(0.05, Math.min(0.98, mx / plotW));
+        const factor = e.deltaY < 0 ? 1.18 : 1 / 1.18;
+        this.zoomBy(factor, anchorRatio);
+      },
+      { passive: false }
+    );
+
+    this.canvas.addEventListener("mousedown", (e) => {
+      if (e.button !== 0) return;
       const r = this.canvas.getBoundingClientRect();
-      this.hoverX = e.clientX - r.left;
-      this.hoverY = e.clientY - r.top;
-      this._dirty = true;
+      const mx = e.clientX - r.left;
+      const my = e.clientY - r.top;
+      this._dragStartX = mx;
+      this._dragStartY = my;
+
+      if (mx >= r.width - this._padR) {
+        this._dragMode = "yscale";
+        this._dragStartYScale = this.yScaleMult;
+        this.canvas.style.cursor = "ns-resize";
+      } else {
+        this._dragMode = "pan";
+        this.autoZoom = false;
+        this._dragStartOffset = this.rightOffsetBars;
+        this.canvas.style.cursor = "grabbing";
+      }
     });
+
+    window.addEventListener("mousemove", (e) => {
+      const r = this.canvas.getBoundingClientRect();
+      const mx = e.clientX - r.left;
+      const my = e.clientY - r.top;
+
+      if (this._dragMode === "pan") {
+        const dx = mx - this._dragStartX;
+        const maxOffset = Math.max(0, this.candles.length - 5);
+        this.rightOffsetBars = Math.max(
+          0,
+          Math.min(maxOffset, this._dragStartOffset + dx / Math.max(3.5, this.barSpacing))
+        );
+        this._dirty = true;
+        this._notifyViewChange();
+        return;
+      }
+
+      if (this._dragMode === "yscale") {
+        const dy = my - this._dragStartY;
+        this.yScaleMult = Math.max(0.18, Math.min(6.0, this._dragStartYScale * Math.exp(dy * 0.008)));
+        this._dirty = true;
+        this._notifyViewChange();
+        return;
+      }
+
+      if (mx >= 0 && mx <= r.width && my >= 0 && my <= r.height) {
+        this.hoverX = mx;
+        this.hoverY = my;
+        this.canvas.style.cursor = mx >= r.width - this._padR ? "ns-resize" : "crosshair";
+        this._dirty = true;
+      }
+    });
+
+    window.addEventListener("mouseup", () => {
+      if (this._dragMode !== null) {
+        this._dragMode = null;
+        this.canvas.style.cursor = "crosshair";
+      }
+    });
+
     this.canvas.addEventListener("mouseleave", () => {
-      this.hoverX = null;
-      this.hoverY = null;
-      this._dirty = true;
+      if (this._dragMode === null) {
+        this.hoverX = null;
+        this.hoverY = null;
+        this._dirty = true;
+      }
+    });
+
+    this.canvas.addEventListener("dblclick", () => {
+      this.resetView();
     });
   }
 
@@ -53,7 +204,11 @@ export class KlineChart {
     this.markByBucket = new Map();
     this.markers = [];
     this.lastPrice = 10000;
+    this.rightOffsetBars = 0;
+    this.yScaleMult = 1.0;
+    this.autoZoom = true;
     this._dirty = true;
+    this._notifyViewChange();
   }
 
   setTimeframe(tfSec) {
@@ -106,8 +261,13 @@ export class KlineChart {
         trades: 0,
       };
       this.candles.push(last);
+      if (this.rightOffsetBars > 0) {
+        // Keep viewport anchored on historical candles while new live bars append on right!
+        this.rightOffsetBars += 1;
+      }
       if (this.candles.length > this.maxCandles) {
         this.candles.shift();
+        if (this.rightOffsetBars > 0) this.rightOffsetBars = Math.max(0, this.rightOffsetBars - 1);
       }
     }
   }
@@ -264,13 +424,22 @@ export class KlineChart {
       return;
     }
 
-    // Determine visible window: fixed crisp slot width so bars NEVER overlap or squish!
-    const slotW = candles.length <= 45 ? Math.min(22, Math.max(10, (plotW - 24) / Math.max(18, candles.length))) : Math.max(6, (plotW - 20) / candles.length);
-    const candleW = Math.max(3, Math.floor(slotW * 0.62));
-    const maxVisible = Math.max(1, Math.floor((plotW - 18) / slotW));
-    const visible = candles.length > maxVisible ? candles.slice(candles.length - maxVisible) : candles;
+    // Compute visible slice using interactive barSpacing & rightOffsetBars!
+    if (this.autoZoom) {
+      const ideal = (plotW - 24) / Math.max(24, Math.min(80, candles.length));
+      this.barSpacing = Math.max(6, Math.min(20, ideal));
+    }
+    const slotW = this.barSpacing;
+    const candleW = Math.max(2, Math.floor(slotW * 0.64));
+    const maxVisible = Math.max(4, Math.floor((plotW - 14) / slotW));
 
-    // Price domain
+    const maxOffset = Math.max(0, candles.length - 5);
+    const offsetInt = Math.min(maxOffset, Math.max(0, Math.round(this.rightOffsetBars)));
+    const endIdx = Math.max(1, candles.length - offsetInt);
+    const startIdx = Math.max(0, endIdx - maxVisible);
+    const visible = candles.slice(startIdx, endIdx);
+
+    // Dynamic Y-axis auto-fit STRICTLY to currently visible bars (multiplied by optional manual yScaleMult)
     let minP = Infinity;
     let maxP = -Infinity;
     let maxVol = 1e-6;
@@ -286,14 +455,12 @@ export class KlineChart {
     }
     const midDomain = (minP + maxP) * 0.5;
     const rawSpan = maxP - minP;
-    const minSpan = Math.max(16.0, midDomain * 0.002);
-    if (rawSpan < minSpan) {
-      minP = midDomain - minSpan * 0.5;
-      maxP = midDomain + minSpan * 0.5;
-    } else {
-      minP -= rawSpan * 0.14;
-      maxP += rawSpan * 0.14;
-    }
+    // Allow microscopic zoom down to $6 vertical span when zoomed into quiet bars!
+    const minSpan = Math.max(6.0, midDomain * 0.0006);
+    const baseSpan = rawSpan < minSpan ? minSpan : rawSpan * 1.24;
+    const effSpan = baseSpan * this.yScaleMult;
+    minP = midDomain - effSpan * 0.5;
+    maxP = midDomain + effSpan * 0.5;
 
     const yOf = (p) => padT + ((maxP - p) / (maxP - minP)) * priceH;
 
@@ -419,9 +586,9 @@ export class KlineChart {
       }
     }
 
-    // Current price dashed line & pill
-    const lastC = visible[visible.length - 1];
-    const yNow = yOf(lastC.close);
+    // Current price dashed line & pill (always shows latest live close if inside visible Y range)
+    const liveC = candles[candles.length - 1];
+    const yNow = Math.max(padT + 8, Math.min(padT + priceH - 8, yOf(liveC.close)));
     ctx.strokeStyle = "rgba(226, 232, 240, 0.35)";
     ctx.setLineDash([2, 3]);
     ctx.beginPath();
@@ -430,11 +597,11 @@ export class KlineChart {
     ctx.stroke();
     ctx.setLineDash([]);
 
-    ctx.fillStyle = lastC.close >= lastC.open ? "#10b981" : "#f43f5e";
+    ctx.fillStyle = liveC.close >= liveC.open ? "#10b981" : "#f43f5e";
     ctx.fillRect(plotW + 2, yNow - 8, padR - 4, 16);
     ctx.fillStyle = "#041014";
     ctx.font = "bold 10px JetBrains Mono, monospace";
-    ctx.fillText(lastC.close.toFixed(1), plotW + 5, yNow + 3);
+    ctx.fillText(liveC.close.toFixed(1), plotW + 5, yNow + 3);
 
     // Uniform X-axis time ticks (exact tfSec per bar)
     ctx.fillStyle = "#64748b";

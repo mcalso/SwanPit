@@ -538,9 +538,9 @@ function bindEvents() {
   $("btnModeLive").onclick = () => switchMode("live");
   $("btnModeReplay").onclick = () => switchMode("replay");
 
-  document.querySelectorAll(".tf-btn").forEach((btn) => {
+  document.querySelectorAll(".tf-btn[data-tf]").forEach((btn) => {
     btn.onclick = () => {
-      document.querySelectorAll(".tf-btn").forEach((b) => b.classList.remove("active"));
+      document.querySelectorAll(".tf-btn[data-tf]").forEach((b) => b.classList.remove("active"));
       btn.classList.add("active");
       kline.setTimeframe(Number(btn.dataset.tf));
       const c = kline.latestCandle();
@@ -549,6 +549,26 @@ function bindEvents() {
       }
       kline.render(true);
     };
+  });
+
+  $("btnZoomIn").onclick = () => {
+    kline.zoomBy(1.35, 0.88);
+    kline.render(true);
+  };
+  $("btnZoomOut").onclick = () => {
+    kline.zoomBy(1 / 1.35, 0.88);
+    kline.render(true);
+  };
+  $("btnZoomFit").onclick = () => {
+    kline.resetView();
+    kline.render(true);
+  };
+  $("btnJumpLive").onclick = () => {
+    kline.jumpToLive();
+    kline.render(true);
+  };
+  kline.onViewChange(({ isLiveEdge }) => {
+    $("btnJumpLive").classList.toggle("hidden", isLiveEdge);
   });
 
   document.querySelectorAll(".depth-btn").forEach((btn) => {

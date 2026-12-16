@@ -98,6 +98,11 @@
                 <button class="tf-btn" data-tf="5">5S</button>
                 <button class="tf-btn" data-tf="15">15S</button>
               </div>
+              <div class="tf-group" title="Scroll wheel to zoom · Drag chart to pan · Drag right price axis to scale Y · Double-click to fit">
+                <button id="btnZoomIn" class="tf-btn">+</button>
+                <button id="btnZoomOut" class="tf-btn">−</button>
+                <button id="btnZoomFit" class="tf-btn">FIT</button>
+              </div>
               <span id="ohlcReadout" class="ohlc-readout mono muted">O — H — L — C —</span>
             </div>
             <div class="legend-inline">
@@ -109,6 +114,7 @@
           </div>
           <div class="canvas-wrap">
             <canvas id="klineCanvas"></canvas>
+            <button id="btnJumpLive" class="jump-live-btn hidden">→ LIVE</button>
           </div>
         </div>
 

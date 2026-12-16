@@ -107,7 +107,16 @@ class MarketSquareBus:
         sent, panic, count = self.aggregate_sentiment(now_sim_ts_ns)
         return int(round(sent * RATE_SCALE)), int(round(panic * RATE_SCALE)), count
 
-    def recent_public_posts(self, limit: int = 6) -> list[dict[str, Any]]:
+    def recent_public_posts(
+        self,
+        limit: int = 6,
+        now_sim_ts_ns: int | None = None,
+        max_age_s: float | None = None,
+    ) -> list[dict[str, Any]]:
+        posts = self._posts
+        if now_sim_ts_ns is not None and max_age_s is not None:
+            cutoff = now_sim_ts_ns - int(max_age_s * 1_000_000_000)
+            posts = [p for p in posts if p.sim_ts_ns >= cutoff]
         return [
             {
                 "post_id": p.post_id,
@@ -117,7 +126,7 @@ class MarketSquareBus:
                 "social_post": p.social_post,
                 "sentiment": round(p.sentiment, 3),
             }
-            for p in self._posts[-limit:]
+            for p in posts[-limit:]
         ]
 
     @property

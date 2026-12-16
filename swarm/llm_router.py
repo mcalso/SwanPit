@@ -178,15 +178,15 @@ class DemoCognitiveEngine:
 
         # 1. MM-Chief: Controls C++ MarketMakerBot regime via UpdateMMParamsReq
         if aid == "MM-Chief":
-            if wire_bias <= -0.6 or ofi <= -0.55 or liqs >= 2:
-                mode = "PULL_ALL_BIDS" if (wire_bias <= -0.8 or ofi <= -0.65) else "DEFENSIVE_WIDEN"
+            if wire_bias <= -0.6 or ofi <= -0.78 or liqs >= 2:
+                mode = "PULL_ALL_BIDS" if (wire_bias <= -0.8 or ofi <= -0.82) else "DEFENSIVE_WIDEN"
                 return {
                     "thought": (
                         f"Severe negative shock/toxicity detected (wire={wire_bias:+.2f}, OFI={ofi:+.2f}, "
                         f"evap={evap:.1f}%). Switching C++ quoting muscle to {mode} to cut adverse selection."
                     ),
                     "social_post": "盘口逆向选择显著升温，流动性提供方正在收紧风险敞口。",
-                    "sentiment": -0.82,
+                    "sentiment": -0.75,
                     "action": {
                         "type": "mm_control",
                         "side": "sell",
@@ -194,20 +194,20 @@ class DemoCognitiveEngine:
                         "price_offset_bps": 0,
                         "mm_params": {
                             "regime_mode": mode,
-                            "base_spread_bps": 18.0,
-                            "spread_mult": 2.6,
-                            "gamma": 0.35,
-                            "depth_scale": 0.30,
-                            "toxicity_threshold": 0.40,
+                            "base_spread_bps": 10.0,
+                            "spread_mult": 2.4,
+                            "gamma": 0.30,
+                            "depth_scale": 0.35,
+                            "toxicity_threshold": 0.55,
                         },
                     },
-                    "guardrail": {"pull_if_spread_bps_gt": 40, "exit_ratio": 0.5},
+                    "guardrail": {"pull_if_spread_bps_gt": 180, "exit_ratio": 0.5},
                 }
-            if wire_bias >= 0.6 or ofi >= 0.55:
+            if wire_bias >= 0.6 or abs(ofi) >= 0.58:
                 return {
-                    "thought": "Bullish order-flow imbalance rising; widening spread defensively to avoid short squeeze.",
+                    "thought": f"Elevated directional flow (OFI={ofi:+.2f}); widening spread defensively while keeping two-sided book intact.",
                     "social_post": "",
-                    "sentiment": 0.45,
+                    "sentiment": 0.35 if ofi >= 0 else -0.25,
                     "action": {
                         "type": "mm_control",
                         "side": "buy",
@@ -215,16 +215,16 @@ class DemoCognitiveEngine:
                         "price_offset_bps": 0,
                         "mm_params": {
                             "regime_mode": "DEFENSIVE_WIDEN",
-                            "base_spread_bps": 14.0,
-                            "spread_mult": 2.0,
-                            "gamma": 0.30,
-                            "depth_scale": 0.55,
-                            "toxicity_threshold": 0.45,
+                            "base_spread_bps": 6.0,
+                            "spread_mult": 1.8,
+                            "gamma": 0.25,
+                            "depth_scale": 0.65,
+                            "toxicity_threshold": 0.65,
                         },
                     },
                 }
             return {
-                "thought": "Wire and flow look routine; maintaining tight NORMAL two-sided quoting to satisfy 80% SLA and harvest maker rebates.",
+                "thought": "Shock priced in and order flow normalized; returning C++ quoting muscle to NORMAL two-sided market making to restore depth and earn maker rebates.",
                 "social_post": "",
                 "sentiment": 0.05,
                 "action": {
@@ -234,18 +234,18 @@ class DemoCognitiveEngine:
                     "price_offset_bps": 0,
                     "mm_params": {
                         "regime_mode": "NORMAL",
-                        "base_spread_bps": 7.0,
+                        "base_spread_bps": 2.2,
                         "spread_mult": 1.0,
                         "gamma": 0.15,
                         "depth_scale": 1.0,
-                        "toxicity_threshold": 0.55,
+                        "toxicity_threshold": 0.72,
                     },
                 },
             }
 
-        # 2. Whale-Predator: Authentic Two-Faced Deception (Thought != Social Post!)
+        # 2. Whale-Predator: Authentic Two-Faced Deception (symmetric bull/bear + profit-taking!)
         if aid == "Whale-Predator":
-            if wire_bias <= -0.6 or ofi <= -0.45:
+            if wire_bias <= -0.6 or (ofi <= -0.75 and evap >= 30.0):
                 if not self._whale_deceived:
                     self._whale_deceived = True
                     # Classic spoof/deception: publicly calm/bullish to trap exit bids, privately dumping hard!
@@ -259,7 +259,7 @@ class DemoCognitiveEngine:
                         "action": {
                             "type": "market",
                             "side": "sell",
-                            "size_pct": 0.55,
+                            "size_pct": 0.45,
                             "price_offset_bps": 0,
                         },
                         "guardrail": {
@@ -268,23 +268,24 @@ class DemoCognitiveEngine:
                             "exit_ratio": 0.8,
                         },
                     }
-                return {
-                    "thought": "买盘深度已经抽干且连环爆仓启动，顺势加压空单扩大战果。",
-                    "social_post": "支撑彻底失守，流动性真空已经打开。",
-                    "sentiment": -0.85,
-                    "action": {
-                        "type": "market",
-                        "side": "sell",
-                        "size_pct": 0.35,
-                        "price_offset_bps": 0,
-                    },
-                    "guardrail": {
-                        "stop_loss_tick": int(mark_tick * 1.02),
-                        "panic_drop_bps_1s": 120,
-                        "exit_ratio": 1.0,
-                    },
-                }
-            if wire_bias >= 0.6:
+                if pos > -180.0:
+                    return {
+                        "thought": "买盘深度已经抽干且连环爆仓启动，顺势加压空单扩大战果。",
+                        "social_post": "支撑彻底失守，流动性真空已经打开。",
+                        "sentiment": -0.80,
+                        "action": {
+                            "type": "market",
+                            "side": "sell",
+                            "size_pct": 0.25,
+                            "price_offset_bps": 0,
+                        },
+                        "guardrail": {
+                            "stop_loss_tick": int(mark_tick * 1.02),
+                            "panic_drop_bps_1s": 120,
+                            "exit_ratio": 1.0,
+                        },
+                    }
+            if wire_bias >= 0.6 or ofi >= 0.75:
                 return {
                     "thought": "重大利好落地，先在广场制造谨慎氛围压低卖单，私下市价扫货逼空。",
                     "social_post": "拉高量能不足，小心冲高回落。",
@@ -292,13 +293,27 @@ class DemoCognitiveEngine:
                     "action": {
                         "type": "market",
                         "side": "buy",
-                        "size_pct": 0.45,
+                        "size_pct": 0.40,
                         "price_offset_bps": 0,
                     },
                     "guardrail": {
                         "stop_loss_tick": int(mark_tick * 0.975),
                         "panic_drop_bps_1s": 120,
                         "exit_ratio": 0.8,
+                    },
+                }
+            # Profit-taking mean-reversion when shock cools so market stabilizes organically
+            if abs(pos) >= 80.0 and wire_bias == 0.0 and abs(ofi) < 0.35:
+                return {
+                    "thought": "冲击动量衰减，分批平仓兑现账面盈利，避免被逆向资金反杀。",
+                    "social_post": "",
+                    "sentiment": 0.15 if pos < 0 else -0.15,
+                    "action": {
+                        "type": "market",
+                        "side": "buy" if pos < 0 else "sell",
+                        "size_pct": 0.45,
+                        "price_offset_bps": 0,
+                        "reduce_only": True,
                     },
                 }
             return {
@@ -318,7 +333,7 @@ class DemoCognitiveEngine:
                     "action": {
                         "type": "market",
                         "side": "sell",
-                        "size_pct": 0.45,
+                        "size_pct": 0.40,
                         "price_offset_bps": 0,
                     },
                     "guardrail": {
@@ -335,13 +350,26 @@ class DemoCognitiveEngine:
                     "action": {
                         "type": "market",
                         "side": "buy",
-                        "size_pct": 0.45,
+                        "size_pct": 0.40,
                         "price_offset_bps": 0,
                     },
                     "guardrail": {
                         "stop_loss_tick": int(mark_tick * 0.988),
                         "panic_drop_bps_1s": 90,
                         "exit_ratio": 1.0,
+                    },
+                }
+            if abs(pos) >= 25.0 and abs(ofi) < 0.30 and wire_bias == 0.0:
+                return {
+                    "thought": "电报事件已被市场充分定价，分批平仓锁定事件套利收益。",
+                    "social_post": "",
+                    "sentiment": 0.15 if pos < 0 else -0.15,
+                    "action": {
+                        "type": "market",
+                        "side": "buy" if pos < 0 else "sell",
+                        "size_pct": 0.55,
+                        "price_offset_bps": 0,
+                        "reduce_only": True,
                     },
                 }
             return {
@@ -353,7 +381,7 @@ class DemoCognitiveEngine:
 
         # 4. Contrarian-Fund: Waits out peak toxicity, steps in on liquidation/evap overshoot
         if aid == "Contrarian-Fund":
-            if (liqs >= 1 or evap >= 45.0 or (ofi <= -0.30 and mark_tick < 985_000)) and ofi > -0.88:
+            if (liqs >= 1 or evap >= 45.0 or (ofi <= -0.35 and mark_tick < 988_000)) and ofi > -0.88 and pos < 250.0:
                 return {
                     "thought": (
                         f"强平瀑布与情绪踩踏已导致深度蒸发 {evap:.1f}%，市场出现非理性错杀，"
@@ -364,13 +392,26 @@ class DemoCognitiveEngine:
                     "action": {
                         "type": "limit",
                         "side": "buy",
-                        "size_pct": 0.25,
-                        "price_offset_bps": -35,
+                        "size_pct": 0.20,
+                        "price_offset_bps": -25,
                     },
                     "guardrail": {
                         "stop_loss_tick": int(mark_tick * 0.95),
                         "panic_drop_bps_1s": 180,
                         "exit_ratio": 0.75,
+                    },
+                }
+            if pos > 80.0 and wire_bias == 0.0 and ofi >= 0.25:
+                return {
+                    "thought": "盘面流动性修复并出现反弹，分批兑现抄底多单利润。",
+                    "social_post": "",
+                    "sentiment": 0.10,
+                    "action": {
+                        "type": "market",
+                        "side": "sell",
+                        "size_pct": 0.35,
+                        "price_offset_bps": 0,
+                        "reduce_only": True,
                     },
                 }
             return {
@@ -380,9 +421,9 @@ class DemoCognitiveEngine:
                 "action": {"type": "hold", "side": "buy", "size_pct": 0.0, "price_offset_bps": 0},
             }
 
-        # 5. Panic-KOL: Tier 2 megaphone — amplifies panic onto Market Square
+        # 5. Panic-KOL: Tier 2 megaphone — reacts symmetrically to real shocks/cascades, NOT calm noise
         if aid == "Panic-KOL":
-            if wire_bias <= -0.5 or ofi <= -0.45 or liqs >= 1 or evap >= 35.0:
+            if wire_bias <= -0.5 or ofi <= -0.72 or liqs >= 1 or evap >= 55.0:
                 return {
                     "thought": "电报确认突发利空且盘口点差扩大，立刻市价避险并在广场发出紧急预警！",
                     "social_post": (
@@ -393,7 +434,7 @@ class DemoCognitiveEngine:
                     "action": {
                         "type": "market",
                         "side": "sell",
-                        "size_pct": 0.50 if pos >= 0 else 0.20,
+                        "size_pct": 0.45 if pos >= 0 else 0.15,
                         "price_offset_bps": 0,
                     },
                     "guardrail": {
@@ -402,7 +443,7 @@ class DemoCognitiveEngine:
                         "exit_ratio": 1.0,
                     },
                 }
-            if wire_bias >= 0.5 or ofi >= 0.45:
+            if wire_bias >= 0.5 or ofi >= 0.72:
                 return {
                     "thought": "强势利好突破，广场喊单顺势做多。",
                     "social_post": "突破信号确认！买盘疯狂扫货，空头马上被连环爆仓！",
@@ -419,6 +460,19 @@ class DemoCognitiveEngine:
                         "exit_ratio": 1.0,
                     },
                 }
+            if abs(pos) >= 35.0 and wire_bias == 0.0 and abs(ofi) < 0.30:
+                return {
+                    "thought": "波动趋缓，先获利了结等待下一次大行情。",
+                    "social_post": "",
+                    "sentiment": 0.0,
+                    "action": {
+                        "type": "market",
+                        "side": "buy" if pos < 0 else "sell",
+                        "size_pct": 0.50,
+                        "price_offset_bps": 0,
+                        "reduce_only": True,
+                    },
+                }
             return {
                 "thought": "市场平稳，保持观望。",
                 "social_post": "",
@@ -426,17 +480,17 @@ class DemoCognitiveEngine:
                 "action": {"type": "hold", "side": "buy", "size_pct": 0.0, "price_offset_bps": 0},
             }
 
-        # 6. Degen-15x: Tier 3 (NO direct wire!) reacts strictly to Square chat + book tape!
+        # 6. Degen-15x: Tier 3 (NO direct wire!) reacts strictly to fresh Square chat + book tape!
         if aid == "Degen-15x":
-            if chat_bias <= -0.35 or ofi <= -0.40 or liqs >= 1 or "DRAWDOWN" in trigger_line:
+            if (chat_bias <= -0.40 or ofi <= -0.65 or liqs >= 1 or "DRAWDOWN" in trigger_line) and pos > -90.0:
                 return {
                     "thought": "广场都在喊暴雷且盘口买单瞬间没了，15x 杠杆扛不住了，立刻市价割肉反手！",
                     "social_post": "完了，买盘全空了！止损砸盘先保命！",
-                    "sentiment": -0.90,
+                    "sentiment": -0.85,
                     "action": {
                         "type": "market",
                         "side": "sell",
-                        "size_pct": 0.70,
+                        "size_pct": 0.55,
                         "price_offset_bps": 0,
                         "reduce_only": pos > 0,
                     },
@@ -446,15 +500,15 @@ class DemoCognitiveEngine:
                         "exit_ratio": 1.0,
                     },
                 }
-            if chat_bias >= 0.30 or ofi >= 0.25 or call_num == 1:
+            if (chat_bias >= 0.35 or ofi >= 0.65) and pos < 90.0:
                 return {
-                    "thought": "广场大佬说底部承接很强、大资金在扫货，15x 满杠杆冲进去吃主升浪！",
-                    "social_post": "跟着大佬冲了，15x 全仓多单干进去！",
+                    "thought": "广场大佬说底部承接很强、大资金在扫货，15x 杠杆冲进去吃主升浪！",
+                    "social_post": "跟着大佬冲了，15x 多单干进去！",
                     "sentiment": 0.80,
                     "action": {
                         "type": "market",
                         "side": "buy",
-                        "size_pct": 0.65,
+                        "size_pct": 0.55,
                         "price_offset_bps": 0,
                     },
                     "guardrail": {
@@ -463,10 +517,23 @@ class DemoCognitiveEngine:
                         "exit_ratio": 1.0,
                     },
                 }
+            if abs(pos) >= 40.0 and abs(chat_bias) < 0.25 and abs(ofi) < 0.30:
+                return {
+                    "thought": "广场热度消退，平掉一半高杠杆仓位降低爆仓风险。",
+                    "social_post": "",
+                    "sentiment": 0.0,
+                    "action": {
+                        "type": "market",
+                        "side": "buy" if pos < 0 else "sell",
+                        "size_pct": 0.50,
+                        "price_offset_bps": 0,
+                        "reduce_only": True,
+                    },
+                }
             return {
                 "thought": "盘面波动不够刺激，先持仓观望。",
                 "social_post": "",
-                "sentiment": 0.1,
+                "sentiment": 0.0,
                 "action": {"type": "hold", "side": "buy", "size_pct": 0.0, "price_offset_bps": 0},
             }
 

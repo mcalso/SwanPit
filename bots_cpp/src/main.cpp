@@ -108,11 +108,12 @@ int main(int argc, char** argv) {
 
   MMConfig mm2_cfg{};
   mm2_cfg.account_id = 11;
-  mm2_cfg.base_spread_bps_x100 = 450; // 4.5 bps secondary deeper MM
-  mm2_cfg.level_step_bps_x100 = 300;
+  mm2_cfg.base_spread_bps_x100 = 550; // 5.5 bps secondary deeper passive liquidity cushion
+  mm2_cfg.level_step_bps_x100 = 350;
   mm2_cfg.num_levels = 6;
   mm2_cfg.base_level_qty = 5'000;
-  mm2_cfg.toxicity_threshold_ppm = 500'000; // slightly faster defense
+  mm2_cfg.toxicity_threshold_ppm = 650'000;
+  mm2_cfg.allow_auto_bid_pull = false; // Widens defensively during shocks rather than leaving 0-bid vacuum
 
   MarketMakerBot mm1(mm1_cfg);
   MarketMakerBot mm2(mm2_cfg);
