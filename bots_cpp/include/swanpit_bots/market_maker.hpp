@@ -1,0 +1,323 @@
+#pragma once
+
+#include "swanpit/types.hpp"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <vector>
+
+namespace swanpit::bots {
+
+// ============================================================================
+// Market Maker Obligation SLA Tracker (Prevents "lazy no-quoting" gaming)
+// Requires two-sided active quoting with spread <= max_sla_spread_bps for
+// >= 80% of normal-volatility evaluation intervals.
+// ============================================================================
+
+struct MMObligationSLA {
+  int32_t max_sla_spread_bps = 35;   // 35 bps max spread during calm regime
+  int32_t min_uptime_ppm = 800'000;  // 80.0% minimum uptime SLA
+  uint64_t normal_regime_ticks = 0;
+  uint64_t compliant_ticks = 0;
+
+  void record_sample(bool is_normal_vol_period,
+                     bool has_both_sides_quoted,
+                     int32_t quoted_spread_bps) noexcept {
+    if (!is_normal_vol_period) return;
+    ++normal_regime_ticks;
+    if (has_both_sides_quoted && quoted_spread_bps > 0 && quoted_spread_bps <= max_sla_spread_bps) {
+      ++compliant_ticks;
+    }
+  }
+
+  [[nodiscard]] int32_t uptime_ppm() const noexcept {
+    if (normal_regime_ticks == 0) return kRateScale;
+    return static_cast<int32_t>(
+        mul_div_trunc(static_cast<int64_t>(compliant_ticks),
+                      kRateScale,
+                      static_cast<int64_t>(normal_regime_ticks)));
+  }
+
+  [[nodiscard]] bool passed() const noexcept { return uptime_ppm() >= min_uptime_ppm; }
+};
+
+// ============================================================================
+// Parameterized Toxicity-Aware Market Maker (Avellaneda-Stoikov + Control Plane)
+// - Reservation price: r = m - gamma * q * sigma^2
+// - Multi-level ladder calibrated for $1M-$2M mid-cap perpetual book depth
+// - Instant single-frame BatchCancel on OFI / volatility toxicity spike
+// - Live hot-update via UpdateMMParamsReq (zero restart)
+// ============================================================================
+
+struct MMConfig {
+  AccountId account_id = 10;
+  MMRegimeMode regime_mode = MMRegimeMode::Normal;
+
+  // Quoting & Avellaneda-Stoikov control-plane parameters
+  int32_t base_spread_bps_x100 = 800;       // 8.00 bps base full spread (4 bps half-spread)
+  int32_t spread_mult_ppm = kRateScale;     // 1.0x multiplier
+  int32_t inventory_skew_gamma_ppm = 150'000; // gamma = 0.15
+  int32_t depth_scale_ppm = kRateScale;     // 1.0x depth scale
+  int32_t toxicity_threshold_ppm = 600'000; // |OFI| >= 0.60 triggers defensive/pull
+
+  // Ladder geometry (calibrated so 8 levels ~= 120 contracts ~= $1.2M per side at $10k)
+  uint32_t num_levels = 8;
+  int32_t level_step_bps_x100 = 300;        // 3.00 bps spacing between levels
+  QtyLot base_level_qty = 10'000;           // 10.000 contracts at touch, grows deeper
+  QtyLot max_inventory_qty = 150'000;       // 150.000 contracts max inventory limit
+
+  // Auto-defense thresholds
+  double vol_widen_threshold_bps = 15.0;    // short-term EWMA return std > 15 bps widens quotes
+  double vol_pull_threshold_bps = 45.0;     // extreme shock > 45 bps triggers emergency pull
+  uint64_t quote_refresh_ns = 100'000'000ULL; // 100 ms normal refresh cadence
+};
+
+class MarketMakerBot {
+public:
+  explicit MarketMakerBot(const MMConfig& cfg = MMConfig{}) : cfg_(cfg) {}
+
+  void on_params_update(const UpdateMMParamsReq& req) noexcept {
+    if (req.account_id != 0 && req.account_id != cfg_.account_id) return;
+    cfg_.regime_mode = req.regime_mode;
+    if (req.base_spread_bps_x100 > 0) cfg_.base_spread_bps_x100 = req.base_spread_bps_x100;
+    if (req.spread_mult_ppm > 0) cfg_.spread_mult_ppm = req.spread_mult_ppm;
+    if (req.inventory_skew_gamma_ppm >= 0) {
+      cfg_.inventory_skew_gamma_ppm = req.inventory_skew_gamma_ppm;
+    }
+    if (req.depth_scale_ppm >= 0) cfg_.depth_scale_ppm = req.depth_scale_ppm;
+    if (req.toxicity_threshold_ppm > 0) cfg_.toxicity_threshold_ppm = req.toxicity_threshold_ppm;
+    force_refresh_ = true;
+  }
+
+  void on_account_state(const AccountStateEvent& ev) noexcept {
+    if (ev.account_id != cfg_.account_id) return;
+    position_qty_ = ev.position_qty;
+    is_eliminated_ = (ev.is_eliminated != 0);
+  }
+
+  void set_position_qty(QtyLot pos) noexcept { position_qty_ = pos; }
+
+  void on_trade(const TradeEvent& ev) noexcept {
+    if (ev.maker_acct == cfg_.account_id) {
+      // Maker filled on opposite side of aggressor
+      const QtyLot delta = (ev.aggressor_side == Side::Buy) ? -ev.qty : ev.qty;
+      position_qty_ += delta;
+    } else if (ev.taker_acct == cfg_.account_id) {
+      const QtyLot delta = (ev.aggressor_side == Side::Buy) ? ev.qty : -ev.qty;
+      position_qty_ += delta;
+    }
+    update_volatility(ev.price);
+  }
+
+  // Evaluates current book snapshot & toxicity; emits commands via callback:
+  //   on_batch_cancel(const BatchCancelReq&)
+  //   on_new_order(const NewOrderReq&)
+  template <typename OnBatchCancelFn, typename OnNewOrderFn>
+  void on_book_snapshot(const BookL2Snapshot& snap,
+                        OnBatchCancelFn&& on_batch_cancel,
+                        OnNewOrderFn&& on_new_order) {
+    if (is_eliminated_) return;
+
+    const PriceTick ref_mid = snap.mid_price > 0
+                                  ? snap.mid_price
+                                  : (snap.mark_price > 0 ? snap.mark_price : snap.last_trade_price);
+    if (ref_mid <= 0) return;
+
+    update_volatility(ref_mid);
+
+    // Assess real-time toxicity from OFI and realized volatility
+    const int32_t ofi = snap.ofi_ppm;
+    const double vol_bps = std::sqrt(ewma_var_bps2_);
+    const bool toxic_sell_dump = (ofi <= -cfg_.toxicity_threshold_ppm);
+    const bool toxic_buy_squeeze = (ofi >= cfg_.toxicity_threshold_ppm);
+    const bool extreme_vol = (vol_bps >= cfg_.vol_pull_threshold_bps);
+    const bool elevated_vol = (vol_bps >= cfg_.vol_widen_threshold_bps);
+
+    // Determine effective regime combining AI control plane + microsecond C++ reflex
+    MMRegimeMode effective = cfg_.regime_mode;
+    if (effective == MMRegimeMode::Normal) {
+      if (extreme_vol) {
+        effective = MMRegimeMode::PullAll;
+      } else if (toxic_sell_dump) {
+        effective = MMRegimeMode::PullAllBids;
+      } else if (toxic_buy_squeeze || elevated_vol) {
+        effective = MMRegimeMode::DefensiveWiden;
+      }
+    }
+
+    const bool regime_changed = (effective != last_effective_regime_);
+    const bool interval_elapsed =
+        (last_quote_ts_ns_ == 0) || (snap.sim_ts_ns >= last_quote_ts_ns_ + cfg_.quote_refresh_ns);
+
+    if (!regime_changed && !force_refresh_ && !interval_elapsed) {
+      return;
+    }
+
+    last_effective_regime_ = effective;
+    last_quote_ts_ns_ = snap.sim_ts_ns;
+    force_refresh_ = false;
+
+    const bool is_normal_vol = (!extreme_vol && !elevated_vol && !toxic_sell_dump && !toxic_buy_squeeze);
+
+    // 1. Handle immediate defensive quote pulls (single-frame BatchCancel!)
+    if (effective == MMRegimeMode::PullAll) {
+      BatchCancelReq bc{};
+      bc.account_id = cfg_.account_id;
+      bc.side_filter = SideFilter::Both;
+      on_batch_cancel(bc);
+      ++toxicity_pull_count_;
+      sla_.record_sample(is_normal_vol, false, 0);
+      return;
+    }
+
+    if (effective == MMRegimeMode::AggressiveUnwind) {
+      BatchCancelReq bc{};
+      bc.account_id = cfg_.account_id;
+      bc.side_filter = SideFilter::Both;
+      on_batch_cancel(bc);
+      if (position_qty_ != 0) {
+        NewOrderReq unwind{};
+        unwind.client_order_id = ++next_coid_;
+        unwind.account_id = cfg_.account_id;
+        unwind.side = (position_qty_ > 0) ? Side::Sell : Side::Buy;
+        unwind.order_type = OrderType::Market;
+        unwind.tif = TimeInForce::IOC;
+        unwind.flags = static_cast<uint8_t>(OrderFlags::ReduceOnly);
+        unwind.price = 0;
+        unwind.qty = std::max<QtyLot>(kQtyScale, abs_i64(position_qty_) / 2);
+        on_new_order(unwind);
+      }
+      sla_.record_sample(is_normal_vol, false, 0);
+      return;
+    }
+
+    // Cancel stale ladder before posting updated quotes
+    {
+      BatchCancelReq bc{};
+      bc.account_id = cfg_.account_id;
+      bc.side_filter = SideFilter::Both;
+      on_batch_cancel(bc);
+    }
+
+    const bool quote_bids = (effective != MMRegimeMode::PullAllBids) &&
+                            (position_qty_ < cfg_.max_inventory_qty);
+    const bool quote_asks = (position_qty_ > -cfg_.max_inventory_qty);
+    if (effective == MMRegimeMode::PullAllBids) {
+      ++toxicity_pull_count_;
+    }
+
+    // 2. Avellaneda-Stoikov reservation price & spread calculation
+    //    r = m - gamma * q_norm * sigma^2
+    const double gamma = static_cast<double>(cfg_.inventory_skew_gamma_ppm) / kRateScale;
+    const double q_norm = static_cast<double>(position_qty_) /
+                          std::max<double>(1.0, static_cast<double>(cfg_.max_inventory_qty));
+    const double sigma_bps = std::max(2.0, vol_bps);
+    const double skew_bps = gamma * q_norm * (sigma_bps * sigma_bps) * 0.25;
+    const PriceTick reservation_px = std::max<PriceTick>(
+        1,
+        ref_mid - static_cast<PriceTick>(std::llround(
+                      static_cast<double>(ref_mid) * skew_bps / 10'000.0)));
+
+    double spread_mult = static_cast<double>(cfg_.spread_mult_ppm) / kRateScale;
+    double depth_scale = static_cast<double>(cfg_.depth_scale_ppm) / kRateScale;
+    if (effective == MMRegimeMode::DefensiveWiden) {
+      spread_mult *= 2.8;
+      depth_scale *= 0.35;
+    } else if (effective == MMRegimeMode::PullAllBids) {
+      spread_mult *= 2.0;
+      depth_scale *= 0.4;
+    }
+
+    const double base_spread_bps =
+        (static_cast<double>(cfg_.base_spread_bps_x100) / 100.0) * spread_mult;
+    const double half_spread_bps = std::max(1.0, base_spread_bps * 0.5);
+    const double step_bps = (static_cast<double>(cfg_.level_step_bps_x100) / 100.0) *
+                            std::max(1.0, spread_mult * 0.8);
+
+    const PriceTick best_bid_q = std::max<PriceTick>(
+        1,
+        reservation_px - static_cast<PriceTick>(std::llround(
+                             static_cast<double>(ref_mid) * half_spread_bps / 10'000.0)));
+    const PriceTick best_ask_q = std::max<PriceTick>(
+        best_bid_q + 1,
+        reservation_px + static_cast<PriceTick>(std::llround(
+                             static_cast<double>(ref_mid) * half_spread_bps / 10'000.0)));
+
+    const int32_t quoted_spread_bps =
+        static_cast<int32_t>(std::llround(static_cast<double>(best_ask_q - best_bid_q) * 10'000.0 /
+                                          static_cast<double>(ref_mid)));
+
+    const uint32_t levels = std::max<uint32_t>(1, cfg_.num_levels);
+    for (uint32_t lvl = 0; lvl < levels; ++lvl) {
+      const PriceTick offset_ticks = static_cast<PriceTick>(
+          std::llround(static_cast<double>(ref_mid) * (step_bps * lvl) / 10'000.0));
+      // Deeper levels carry gradually larger size (1.0x -> 2.4x)
+      const double lvl_size_mult = (1.0 + 0.2 * static_cast<double>(lvl)) * depth_scale;
+      const QtyLot lvl_qty =
+          std::max<QtyLot>(kQtyScale, static_cast<QtyLot>(std::llround(
+                                          static_cast<double>(cfg_.base_level_qty) * lvl_size_mult)));
+
+      if (quote_bids) {
+        const PriceTick bp = std::max<PriceTick>(1, best_bid_q - offset_ticks);
+        NewOrderReq ord{};
+        ord.client_order_id = ++next_coid_;
+        ord.account_id = cfg_.account_id;
+        ord.side = Side::Buy;
+        ord.order_type = OrderType::Limit;
+        ord.tif = TimeInForce::PostOnly;
+        ord.price = bp;
+        ord.qty = lvl_qty;
+        on_new_order(ord);
+      }
+
+      if (quote_asks) {
+        const PriceTick ap = best_ask_q + offset_ticks;
+        NewOrderReq ord{};
+        ord.client_order_id = ++next_coid_;
+        ord.account_id = cfg_.account_id;
+        ord.side = Side::Sell;
+        ord.order_type = OrderType::Limit;
+        ord.tif = TimeInForce::PostOnly;
+        ord.price = ap;
+        ord.qty = lvl_qty;
+        on_new_order(ord);
+      }
+    }
+
+    sla_.record_sample(is_normal_vol, quote_bids && quote_asks, quoted_spread_bps);
+  }
+
+  [[nodiscard]] const MMConfig& config() const noexcept { return cfg_; }
+  [[nodiscard]] const MMObligationSLA& sla() const noexcept { return sla_; }
+  [[nodiscard]] MMRegimeMode effective_regime() const noexcept { return last_effective_regime_; }
+  [[nodiscard]] uint64_t toxicity_pull_count() const noexcept { return toxicity_pull_count_; }
+  [[nodiscard]] QtyLot position_qty() const noexcept { return position_qty_; }
+
+private:
+  void update_volatility(PriceTick px) noexcept {
+    if (px <= 0) return;
+    if (last_price_ > 0 && px != last_price_) {
+      const double ret_bps =
+          (static_cast<double>(px - last_price_) / static_cast<double>(last_price_)) * 10'000.0;
+      const double sq = ret_bps * ret_bps;
+      // Fast EWMA variance (alpha = 0.15)
+      ewma_var_bps2_ = 0.85 * ewma_var_bps2_ + 0.15 * sq;
+    }
+    last_price_ = px;
+  }
+
+  MMConfig cfg_{};
+  MMObligationSLA sla_{};
+  MMRegimeMode last_effective_regime_ = MMRegimeMode::Normal;
+  QtyLot position_qty_ = 0;
+  bool is_eliminated_ = false;
+  bool force_refresh_ = true;
+  PriceTick last_price_ = 0;
+  double ewma_var_bps2_ = 9.0; // Initial 3 bps std
+  SimTimeNs last_quote_ts_ns_ = 0;
+  ClientOrderId next_coid_ = 100'000;
+  uint64_t toxicity_pull_count_ = 0;
+};
+
+} // namespace swanpit::bots

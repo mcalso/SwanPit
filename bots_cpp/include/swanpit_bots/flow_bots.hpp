@@ -1,0 +1,253 @@
+#pragma once
+
+#include "swanpit/types.hpp"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+
+namespace swanpit::bots {
+
+// Deterministic SplitMix64 PRNG for reproducible background order flow.
+class FastRng {
+public:
+  explicit FastRng(uint64_t seed = 0x9E3779B97F4A7C15ULL) : state_(seed) {}
+
+  uint64_t next_u64() noexcept {
+    uint64_t z = (state_ += 0x9E3779B97F4A7C15ULL);
+    z = (z ^ (z >> 30U)) * 0xBF58476D1CE4E5B9ULL;
+    z = (z ^ (z >> 27U)) * 0x94D049BB133111EBULL;
+    return z ^ (z >> 31U);
+  }
+
+  double uniform01() noexcept {
+    return static_cast<double>(next_u64() >> 11U) * (1.0 / 9007199254740992.0);
+  }
+
+private:
+  uint64_t state_;
+};
+
+// ============================================================================
+// Hawkes Self-Exciting Retail Flow Bot (Modulated by Market Square Sentiment)
+//   lambda(t) = mu(sentiment) + alpha * R(t)
+//   - Calm neutral sentiment (0.0): 50/50 buy/sell with organic trade clustering
+//   - Extreme panic (-0.8 to -1.0): up to 15/85 buy/sell skew & 3x arrival rate
+//   - Naturally generates realistic OHLCV wicks & volume bursts with zero price cheating
+// ============================================================================
+
+struct HawkesConfig {
+  AccountId account_id = 20;
+  double base_rate_hz = 6.0;       // mu: baseline orders/sec in neutral regime
+  double excitation_alpha = 2.5;   // self-excitation jump per trade
+  double decay_beta = 4.0;         // exponential decay rate (1/sec)
+  QtyLot min_order_qty = 500;      // 0.500 contracts
+  QtyLot max_order_qty = 4'000;    // 4.000 contracts
+  uint64_t rng_seed = 0x5357414E4841574BULL;
+};
+
+class HawkesFlowBot {
+public:
+  explicit HawkesFlowBot(const HawkesConfig& cfg = HawkesConfig{})
+      : cfg_(cfg), rng_(cfg.rng_seed) {}
+
+  void on_sentiment_update(const UpdateCrowdSentimentReq& req) noexcept {
+    sentiment_ = std::clamp(
+        static_cast<double>(req.square_sentiment_ppm) / static_cast<double>(kRateScale),
+        -1.0,
+        1.0);
+    panic_intensity_ = std::clamp(
+        static_cast<double>(req.panic_intensity_ppm) / static_cast<double>(kRateScale),
+        0.0,
+        1.0);
+  }
+
+  void on_external_trade(SimTimeNs sim_ts_ns) noexcept {
+    decay_to(sim_ts_ns);
+    excitation_r_ = std::min(20.0, excitation_r_ + 0.5);
+  }
+
+  // Advances Hawkes intensity over dt and emits 0 or 1 market taker order.
+  template <typename OnNewOrderFn>
+  bool step(SimTimeNs sim_ts_ns, const BookL2Snapshot& snap, OnNewOrderFn&& on_new_order) noexcept {
+    if (snap.best_bid <= 0 || snap.best_ask <= 0) return false;
+    if (last_ts_ns_ == 0) {
+      last_ts_ns_ = sim_ts_ns;
+      return false;
+    }
+    if (sim_ts_ns <= last_ts_ns_) return false;
+
+    const double dt_sec = static_cast<double>(sim_ts_ns - last_ts_ns_) / 1e9;
+    decay_to(sim_ts_ns);
+
+    // Crowd sentiment amplifies arrival rate during high conviction/panic (1.0x -> 3.0x)
+    const double intensity_mult = 1.0 + 1.5 * std::abs(sentiment_) + 0.5 * panic_intensity_;
+    const double lambda = cfg_.base_rate_hz * intensity_mult + cfg_.excitation_alpha * excitation_r_;
+    const double p_fire = 1.0 - std::exp(-lambda * dt_sec);
+
+    if (rng_.uniform01() >= p_fire) {
+      return false;
+    }
+
+    // Self-excite on own arrival
+    excitation_r_ = std::min(25.0, excitation_r_ + 1.0);
+
+    // Sentiment skews buy probability linearly from 0.50 (neutral) to 0.15 (-1.0) or 0.85 (+1.0)
+    const double buy_prob = std::clamp(0.50 + 0.35 * sentiment_, 0.15, 0.85);
+    const Side side = (rng_.uniform01() < buy_prob) ? Side::Buy : Side::Sell;
+
+    // Power-law / heavy-tailed order sizing (mostly small retail, occasional medium burst)
+    const double u = rng_.uniform01();
+    const double size_factor = u * u * (1.0 + 0.8 * std::abs(sentiment_));
+    const QtyLot span = std::max<QtyLot>(1, cfg_.max_order_qty - cfg_.min_order_qty);
+    const QtyLot qty = std::clamp<QtyLot>(
+        cfg_.min_order_qty + static_cast<QtyLot>(std::llround(size_factor * static_cast<double>(span))),
+        cfg_.min_order_qty,
+        cfg_.max_order_qty * 2);
+
+    NewOrderReq ord{};
+    ord.client_order_id = ++next_coid_;
+    ord.account_id = cfg_.account_id;
+    ord.side = side;
+    ord.order_type = OrderType::Market;
+    ord.tif = TimeInForce::IOC;
+    ord.price = 0;
+    ord.qty = qty;
+    on_new_order(ord);
+    return true;
+  }
+
+  [[nodiscard]] double current_sentiment() const noexcept { return sentiment_; }
+  [[nodiscard]] double current_buy_prob() const noexcept {
+    return std::clamp(0.50 + 0.35 * sentiment_, 0.15, 0.85);
+  }
+
+private:
+  void decay_to(SimTimeNs ts_ns) noexcept {
+    if (last_ts_ns_ > 0 && ts_ns > last_ts_ns_) {
+      const double dt = static_cast<double>(ts_ns - last_ts_ns_) / 1e9;
+      excitation_r_ *= std::exp(-cfg_.decay_beta * dt);
+    }
+    last_ts_ns_ = ts_ns;
+  }
+
+  HawkesConfig cfg_{};
+  FastRng rng_;
+  double sentiment_ = 0.0;
+  double panic_intensity_ = 0.0;
+  double excitation_r_ = 0.0;
+  SimTimeNs last_ts_ns_ = 0;
+  ClientOrderId next_coid_ = 200'000;
+};
+
+// ============================================================================
+// Gentle Mean-Reversion Flow Bot
+// Lightly fades small noise excursions in calm regimes without overriding
+// genuine high-toxicity black-swan shocks.
+// ============================================================================
+
+struct MeanReversionConfig {
+  AccountId account_id = 21;
+  double deviation_trigger_bps = 18.0; // Fade moves > 18 bps from slow EMA
+  double max_toxicity_ofi = 0.55;      // Step aside during toxic crashes!
+  QtyLot order_qty = 1'500;            // 1.500 contracts
+  uint64_t cooldown_ns = 300'000'000ULL;
+};
+
+class MeanReversionBot {
+public:
+  explicit MeanReversionBot(const MeanReversionConfig& cfg = MeanReversionConfig{}) : cfg_(cfg) {}
+
+  template <typename OnNewOrderFn>
+  bool step(SimTimeNs sim_ts_ns, const BookL2Snapshot& snap, OnNewOrderFn&& on_new_order) noexcept {
+    if (snap.mid_price <= 0 || snap.best_bid <= 0 || snap.best_ask <= 0) return false;
+    if (anchor_px_ <= 0.0) {
+      anchor_px_ = static_cast<double>(snap.mid_price);
+      return false;
+    }
+
+    // Slow EMA anchor update
+    anchor_px_ = 0.992 * anchor_px_ + 0.008 * static_cast<double>(snap.mid_price);
+
+    // Step aside when order flow toxicity is extreme (real shock, not calm noise)
+    const double ofi_abs = std::abs(static_cast<double>(snap.ofi_ppm)) / static_cast<double>(kRateScale);
+    if (ofi_abs >= cfg_.max_toxicity_ofi) return false;
+
+    if (last_fire_ts_ > 0 && sim_ts_ns < last_fire_ts_ + cfg_.cooldown_ns) return false;
+
+    const double dev_bps =
+        (static_cast<double>(snap.mid_price) - anchor_px_) / anchor_px_ * 10'000.0;
+    if (std::abs(dev_bps) < cfg_.deviation_trigger_bps) return false;
+
+    last_fire_ts_ = sim_ts_ns;
+    NewOrderReq ord{};
+    ord.client_order_id = ++next_coid_;
+    ord.account_id = cfg_.account_id;
+    ord.side = (dev_bps > 0.0) ? Side::Sell : Side::Buy;
+    ord.order_type = OrderType::Market;
+    ord.tif = TimeInForce::IOC;
+    ord.price = 0;
+    ord.qty = cfg_.order_qty;
+    on_new_order(ord);
+    return true;
+  }
+
+private:
+  MeanReversionConfig cfg_{};
+  double anchor_px_ = 0.0;
+  SimTimeNs last_fire_ts_ = 0;
+  ClientOrderId next_coid_ = 300'000;
+};
+
+// ============================================================================
+// Momentum / Stop-Loss Chaser Bot
+// Detects sudden sharp moves and piles in directionally, amplifying cascades.
+// ============================================================================
+
+struct MomentumConfig {
+  AccountId account_id = 22;
+  double breakout_bps = 40.0; // Triggers when price moves >= 40 bps vs short EMA
+  QtyLot order_qty = 4'000;   // 4.000 contracts
+  uint64_t cooldown_ns = 500'000'000ULL;
+};
+
+class MomentumChaserBot {
+public:
+  explicit MomentumChaserBot(const MomentumConfig& cfg = MomentumConfig{}) : cfg_(cfg) {}
+
+  template <typename OnNewOrderFn>
+  bool step(SimTimeNs sim_ts_ns, const BookL2Snapshot& snap, OnNewOrderFn&& on_new_order) noexcept {
+    if (snap.mid_price <= 0 || snap.best_bid <= 0 || snap.best_ask <= 0) return false;
+    if (fast_ema_ <= 0.0) {
+      fast_ema_ = static_cast<double>(snap.mid_price);
+      return false;
+    }
+
+    const double ret_bps =
+        (static_cast<double>(snap.mid_price) - fast_ema_) / fast_ema_ * 10'000.0;
+    fast_ema_ = 0.92 * fast_ema_ + 0.08 * static_cast<double>(snap.mid_price);
+
+    if (last_fire_ts_ > 0 && sim_ts_ns < last_fire_ts_ + cfg_.cooldown_ns) return false;
+    if (std::abs(ret_bps) < cfg_.breakout_bps) return false;
+
+    last_fire_ts_ = sim_ts_ns;
+    NewOrderReq ord{};
+    ord.client_order_id = ++next_coid_;
+    ord.account_id = cfg_.account_id;
+    ord.side = (ret_bps > 0.0) ? Side::Buy : Side::Sell;
+    ord.order_type = OrderType::Market;
+    ord.tif = TimeInForce::IOC;
+    ord.price = 0;
+    ord.qty = cfg_.order_qty;
+    on_new_order(ord);
+    return true;
+  }
+
+private:
+  MomentumConfig cfg_{};
+  double fast_ema_ = 0.0;
+  SimTimeNs last_fire_ts_ = 0;
+  ClientOrderId next_coid_ = 400'000;
+};
+
+} // namespace swanpit::bots

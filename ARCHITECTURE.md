@@ -374,10 +374,10 @@ SwanPit/
 
 ## 10. 分阶段实施路线图与验收标准
 
-### Phase 0：架构冻结与工程脚手架（当前阶段）
+### Phase 0：架构冻结与工程脚手架（已完成）
 - [x] 确定项目命名 `SwanPit`、独立仓库路径 `/Users/darryl/code/SwanPit`
 - [x] 完成 `ARCHITECTURE.md`（v0.4 Final 封版：涵盖 C++20 零堆分配 L3 撮合、轻量化永续强平+无限保险基金、STP、费率与 MM SLA、Markout、内生 K 线与资金缩放、楚门 4 层隔离、微秒条件哨兵、三模式时钟与 `--eco/--busy-spin` 硬件档位）
-- [ ] 冻结 `proto/wire.hpp` 与 `CMakeLists.txt`，进入 Phase 1 开发
+- [x] 冻结 `proto/wire.hpp` 与 `CMakeLists.txt` / `Makefile`，完成 Phase 1 交付与验收
 
 ### Phase 1：C++20 交易所核心 + 参数化做市商 + 条件哨兵 + 压测（硬核基座）
 - **交付物**：`swanpit-exchange` 独立二进制（含 `--eco / --busy-spin` 双档位、STP、Maker/Taker 费率、无限保险基金强平兜底、`Standing Guardrails` 微秒哨兵、`1s/5s/15s` Markout 遥测与三模式时钟骨架）+ `bots_cpp` 参数化做市商（含 Uptime SLA 统计与 `UpdateMMParamsReq` 热切档位）+ Hawkes 自激噪音流与均值回归背景流 + 完整单测 + Benchmark。

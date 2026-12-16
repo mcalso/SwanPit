@@ -1,0 +1,197 @@
+#include "swanpit/ipc_gateway.hpp"
+#include "swanpit_bots/flow_bots.hpp"
+#include "swanpit_bots/market_maker.hpp"
+
+#include <atomic>
+#include <chrono>
+#include <csignal>
+#include <cstring>
+#include <iostream>
+#include <string>
+#include <thread>
+
+namespace {
+
+std::atomic<bool> g_stop{false};
+
+void on_signal(int) {
+  g_stop.store(true, std::memory_order_release);
+}
+
+void print_usage(const char* argv0) {
+  std::cout << "SwanPit C++20 Algorithmic Clients (Process 2: Market Makers + Background Flow)\n"
+            << "Usage: " << argv0 << " [options]\n\n"
+            << "Options:\n"
+            << "  --uds <path>      Exchange Unix Domain Socket (default: /tmp/swanpit/exchange.sock)\n"
+            << "  --shm <name>      Exchange POSIX SHM ring (default: /swanpit_md_ring)\n"
+            << "  --eco             Low-CPU adaptive polling (default)\n"
+            << "  --busy-spin       Busy-spin SHM polling\n"
+            << "  --seed <n>        Deterministic RNG seed for background flows\n"
+            << "  --help            Show this message\n";
+}
+
+} // namespace
+
+int main(int argc, char** argv) {
+  using namespace swanpit;
+  using namespace swanpit::bots;
+
+  std::string uds_path = "/tmp/swanpit/exchange.sock";
+  std::string shm_name = "/swanpit_md_ring";
+  bool busy_spin = false;
+  uint64_t seed = 0x5357414E424F5453ULL;
+
+  for (int i = 1; i < argc; ++i) {
+    const std::string arg = argv[i];
+    if (arg == "--uds" && i + 1 < argc) {
+      uds_path = argv[++i];
+    } else if (arg == "--shm" && i + 1 < argc) {
+      shm_name = argv[++i];
+    } else if (arg == "--eco") {
+      busy_spin = false;
+    } else if (arg == "--busy-spin") {
+      busy_spin = true;
+    } else if (arg == "--seed" && i + 1 < argc) {
+      seed = static_cast<uint64_t>(std::strtoull(argv[++i], nullptr, 10));
+    } else if (arg == "--help" || arg == "-h") {
+      print_usage(argv[0]);
+      return 0;
+    }
+  }
+
+  std::signal(SIGINT, on_signal);
+  std::signal(SIGTERM, on_signal);
+  std::signal(SIGPIPE, SIG_IGN);
+
+  IpcClient client;
+  for (int attempt = 0; attempt < 50 && !g_stop.load(); ++attempt) {
+    if (client.connect_uds(uds_path, shm_name)) break;
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+  }
+  if (!client.is_connected()) {
+    std::cerr << "[swanpit-bots] Failed to connect to exchange UDS: " << uds_path << "\n";
+    return 1;
+  }
+
+  // Register standard bot accounts with realistic mid-cap perpetual bankrolls
+  auto register_acct = [&](AccountId id, QuoteAmount usd, uint32_t lev, uint8_t role) {
+    RegisterAccountReq req{};
+    req.account_id = id;
+    req.max_leverage = lev;
+    req.initial_balance = usd * kQuoteScale;
+    req.mmr_ppm = 10'000;      // 1.0% MMR
+    req.maker_fee_ppm = -50;   // -0.5 bps maker rebate
+    req.taker_fee_ppm = 400;   // +4.0 bps taker fee
+    req.role_flags = role;
+    client.send_pod(MsgType::RegisterAccountReq, req);
+  };
+
+  register_acct(10, 5'000'000, 5, static_cast<uint8_t>(AccountRoleFlags::MarketMaker));
+  register_acct(11, 3'000'000, 5, static_cast<uint8_t>(AccountRoleFlags::MarketMaker));
+  register_acct(20, 2'000'000, 5, static_cast<uint8_t>(AccountRoleFlags::BotFlow));
+  register_acct(21, 1'500'000, 5, static_cast<uint8_t>(AccountRoleFlags::BotFlow));
+  register_acct(22, 1'500'000, 5, static_cast<uint8_t>(AccountRoleFlags::BotFlow));
+
+  // Suppress noisy UDS echo if SHM broadcast is attached
+  if (client.has_shm()) {
+    SubscribeReq sub{};
+    sub.stream_mask = 0; // Read exclusively from zero-copy SHM ring!
+    client.send_pod(MsgType::SubscribeReq, sub);
+  }
+
+  MMConfig mm1_cfg{};
+  mm1_cfg.account_id = 10;
+  mm1_cfg.base_spread_bps_x100 = 600; // 6 bps primary MM
+  mm1_cfg.num_levels = 8;
+  mm1_cfg.base_level_qty = 12'000;    // 12 lots at touch -> ~$1.5M depth per side
+
+  MMConfig mm2_cfg{};
+  mm2_cfg.account_id = 11;
+  mm2_cfg.base_spread_bps_x100 = 1000; // 10 bps secondary deeper MM
+  mm2_cfg.num_levels = 6;
+  mm2_cfg.base_level_qty = 8'000;
+  mm2_cfg.toxicity_threshold_ppm = 500'000; // slightly faster defense
+
+  MarketMakerBot mm1(mm1_cfg);
+  MarketMakerBot mm2(mm2_cfg);
+
+  HawkesConfig hk_cfg{};
+  hk_cfg.account_id = 20;
+  hk_cfg.rng_seed = seed;
+  HawkesFlowBot hawkes(hk_cfg);
+
+  MeanReversionBot mean_rev(MeanReversionConfig{});
+  MomentumChaserBot momentum(MomentumConfig{});
+
+  auto send_bc = [&](const BatchCancelReq& r) { client.send_pod(MsgType::BatchCancelReq, r); };
+  auto send_ord = [&](const NewOrderReq& r) { client.send_pod(MsgType::NewOrderReq, r); };
+
+  std::cout << "[swanpit-bots] Connected to " << uds_path
+            << " (shm=" << (client.has_shm() ? shm_name : "disabled") << ")\n";
+
+  EgressEvent ev{};
+  uint64_t snapshots_seen = 0;
+  while (!g_stop.load(std::memory_order_acquire)) {
+    bool did_work = false;
+    while (client.poll_event(ev)) {
+      did_work = true;
+      switch (ev.msg_type) {
+        case MsgType::BookL2Snapshot:
+          if (ev.payload_len == sizeof(BookL2Snapshot)) {
+            BookL2Snapshot snap{};
+            std::memcpy(&snap, ev.payload, sizeof(snap));
+            ++snapshots_seen;
+            mm1.on_book_snapshot(snap, send_bc, send_ord);
+            mm2.on_book_snapshot(snap, send_bc, send_ord);
+            hawkes.step(snap.sim_ts_ns, snap, send_ord);
+            mean_rev.step(snap.sim_ts_ns, snap, send_ord);
+            momentum.step(snap.sim_ts_ns, snap, send_ord);
+          }
+          break;
+        case MsgType::TradeEvent:
+          if (ev.payload_len == sizeof(TradeEvent)) {
+            TradeEvent te{};
+            std::memcpy(&te, ev.payload, sizeof(te));
+            mm1.on_trade(te);
+            mm2.on_trade(te);
+            hawkes.on_external_trade(te.sim_ts_ns);
+          }
+          break;
+        case MsgType::AccountStateEvent:
+          if (ev.payload_len == sizeof(AccountStateEvent)) {
+            AccountStateEvent ae{};
+            std::memcpy(&ae, ev.payload, sizeof(ae));
+            mm1.on_account_state(ae);
+            mm2.on_account_state(ae);
+          }
+          break;
+        case MsgType::MMParamsBroadcast:
+          if (ev.payload_len == sizeof(MMParamsBroadcast)) {
+            MMParamsBroadcast mb{};
+            std::memcpy(&mb, ev.payload, sizeof(mb));
+            mm1.on_params_update(mb.params);
+            mm2.on_params_update(mb.params);
+          }
+          break;
+        case MsgType::CrowdSentimentBroadcast:
+          if (ev.payload_len == sizeof(CrowdSentimentBroadcast)) {
+            CrowdSentimentBroadcast sb{};
+            std::memcpy(&sb, ev.payload, sizeof(sb));
+            hawkes.on_sentiment_update(sb.sentiment);
+          }
+          break;
+        default:
+          break;
+      }
+    }
+
+    if (!did_work && !busy_spin) {
+      std::this_thread::sleep_for(std::chrono::microseconds(250));
+    }
+  }
+
+  std::cout << "\n[swanpit-bots] Shutting down. snapshots=" << snapshots_seen
+            << " mm1_sla_uptime=" << (mm1.sla().uptime_ppm() / 10'000.0) << "%"
+            << " mm1_pulls=" << mm1.toxicity_pull_count() << "\n";
+  return 0;
+}

@@ -1,0 +1,63 @@
+CXX      := clang++
+UNAME_S  := $(shell uname -s)
+UNAME_M  := $(shell uname -m)
+
+BUILD_DIR := build
+INCLUDES  := -Iproto -Iengine/include -Ibots_cpp/include
+WARNINGS  := -Wall -Wextra -Wpedantic -Wconversion -Wsign-conversion -Wno-unused-parameter
+BASE_CXX  := -std=c++20 $(WARNINGS) $(INCLUDES) -pthread
+
+ifeq ($(UNAME_S),Darwin)
+  ifeq ($(UNAME_M),arm64)
+    ARCH_FLAGS := -mcpu=native
+  else
+    ARCH_FLAGS := -march=native
+  endif
+  RT_LIBS :=
+else
+  ARCH_FLAGS := -march=native
+  RT_LIBS := -lrt
+endif
+
+RELEASE_FLAGS := -O3 -DNDEBUG $(ARCH_FLAGS)
+DEBUG_FLAGS   := -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer
+
+HEADERS := $(wildcard proto/*.hpp) \
+           $(wildcard engine/include/swanpit/*.hpp) \
+           $(wildcard bots_cpp/include/swanpit_bots/*.hpp)
+
+.PHONY: all release debug test test-asan bench clean
+
+all: release
+
+$(BUILD_DIR):
+	mkdir -p $(BUILD_DIR)
+
+release: $(BUILD_DIR)/swanpit-exchange $(BUILD_DIR)/swanpit-bots $(BUILD_DIR)/swanpit-tests $(BUILD_DIR)/swanpit-bench
+
+$(BUILD_DIR)/swanpit-exchange: engine/src/main.cpp $(HEADERS) | $(BUILD_DIR)
+	$(CXX) $(BASE_CXX) $(RELEASE_FLAGS) $< -o $@ $(RT_LIBS)
+
+$(BUILD_DIR)/swanpit-bots: bots_cpp/src/main.cpp $(HEADERS) | $(BUILD_DIR)
+	$(CXX) $(BASE_CXX) $(RELEASE_FLAGS) $< -o $@ $(RT_LIBS)
+
+$(BUILD_DIR)/swanpit-tests: engine/tests/test_main.cpp $(HEADERS) | $(BUILD_DIR)
+	$(CXX) $(BASE_CXX) -O2 -g $< -o $@ $(RT_LIBS)
+
+$(BUILD_DIR)/swanpit-tests-asan: engine/tests/test_main.cpp $(HEADERS) | $(BUILD_DIR)
+	$(CXX) $(BASE_CXX) $(DEBUG_FLAGS) $< -o $@ $(RT_LIBS)
+
+$(BUILD_DIR)/swanpit-bench: engine/benchmarks/bench_main.cpp $(HEADERS) | $(BUILD_DIR)
+	$(CXX) $(BASE_CXX) $(RELEASE_FLAGS) $< -o $@ $(RT_LIBS)
+
+test: $(BUILD_DIR)/swanpit-tests
+	./$(BUILD_DIR)/swanpit-tests
+
+test-asan: $(BUILD_DIR)/swanpit-tests-asan
+	./$(BUILD_DIR)/swanpit-tests-asan
+
+bench: $(BUILD_DIR)/swanpit-bench
+	./$(BUILD_DIR)/swanpit-bench
+
+clean:
+	rm -rf $(BUILD_DIR)
