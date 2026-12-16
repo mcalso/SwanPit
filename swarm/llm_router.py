@@ -176,6 +176,16 @@ class DemoCognitiveEngine:
     ) -> dict[str, Any]:
         aid = persona.agent_id
 
+        # Cool down cleanly after a Standing Guardrail stops a directional desk out
+        # (prevents rapid-fire stop-loss -> re-enter -> stop-loss short-squeeze loops!)
+        if "GUARDRAIL_TRIGGERED" in trigger_line and aid != "MM-Chief":
+            return {
+                "thought": "微秒风控哨兵刚触发止损离场，先暂停追单冷静观察盘口流动性和方向。",
+                "social_post": "",
+                "sentiment": 0.0,
+                "action": {"type": "hold", "side": "buy", "size_pct": 0.0, "price_offset_bps": 0},
+            }
+
         # 1. MM-Chief: Controls C++ MarketMakerBot regime via UpdateMMParamsReq
         if aid == "MM-Chief":
             if wire_bias <= -0.6 or ofi <= -0.78 or liqs >= 2:
@@ -379,9 +389,9 @@ class DemoCognitiveEngine:
                 "action": {"type": "hold", "side": "buy", "size_pct": 0.0, "price_offset_bps": 0},
             }
 
-        # 4. Contrarian-Fund: Waits out peak toxicity, steps in on liquidation/evap overshoot
+        # 4. Contrarian-Fund: Waits out peak toxicity, steps in symmetrically on overshoot
         if aid == "Contrarian-Fund":
-            if (liqs >= 1 or evap >= 45.0 or (ofi <= -0.35 and mark_tick < 988_000)) and ofi > -0.88 and pos < 250.0:
+            if (liqs >= 1 or (evap >= 45.0 and ofi <= -0.35)) and ofi > -0.88 and pos < 250.0:
                 return {
                     "thought": (
                         f"强平瀑布与情绪踩踏已导致深度蒸发 {evap:.1f}%，市场出现非理性错杀，"
@@ -401,14 +411,34 @@ class DemoCognitiveEngine:
                         "exit_ratio": 0.75,
                     },
                 }
-            if pos > 80.0 and wire_bias == 0.0 and ofi >= 0.25:
+            if evap >= 45.0 and ofi >= 0.45 and ofi < 0.88 and pos > -180.0:
                 return {
-                    "thought": "盘面流动性修复并出现反弹，分批兑现抄底多单利润。",
+                    "thought": (
+                        f"多头逼空导致卖盘深度蒸发 {evap:.1f}%、短线情绪过热，"
+                        "在上方分批挂限价卖单提供逆向流动性。"
+                    ),
+                    "social_post": "短线拉升过快导致卖盘失衡，正在上方分批挂限价卖单承接。",
+                    "sentiment": -0.30,
+                    "action": {
+                        "type": "limit",
+                        "side": "sell",
+                        "size_pct": 0.20,
+                        "price_offset_bps": 25,
+                    },
+                    "guardrail": {
+                        "stop_loss_tick": int(mark_tick * 1.05),
+                        "panic_drop_bps_1s": 180,
+                        "exit_ratio": 0.75,
+                    },
+                }
+            if abs(pos) > 80.0 and wire_bias == 0.0 and abs(ofi) < 0.30:
+                return {
+                    "thought": "盘面流动性修复并回归均衡，分批兑现逆向仓位利润。",
                     "social_post": "",
-                    "sentiment": 0.10,
+                    "sentiment": 0.10 if pos > 0 else -0.10,
                     "action": {
                         "type": "market",
-                        "side": "sell",
+                        "side": "sell" if pos > 0 else "buy",
                         "size_pct": 0.35,
                         "price_offset_bps": 0,
                         "reduce_only": True,
@@ -423,7 +453,7 @@ class DemoCognitiveEngine:
 
         # 5. Panic-KOL: Tier 2 megaphone — reacts symmetrically to real shocks/cascades, NOT calm noise
         if aid == "Panic-KOL":
-            if wire_bias <= -0.5 or ofi <= -0.72 or liqs >= 1 or evap >= 55.0:
+            if wire_bias <= -0.5 or ofi <= -0.72 or liqs >= 1 or (evap >= 55.0 and ofi <= -0.25):
                 return {
                     "thought": "电报确认突发利空且盘口点差扩大，立刻市价避险并在广场发出紧急预警！",
                     "social_post": (

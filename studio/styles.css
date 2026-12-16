@@ -199,6 +199,7 @@ html, body {
   display: flex;
   align-items: center;
   justify-content: space-between;
+  gap: 8px;
   padding: 5px 9px;
   background: var(--bg-2);
   border-bottom: 1px solid var(--border);
@@ -213,15 +214,20 @@ html, body {
 .hdr-left {
   display: flex;
   align-items: center;
-  gap: 8px;
+  gap: 6px;
   white-space: nowrap;
+  flex: 1 1 auto;
   min-width: 0;
   overflow: hidden;
 }
 
+.hdr-left > span:first-child {
+  flex-shrink: 0;
+}
+
 .legend-inline {
   display: flex;
-  gap: 8px;
+  gap: 6px;
   font-size: 9px;
   white-space: nowrap;
   flex-shrink: 0;
@@ -363,6 +369,7 @@ html, body {
 
 .tf-group {
   display: inline-flex;
+  flex-shrink: 0;
   border: 1px solid var(--border);
   border-radius: 3px;
   overflow: hidden;
@@ -373,15 +380,24 @@ html, body {
   color: var(--muted);
   font-family: var(--mono);
   font-size: 9px;
-  padding: 2px 6px;
+  padding: 2px 5px;
   cursor: pointer;
+  flex-shrink: 0;
 }
 .tf-btn.active, .depth-btn.active {
   background: var(--bg-3);
   color: var(--cyan);
 }
 
-.ohlc-readout { font-size: 10px; font-weight: 500; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.ohlc-readout {
+  font-size: 9.5px;
+  font-weight: 500;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  min-width: 0;
+  flex: 1 1 auto;
+}
 
 .leg-cyan { color: var(--cyan); }
 .leg-cyan-dash { color: #7dd3fc; }

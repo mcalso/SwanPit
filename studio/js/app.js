@@ -249,8 +249,7 @@ function ingestEvent(type, data, isFastForward = false) {
     kline.onTrade(data);
     const c = kline.latestCandle();
     if (c) {
-      const tfLabel = kline.tfSec < 1 ? `${kline.tfSec}S` : `${kline.tfSec}S`;
-      $("ohlcReadout").textContent = `[${tfLabel}] O ${c.open.toFixed(1)}  H ${c.high.toFixed(1)}  L ${c.low.toFixed(1)}  C ${c.close.toFixed(1)}`;
+      $("ohlcReadout").textContent = `O ${c.open.toFixed(1)} H ${c.high.toFixed(1)} L ${c.low.toFixed(1)} C ${c.close.toFixed(1)}`;
     }
     $("tradeCountBadge").textContent = `${state.tradeCount} FILLS`;
     if (!isFastForward) {
@@ -324,8 +323,17 @@ function ingestEvent(type, data, isFastForward = false) {
   }
 
   if (type === "wire_bulletin") {
-    kline.addMarker(data.sim_ts_ns, "shock", kline.lastPrice, "WIRE");
-    pushWireLog("wire-card", `WIRE #${data.wire_id || ""}`, data.sim_ts_ns, data.text || "");
+    const wid = Number(data.wire_id) || 0;
+    const isAmbient = Boolean(data.is_ambient) || wid >= 900000;
+    if (!isAmbient) {
+      kline.addMarker(data.sim_ts_ns, "shock", kline.lastPrice, "WIRE");
+    }
+    pushWireLog(
+      isAmbient ? "" : "wire-card",
+      isAmbient ? `AMBIENT #${wid}` : `SHOCK WIRE #${wid || ""}`,
+      data.sim_ts_ns,
+      data.text || ""
+    );
     return;
   }
 

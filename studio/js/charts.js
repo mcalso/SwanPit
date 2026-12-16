@@ -61,7 +61,10 @@ export class KlineChart {
     const rect = this.canvas.getBoundingClientRect();
     const plotW = Math.max(40, rect.width - this._padR);
     const oldSpacing = this.barSpacing;
-    const nextSpacing = Math.max(3.5, Math.min(46, oldSpacing * factor));
+    // Prevent zooming out far past available history into a huge empty left void
+    const fitAllSpacing = (plotW - 20) / Math.max(20, this.candles.length);
+    const minSpacing = factor < 1 ? Math.min(oldSpacing, Math.max(3.5, Math.min(10, fitAllSpacing))) : 3.5;
+    const nextSpacing = Math.max(minSpacing, Math.min(46, oldSpacing * factor));
     if (Math.abs(nextSpacing - oldSpacing) < 0.01) return;
 
     this.autoZoom = false;
@@ -215,7 +218,11 @@ export class KlineChart {
     const next = Number(tfSec) || 1;
     if (next === this.tfSec) return;
     this.tfSec = next;
+    this.autoZoom = true;
+    this.rightOffsetBars = 0;
+    this.yScaleMult = 1.0;
     this._rebuildFromRaw();
+    this._notifyViewChange();
   }
 
   _relBucket(simTsNs) {
@@ -426,8 +433,9 @@ export class KlineChart {
 
     // Compute visible slice using interactive barSpacing & rightOffsetBars!
     if (this.autoZoom) {
-      const ideal = (plotW - 24) / Math.max(24, Math.min(80, candles.length));
-      this.barSpacing = Math.max(6, Math.min(20, ideal));
+      const targetBars = Math.max(20, Math.min(110, candles.length));
+      const ideal = (plotW - 22) / targetBars;
+      this.barSpacing = Math.max(4.5, Math.min(22, ideal));
     }
     const slotW = this.barSpacing;
     const candleW = Math.max(2, Math.floor(slotW * 0.64));
@@ -546,11 +554,17 @@ export class KlineChart {
     }
     if (markStarted) ctx.stroke();
 
-    // Event markers (WIRE / LIQ / GUARD)
+    // Event markers (WIRE / LIQ / GUARD) with label collision guard & cluster deduplication
+    let lastWireLabelX = -1e9;
+    const drawnShockBuckets = new Set();
+    const pointClusters = new Map();
+
     for (const m of this.markers) {
       const x = bucketToX.get(m.bucket);
       if (x === undefined) continue;
       if (m.kind === "shock") {
+        if (drawnShockBuckets.has(m.bucket)) continue;
+        drawnShockBuckets.add(m.bucket);
         ctx.save();
         ctx.strokeStyle = "rgba(56, 189, 248, 0.78)";
         ctx.setLineDash([4, 3]);
@@ -560,29 +574,49 @@ export class KlineChart {
         ctx.lineTo(x, padT + priceH);
         ctx.stroke();
         ctx.setLineDash([]);
-        ctx.fillStyle = "#38bdf8";
-        ctx.font = "bold 9px JetBrains Mono, monospace";
-        ctx.fillText("WIRE", x + 3, padT + 10);
+        if (x - lastWireLabelX >= 40) {
+          ctx.fillStyle = "#38bdf8";
+          ctx.font = "bold 9px JetBrains Mono, monospace";
+          ctx.fillText("WIRE", x + 3, padT + 10);
+          lastWireLabelX = x;
+        }
         ctx.restore();
-      } else if (m.kind === "liquidation") {
+      } else if (m.kind === "liquidation" || m.kind === "guardrail") {
         const y = Math.min(padT + priceH - 6, Math.max(padT + 8, yOf(m.price)));
+        const yBin = Math.round(y / 11);
+        const key = `${m.kind}:${m.bucket}:${yBin}`;
+        const prev = pointClusters.get(key);
+        if (prev) {
+          prev.count += 1;
+        } else {
+          pointClusters.set(key, { kind: m.kind, x, y, count: 1 });
+        }
+      }
+    }
+
+    for (const cl of pointClusters.values()) {
+      if (cl.kind === "liquidation") {
         ctx.fillStyle = "#f43f5e";
         ctx.beginPath();
-        ctx.moveTo(x, y + 6);
-        ctx.lineTo(x - 5, y - 4);
-        ctx.lineTo(x + 5, y - 4);
+        ctx.moveTo(cl.x, cl.y + 6);
+        ctx.lineTo(cl.x - 5, cl.y - 4);
+        ctx.lineTo(cl.x + 5, cl.y - 4);
         ctx.closePath();
         ctx.fill();
-      } else if (m.kind === "guardrail") {
-        const y = Math.min(padT + priceH - 6, Math.max(padT + 8, yOf(m.price)));
+      } else {
         ctx.fillStyle = "#f59e0b";
         ctx.beginPath();
-        ctx.moveTo(x, y - 5);
-        ctx.lineTo(x + 4, y);
-        ctx.lineTo(x, y + 5);
-        ctx.lineTo(x - 4, y);
+        ctx.moveTo(cl.x, cl.y - 5);
+        ctx.lineTo(cl.x + 4, cl.y);
+        ctx.lineTo(cl.x, cl.y + 5);
+        ctx.lineTo(cl.x - 4, cl.y);
         ctx.closePath();
         ctx.fill();
+      }
+      if (cl.count > 1) {
+        ctx.fillStyle = cl.kind === "liquidation" ? "#fecdd3" : "#fde68a";
+        ctx.font = "bold 8px JetBrains Mono, monospace";
+        ctx.fillText(`×${cl.count}`, cl.x + 5, cl.y + 3);
       }
     }
 

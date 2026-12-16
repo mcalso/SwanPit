@@ -186,12 +186,14 @@ class SwarmScheduler:
                 raw_headline=ev.headline,
             )
             self.wire_history.append(bulletin)
+            is_ambient = ev.wire_id >= 900_000
             await self._emit_ui(
                 "wire_bulletin",
                 {
                     "wire_id": bulletin.wire_id,
                     "sim_ts_ns": bulletin.sim_ts_ns,
                     "text": bulletin.formatted_text,
+                    "is_ambient": is_ambient,
                 },
             )
             await self._on_wire_bulletin(bulletin)
@@ -216,7 +218,7 @@ class SwarmScheduler:
                     f"${ev.trigger_price / PRICE_SCALE:,.2f}, exited {ev.exec_qty / QTY_SCALE:.3f} "
                     f"contracts in {ev.trigger_latency_ns / 1000.0:.2f}us."
                 )
-                self._spawn(self._wake_batch([aid], f"GUARDRAIL_TRIGGERED:{ev.reason.name}", bypass_cooldown=True))
+                self._spawn(self._wake_batch([aid], f"GUARDRAIL_TRIGGERED:{ev.reason.name}", bypass_cooldown=False))
 
     def _apply_local_trade_position(self, te: TradeEvent) -> None:
         """Keeps local position cache synchronized immediately on fills."""
@@ -389,6 +391,7 @@ class SwarmScheduler:
                 if persona.tier in (1, 2)
                 else ()
             )
+            recent_liqs = sum(1 for l in self.liquidation_events if l.sim_ts_ns >= fresh_cutoff_ns)
             user_prompt = build_agent_user_prompt(
                 persona=persona,
                 trigger_reason=trigger_reason,
@@ -398,7 +401,7 @@ class SwarmScheduler:
                 public_square_posts=self.social_bus.recent_public_posts(
                     limit=6, now_sim_ts_ns=self._sim_ts_ns, max_age_s=15.0
                 ),
-                recent_liq_count=len(self.liquidation_events),
+                recent_liq_count=recent_liqs,
                 last_guardrail_note=st.last_guardrail_note,
             )
             st.last_guardrail_note = ""
