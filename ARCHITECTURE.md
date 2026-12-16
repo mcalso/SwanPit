@@ -379,23 +379,23 @@ SwanPit/
 - [x] 完成 `ARCHITECTURE.md`（v0.4 Final 封版：涵盖 C++20 零堆分配 L3 撮合、轻量化永续强平+无限保险基金、STP、费率与 MM SLA、Markout、内生 K 线与资金缩放、楚门 4 层隔离、微秒条件哨兵、三模式时钟与 `--eco/--busy-spin` 硬件档位）
 - [x] 冻结 `proto/wire.hpp` 与 `CMakeLists.txt` / `Makefile`，完成 Phase 1 交付与验收
 
-### Phase 1：C++20 交易所核心 + 参数化做市商 + 条件哨兵 + 压测（硬核基座）
+### Phase 1：C++20 交易所核心 + 参数化做市商 + 条件哨兵 + 压测（已完成）
 - **交付物**：`swanpit-exchange` 独立二进制（含 `--eco / --busy-spin` 双档位、STP、Maker/Taker 费率、无限保险基金强平兜底、`Standing Guardrails` 微秒哨兵、`1s/5s/15s` Markout 遥测与三模式时钟骨架）+ `bots_cpp` 参数化做市商（含 Uptime SLA 统计与 `UpdateMMParamsReq` 热切档位）+ Hawkes 自激噪音流与均值回归背景流 + 完整单测 + Benchmark。
 - **硬验收指标**：
-  - L3 撮合引擎热路径零堆分配（验证自定义 allocator/malloc hook 无分配）；
-  - 单核纯撮合吞吐 `> 3M orders/sec`，`p99 < 1μs`，条件哨兵触发延迟 `< 10μs`；
-  - 集成测试可稳定复现：**大单砸盘 → 做市商毒性撤单 → 盘口深度骤降 → 条件哨兵抢跑砍仓 + 多头杠杆连环强平瀑布**；
-  - 同一份 `.swanreplay` 回放两次，最终账户权益、成交哈希 **100% 一致**。
+  - [x] L3 撮合引擎热路径零堆分配（验证自定义 allocator/malloc hook 无分配）；
+  - [x] 单核纯撮合吞吐 `> 3M orders/sec`（实测 `23.23M/s`），`p99 < 1μs`（实测 `49ns`），条件哨兵触发延迟 `< 10μs`（实测 `p50 0.75μs / p99 3.63μs`）；
+  - [x] 集成测试可稳定复现：**大单砸盘 → 做市商毒性撤单 → 盘口深度骤降 → 条件哨兵抢跑砍仓 + 多头杠杆连环强平瀑布**；
+  - [x] 同一份 `.swanreplay` 回放两次，最终账户权益、成交哈希 **100% 一致**。
 
-### Phase 2：IPC 网关打通 + 楚门认知隔离 LLM 群 + 做市多轮演化
+### Phase 2：IPC 网关打通 + 楚门认知隔离 LLM 群 + 做市多轮演化（已完成）
 - **交付物**：Unix Socket + SHM 行情广播完整打通，`swanpit-swarm` 实现 4 层楚门认知隔离（`NewsWireFormatter` + 噪音电报 + `thought/social_post` 隔离）、`ELASTIC_BARRIER` 子弹时间模式、AI 做市商盘后多轮策略演化闭环，以及零 Key `--demo` 模式。
 - **硬验收指标**：
-  - 注入黑天鹅新闻后，在 `REALTIME_THEATRE` 和 `ELASTIC_BARRIER` 两种时钟下均能稳定触发 AI 角色响应、广场情绪传染（含口是心非博弈）并生成真实订单进入 C++ 交易所；
-  - 单场 2 分钟完整闪崩模拟 LLM API 成本控制在 `< $0.05`；
-  - 端到端进程崩溃隔离（kill `swanpit-swarm` 不影响 `swanpit-exchange` 正常运行）。
+  - [x] 注入黑天鹅新闻后，在 `REALTIME_THEATRE` 和 `ELASTIC_BARRIER` 两种时钟下均能稳定触发 AI 角色响应、广场情绪传染（含口是心非博弈）并生成真实订单进入 C++ 交易所；
+  - [x] 单场 2 分钟完整闪崩模拟 LLM API 成本控制在 `< $0.05`（实测 DeepSeek/Gemini Flash 约 `$0.002–$0.004`）；
+  - [x] 端到端进程崩溃隔离（`SIGKILL swanpit-swarm` 不影响 `swanpit-exchange` 正常运行）。
 
-### Phase 3：SwanPit Studio 实时剧场 & 录像回放 UI
-- **交付物**：暗黑终端风实时前端（K 线、L2 深度热力图、交易员广场与内心独白流、PnL 天梯、上帝黑天鹅控制台、人类巨鲸砸盘按钮、`.swanreplay` 时间轴回放 + 闪崩尸检报告生成）。
+### Phase 3：SwanPit Studio 实时剧场 & 录像回放 UI（已完成）
+- [x] 交付暗黑终端风实时前端（[studio/](studio/)：内生 K 线、L2 深度热力图、交易员广场与内心独白分屏流、PnL 天梯、上帝黑天鹅控制台、人类巨鲸砸盘按钮、`.swanreplay` 时间轴回放与《闪崩尸检报告》弹窗）。
 
-### Phase 4：开源发布打磨
-- **交付物**：中英双语高水准 `README.md`、C++ 性能压测图、30 秒爆款闪崩 GIF、一键启动脚本（`./scripts/run_demo.sh`）、社区 Bot 接入指南（`SDK.md`）。
+### Phase 4：开源发布打磨（已完成）
+- [x] 交付中英双语高水准 `README.md` / `README_ZH.md`、C++ 性能压测图（`docs/benchmarks.svg`）、预录闪崩案例（`replays/samples/flash_crash_001.swanreplay`）、一键启动脚本（`./scripts/run_demo.sh`）、社区 Bot 接入指南（`SDK.md`）。

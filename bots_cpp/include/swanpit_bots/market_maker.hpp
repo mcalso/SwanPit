@@ -208,12 +208,15 @@ public:
     }
 
     // 2. Avellaneda-Stoikov reservation price & spread calculation
-    //    r = m - gamma * q_norm * sigma^2
+    //    r = m - gamma * q_norm * sigma^2 (clamped to prevent quadratic blow-up during crashes)
     const double gamma = static_cast<double>(cfg_.inventory_skew_gamma_ppm) / kRateScale;
-    const double q_norm = static_cast<double>(position_qty_) /
-                          std::max<double>(1.0, static_cast<double>(cfg_.max_inventory_qty));
-    const double sigma_bps = std::max(2.0, vol_bps);
-    const double skew_bps = gamma * q_norm * (sigma_bps * sigma_bps) * 0.25;
+    const double q_norm = std::clamp(
+        static_cast<double>(position_qty_) /
+            std::max<double>(1.0, static_cast<double>(cfg_.max_inventory_qty)),
+        -1.5,
+        1.5);
+    const double sigma_bps = std::clamp(vol_bps, 2.0, 80.0);
+    const double skew_bps = std::clamp(gamma * q_norm * (sigma_bps * sigma_bps) * 0.15, -120.0, 120.0);
     const PriceTick reservation_px = std::max<PriceTick>(
         1,
         ref_mid - static_cast<PriceTick>(std::llround(
@@ -229,11 +232,13 @@ public:
       depth_scale *= 0.4;
     }
 
-    const double base_spread_bps =
-        (static_cast<double>(cfg_.base_spread_bps_x100) / 100.0) * spread_mult;
+    const double base_spread_bps = std::clamp(
+        (static_cast<double>(cfg_.base_spread_bps_x100) / 100.0) * spread_mult, 2.0, 300.0);
     const double half_spread_bps = std::max(1.0, base_spread_bps * 0.5);
-    const double step_bps = (static_cast<double>(cfg_.level_step_bps_x100) / 100.0) *
-                            std::max(1.0, spread_mult * 0.8);
+    const double step_bps = std::clamp(
+        (static_cast<double>(cfg_.level_step_bps_x100) / 100.0) * std::max(1.0, spread_mult * 0.8),
+        1.0,
+        80.0);
 
     const PriceTick best_bid_q = std::max<PriceTick>(
         1,

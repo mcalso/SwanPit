@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import asyncio
+import json
+import os
 import signal
-from typing import Any, Optional
+from typing import Any, Optional, TextIO
 
 from .autopsy import generate_crash_autopsy
 from .client.ipc_client import AsyncExchangeClient
@@ -57,6 +59,7 @@ class SwarmRuntime:
         ambient_noise_interval_s: float = 18.0,
         delay_scale: float = 1.0,
         fair_play_delay_ms: Optional[int] = None,
+        record_cog_path: Optional[str] = None,
     ) -> None:
         self.client = AsyncExchangeClient(
             uds_path=uds_path,
@@ -91,6 +94,8 @@ class SwarmRuntime:
         )
         self._god_shock_id = 1
         self._human_registered = False
+        self._record_cog_path = record_cog_path
+        self._cog_file: Optional[TextIO] = None
 
     async def start(self, enable_ambient_noise: bool = True) -> bool:
         self.client.on_event(self._on_exchange_event)
@@ -100,6 +105,10 @@ class SwarmRuntime:
         await self.scheduler.bootstrap_accounts()
         await self._ensure_human_whale_account()
 
+        if self._record_cog_path:
+            os.makedirs(os.path.dirname(os.path.abspath(self._record_cog_path)), exist_ok=True)
+            self._cog_file = open(self._record_cog_path, "w", encoding="utf-8")
+
         if self.enable_ws:
             await self.ws_server.start()
 
@@ -107,6 +116,18 @@ class SwarmRuntime:
         return True
 
     async def stop(self) -> None:
+        if self._cog_file is not None:
+            try:
+                autopsy = generate_crash_autopsy(self.scheduler)
+                self._cog_file.write(
+                    json.dumps({"type": "autopsy", "sim_ts_ns": self.scheduler._sim_ts_ns, "data": autopsy}, ensure_ascii=False)
+                    + "\n"
+                )
+                self._cog_file.flush()
+            except Exception:
+                pass
+            self._cog_file.close()
+            self._cog_file = None
         await self.scheduler.stop()
         if self.enable_ws:
             await self.ws_server.stop()
@@ -127,12 +148,43 @@ class SwarmRuntime:
         )
         self._human_registered = True
 
+    def _record_cog_event(self, event_type: str, data: dict[str, Any]) -> None:
+        if self._cog_file is None:
+            return
+        try:
+            sim_ts = int(data.get("sim_ts_ns", self.scheduler._sim_ts_ns))
+            self._cog_file.write(
+                json.dumps({"type": event_type, "sim_ts_ns": sim_ts, "data": data}, ensure_ascii=False)
+                + "\n"
+            )
+            self._cog_file.flush()
+        except Exception:
+            pass
+
     async def _broadcast_ui(self, event_type: str, data: dict[str, Any]) -> None:
+        self._record_cog_event(event_type, data)
         if self.enable_ws:
             await self.ws_server.broadcast(event_type, data)
 
     async def _on_exchange_event(self, msg_type: MsgType, ev: Any) -> None:
         await self.scheduler.handle_exchange_event(msg_type, ev)
+        if msg_type == MsgType.AccountStateEvent:
+            assert isinstance(ev, AccountStateEvent)
+            acct_payload = {
+                "sim_ts_ns": ev.sim_ts_ns,
+                "account_id": ev.account_id,
+                "agent_id": self.scheduler.acct_to_agent.get(ev.account_id, f"Acct-{ev.account_id}"),
+                "wallet_usd": ev.wallet_balance / QUOTE_SCALE,
+                "position_qty": ev.position_qty / QTY_SCALE,
+                "unrealized_pnl_usd": ev.unrealized_pnl / QUOTE_SCALE,
+                "liq_price": ev.liq_price / PRICE_SCALE,
+                "is_eliminated": ev.is_eliminated,
+            }
+            self._record_cog_event("account_state", acct_payload)
+            if self.enable_ws and self.ws_server.client_count > 0:
+                await self.ws_server.broadcast("account_state", acct_payload)
+            return
+
         if not self.enable_ws or self.ws_server.client_count == 0:
             return
 
@@ -217,20 +269,6 @@ class SwarmRuntime:
                     "llm_cost": self.router.cost.summary(),
                 },
             )
-        elif msg_type == MsgType.AccountStateEvent:
-            assert isinstance(ev, AccountStateEvent)
-            await self.ws_server.broadcast(
-                "account_state",
-                {
-                    "account_id": ev.account_id,
-                    "agent_id": self.scheduler.acct_to_agent.get(ev.account_id, f"Acct-{ev.account_id}"),
-                    "wallet_usd": ev.wallet_balance / QUOTE_SCALE,
-                    "position_qty": ev.position_qty / QTY_SCALE,
-                    "unrealized_pnl_usd": ev.unrealized_pnl / QUOTE_SCALE,
-                    "liq_price": ev.liq_price / PRICE_SCALE,
-                    "is_eliminated": ev.is_eliminated,
-                },
-            )
 
     async def handle_god_command(self, cmd: dict[str, Any]) -> Optional[dict[str, Any]]:
         """Processes God Console commands arriving over WebSocket from SwanPit Studio."""
@@ -307,6 +345,25 @@ class SwarmRuntime:
 
         if action == "get_autopsy":
             return {"type": "autopsy", "data": generate_crash_autopsy(self.scheduler)}
+
+        if action == "get_state":
+            autopsy = generate_crash_autopsy(self.scheduler)
+            return {
+                "type": "init_state",
+                "data": {
+                    "clock_mode": self.scheduler.clock_mode.name,
+                    "provider": self.router.default_provider,
+                    "leaderboard": autopsy["leaderboard"],
+                    "llm_cost": autopsy["llm_cost"],
+                    "recent_posts": self.social_bus.recent_public_posts(20),
+                    "recent_thoughts": self.scheduler.private_thoughts[-20:],
+                    "recent_wires": [
+                        {"wire_id": w.wire_id, "sim_ts_ns": w.sim_ts_ns, "text": w.formatted_text}
+                        for w in self.scheduler.wire_history[-20:]
+                    ],
+                    "deception_events": self.scheduler.deception_events[-10:],
+                },
+            }
 
         return {"type": "cmd_error", "error": f"Unknown command: {action}"}
 

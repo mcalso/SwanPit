@@ -1,0 +1,274 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>SwanPit Studio — Black Swan Microstructure & Cognitive Swarm Theatre</title>
+  <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><rect width='32' height='32' rx='6' fill='%23070b12'/><text x='5' y='23' font-family='monospace' font-weight='900' font-size='18' fill='%23f43f5e'>SP</text></svg>" />
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <!-- Top Terminal Status & KPI Bar -->
+    <header class="topbar">
+      <div class="brand-group">
+        <div class="brand-mark">SWAN<span>PIT</span></div>
+        <div class="mode-switch" role="tablist">
+          <button id="btnModeLive" class="mode-btn active" data-mode="live">LIVE THEATRE</button>
+          <button id="btnModeReplay" class="mode-btn" data-mode="replay">REPLAY PLAYER</button>
+        </div>
+        <span id="connPill" class="pill pill-warn">CONNECTING</span>
+        <span id="clockModePill" class="pill pill-neutral">REALTIME</span>
+      </div>
+
+      <div class="kpi-strip">
+        <div class="kpi">
+          <span class="kpi-label">MARK PRICE</span>
+          <span id="kpiMark" class="kpi-val mono">$10,000.00</span>
+        </div>
+        <div class="kpi">
+          <span class="kpi-label">SPREAD</span>
+          <span id="kpiSpread" class="kpi-val mono">0.00 bps</span>
+        </div>
+        <div class="kpi">
+          <span class="kpi-label">OFI (1S)</span>
+          <span id="kpiOfi" class="kpi-val mono">+0.000</span>
+        </div>
+        <div class="kpi">
+          <span class="kpi-label">LIQ EVAP</span>
+          <span id="kpiEvap" class="kpi-val mono">0.0%</span>
+        </div>
+        <div class="kpi">
+          <span class="kpi-label">BACKSTOP</span>
+          <span id="kpiBackstop" class="kpi-val mono">$0.00</span>
+        </div>
+        <div class="kpi">
+          <span class="kpi-label">SIM CLOCK</span>
+          <span id="kpiClock" class="kpi-val mono">00:00.0</span>
+        </div>
+        <div class="kpi">
+          <span class="kpi-label">LLM COST</span>
+          <span id="kpiCost" class="kpi-val mono">$0.0000</span>
+        </div>
+      </div>
+
+      <div class="top-actions">
+        <button id="btnAutopsy" class="btn btn-amber">CRASH AUTOPSY</button>
+      </div>
+    </header>
+
+    <!-- Main 3-Column Bloomberg Workspace -->
+    <main class="workspace">
+      <!-- LEFT COLUMN: L2 Order Book + Trade / Liquidation Tape -->
+      <section class="col col-left">
+        <div class="panel panel-book">
+          <div class="panel-hdr">
+            <span>L2 ORDER BOOK <small class="muted">PERP-USD</small></span>
+            <span id="obiBadge" class="badge mono">OBI +0.00</span>
+          </div>
+          <div class="book-head mono">
+            <span>PRICE</span><span>SIZE</span><span>TOTAL</span>
+          </div>
+          <div id="bookAsks" class="book-side book-asks mono"></div>
+          <div class="book-mid-bar mono">
+            <span id="bookMidPrice">$10,000.00</span>
+            <span id="bookSpreadMid" class="muted">SPREAD 0.00 bps</span>
+          </div>
+          <div id="bookBids" class="book-side book-bids mono"></div>
+        </div>
+
+        <div class="panel panel-tape">
+          <div class="panel-hdr">
+            <span>EXECUTION &amp; LIQUIDATION TAPE</span>
+            <span id="tradeCountBadge" class="badge mono">0 FILLS</span>
+          </div>
+          <div id="tapeList" class="scroll-list mono"></div>
+        </div>
+      </section>
+
+      <!-- CENTER COLUMN: Endogenous K-Line + L2 Heatmap + God Console / Replay Deck -->
+      <section class="col col-center">
+        <div class="panel panel-kline">
+          <div class="panel-hdr">
+            <div class="hdr-left">
+              <span>ENDOGENOUS K-LINE</span>
+              <div class="tf-group">
+                <button class="tf-btn" data-tf="0.25">250MS</button>
+                <button class="tf-btn active" data-tf="0.5">0.5S</button>
+                <button class="tf-btn" data-tf="1">1S</button>
+                <button class="tf-btn" data-tf="5">5S</button>
+              </div>
+              <span id="ohlcReadout" class="ohlc-readout mono muted">O — H — L — C —</span>
+            </div>
+            <div class="legend-inline">
+              <span class="leg leg-cyan">■ MARK</span>
+              <span class="leg leg-cyan-dash">│ WIRE</span>
+              <span class="leg leg-red">▼ LIQ</span>
+              <span class="leg leg-amber">◆ GUARD</span>
+            </div>
+          </div>
+          <div class="canvas-wrap">
+            <canvas id="klineCanvas"></canvas>
+          </div>
+        </div>
+
+        <div class="panel panel-heatmap">
+          <div class="panel-hdr">
+            <span>L2 LIQUIDITY DEPTH HEATMAP <small class="muted">(BID EMERALD / ASK CRIMSON)</small></span>
+            <span id="peakEvapBadge" class="badge mono">PEAK EVAP 0.0%</span>
+          </div>
+          <div class="canvas-wrap">
+            <canvas id="heatmapCanvas"></canvas>
+          </div>
+        </div>
+
+        <!-- Bottom Console: Switches between LIVE GOD CONSOLE and OFFLINE REPLAY PLAYER -->
+        <div class="panel panel-console">
+          <div id="liveConsoleView" class="console-grid">
+            <div class="console-block">
+              <div class="block-title">BLACK SWAN WIRE INJECTOR <span class="muted">(TRUMAN ANONYMIZED)</span></div>
+              <div class="preset-row">
+                <button class="chip chip-red" data-shock="FLASH: Major prime custodian halts all withdrawals amid emergency insolvency audit">Custodian Halt</button>
+                <button class="chip chip-red" data-shock="URGENT: Top settlement stablecoin depegs to $0.91 after reserve shortfall disclosure">Stablecoin Depeg</button>
+                <button class="chip chip-red" data-shock="BREAKING: Critical cross-chain bridge exploit drains $420M from liquidity pools">Bridge Exploit</button>
+                <button class="chip chip-green" data-shock="FLASH: Spot perpetual ETF approval confirmed with immediate institutional inflow surge">ETF Approved</button>
+              </div>
+              <div class="input-row">
+                <input id="shockInput" type="text" placeholder="Type custom breaking financial wire headline..." />
+                <button id="btnInjectShock" class="btn btn-red">INJECT WIRE</button>
+              </div>
+            </div>
+
+            <div class="console-block console-controls">
+              <div class="block-title">HUMAN WHALE &amp; ENGINE CONTROL</div>
+              <div class="action-row">
+                <button id="btnWhaleDump" class="btn btn-red-outline">DUMP 80</button>
+                <button id="btnWhaleNuke" class="btn btn-red">NUKE 180</button>
+                <button id="btnWhalePump" class="btn btn-green-outline">PUMP 80</button>
+                <span class="divider"></span>
+                <button id="btnClockPause" class="btn btn-ghost">PAUSE</button>
+                <button id="btnClockModeToggle" class="btn btn-ghost" title="Toggle Realtime vs Elastic Barrier">BARRIER</button>
+                <select id="selSpeed" class="mini-select">
+                  <option value="0.5">0.5x</option>
+                  <option value="1" selected>1.0x</option>
+                  <option value="2">2.0x</option>
+                  <option value="5">5.0x</option>
+                </select>
+              </div>
+              <div class="action-row mm-row">
+                <span class="muted mini-label">MM OVERRIDE:</span>
+                <button class="chip" data-mm="NORMAL">NORMAL</button>
+                <button class="chip chip-amber" data-mm="DEFENSIVE_WIDEN">WIDEN</button>
+                <button class="chip chip-red" data-mm="PULL_ALL_BIDS">PULL BIDS</button>
+                <button class="chip chip-red" data-mm="PULL_ALL">PULL ALL</button>
+              </div>
+            </div>
+          </div>
+
+          <div id="replayConsoleView" class="replay-bar hidden">
+            <div class="replay-top">
+              <div class="replay-file-group">
+                <span class="block-title">DETERMINISTIC .SWANREPLAY</span>
+                <select id="selReplayFile" class="mini-select replay-select"></select>
+                <button id="btnLoadReplay" class="btn btn-cyan">LOAD</button>
+                <span id="replayHashPill" class="pill pill-neutral mono">HASH —</span>
+              </div>
+              <div class="replay-transport">
+                <button id="btnReplayPlay" class="btn btn-green-outline">PLAY</button>
+                <button id="btnReplayRestart" class="btn btn-ghost">RESET</button>
+                <select id="selReplaySpeed" class="mini-select">
+                  <option value="0.25">0.25x</option>
+                  <option value="0.5">0.5x</option>
+                  <option value="1" selected>1.0x</option>
+                  <option value="2">2.0x</option>
+                  <option value="5">5.0x</option>
+                </select>
+                <span id="replayTimeLabel" class="mono muted">0.0s / 0.0s</span>
+              </div>
+            </div>
+            <div class="scrubber-wrap">
+              <div id="scrubberMarkers" class="scrubber-markers"></div>
+              <input id="replayScrubber" type="range" min="0" max="1000" value="0" />
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- RIGHT COLUMN: PnL Leaderboard + Truman Split Cognitive Feed -->
+      <section class="col col-right">
+        <div class="panel panel-leaderboard">
+          <div class="panel-hdr">
+            <span>DESK SURVIVAL &amp; PNL LEADERBOARD</span>
+            <span id="liqCounterBadge" class="badge badge-red mono">0 LIQS</span>
+          </div>
+          <table class="lb-table mono">
+            <thead>
+              <tr>
+                <th>DESK</th>
+                <th>T</th>
+                <th>POS</th>
+                <th>EQUITY</th>
+                <th>PNL</th>
+                <th>ST</th>
+              </tr>
+            </thead>
+            <tbody id="leaderboardBody"></tbody>
+          </table>
+        </div>
+
+        <div class="panel panel-truman">
+          <div class="panel-hdr">
+            <div class="tab-group">
+              <button class="tab-btn active" data-tab="split">TRUMAN SPLIT</button>
+              <button class="tab-btn" data-tab="wire">WIRE &amp; RISK LOG</button>
+            </div>
+            <span id="deceptionBadge" class="badge badge-amber mono">0 DECEPTIONS</span>
+          </div>
+
+          <!-- Tab 1: Split Market Square (Public) + Private Inner Monologue (God View) -->
+          <div id="tabSplit" class="truman-split">
+            <div class="subpane">
+              <div class="subpane-hdr">
+                <span>MARKET SQUARE <small class="muted">(PUBLIC FLOOR CHAT)</small></span>
+                <span id="sentimentReadout" class="mono">SENT +0.00</span>
+              </div>
+              <div class="sentiment-track">
+                <div id="sentimentBar" class="sentiment-fill"></div>
+              </div>
+              <div id="squareFeed" class="scroll-list feed-cards"></div>
+            </div>
+
+            <div class="subpane subpane-thoughts">
+              <div class="subpane-hdr">
+                <span>PRIVATE INNER MONOLOGUE <small class="violet">(GOD VIEW — ISOLATED)</small></span>
+                <span id="thoughtCount" class="mono muted">0</span>
+              </div>
+              <div id="thoughtFeed" class="scroll-list feed-cards"></div>
+            </div>
+          </div>
+
+          <!-- Tab 2: Wire & Microstructure Risk Log -->
+          <div id="tabWire" class="scroll-list feed-cards hidden"></div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <!-- Crash Autopsy Modal -->
+  <div id="autopsyModal" class="modal-backdrop hidden" role="dialog" aria-modal="true">
+    <div class="modal-card">
+      <div class="modal-hdr">
+        <span>CRASH AUTOPSY REPORT — 闪崩尸检报告</span>
+        <div class="modal-actions">
+          <button id="btnCopyAutopsy" class="btn btn-ghost">COPY MD</button>
+          <button id="btnDownloadAutopsy" class="btn btn-cyan">DOWNLOAD .MD</button>
+          <button id="btnCloseAutopsy" class="btn btn-red-outline">CLOSE</button>
+        </div>
+      </div>
+      <div id="autopsyBody" class="modal-body mono"></div>
+    </div>
+  </div>
+
+  <script type="module" src="/js/app.js"></script>
+</body>
+</html>

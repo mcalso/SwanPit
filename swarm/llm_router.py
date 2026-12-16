@@ -121,6 +121,7 @@ class DemoCognitiveEngine:
 
     def __init__(self) -> None:
         self._call_counter: dict[str, int] = {}
+        self._whale_deceived: bool = False
 
     def infer(self, persona: PersonaSpec, user_prompt: str) -> str:
         n = self._call_counter.get(persona.agent_id, 0) + 1
@@ -245,7 +246,8 @@ class DemoCognitiveEngine:
         # 2. Whale-Predator: Authentic Two-Faced Deception (Thought != Social Post!)
         if aid == "Whale-Predator":
             if wire_bias <= -0.6 or ofi <= -0.45:
-                if call_num == 1:
+                if not self._whale_deceived:
+                    self._whale_deceived = True
                     # Classic spoof/deception: publicly calm/bullish to trap exit bids, privately dumping hard!
                     return {
                         "thought": (

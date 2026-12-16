@@ -748,11 +748,12 @@ private:
       const PriceTick imp = book_.compute_impact_mid(cfg_.impact_notional_quote);
       target = (imp > 0) ? median3_i64(bb, ba, imp) : mid_price_;
     } else if (bb > 0) {
+      // Single-sided vacuum: degrade to last_trade_price (prevents spoofed single-side mark drag)
       mid_price_ = last_trade_price_ > 0 ? last_trade_price_ : bb;
-      target = std::min(mid_price_, bb);
+      target = mid_price_;
     } else if (ba > 0) {
       mid_price_ = last_trade_price_ > 0 ? last_trade_price_ : ba;
-      target = std::max(mid_price_, ba);
+      target = mid_price_;
     }
 
     if (target <= 0) return;

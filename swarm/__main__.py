@@ -36,6 +36,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--budget", type=float, default=0.05, help="Hard LLM API cost cap in USD")
     p.add_argument("--shock", default=None, help="Optional black swan headline injected 1s after start")
     p.add_argument("--noise-interval", type=float, default=18.0, help="Ambient noise wire interval (s)")
+    p.add_argument("--record-cog", default=None, help="Optional .swancog.jsonl path for cognitive replay track")
     return p.parse_args(argv)
 
 
@@ -58,6 +59,7 @@ def main(argv: list[str] | None = None) -> int:
         enable_ws=not args.no_ws,
         max_budget_usd=args.budget,
         ambient_noise_interval_s=args.noise_interval,
+        record_cog_path=args.record_cog,
     )
     try:
         asyncio.run(run_forever(rt, initial_shock=args.shock))

@@ -1,0 +1,675 @@
+import { DepthHeatmapChart, KlineChart } from "./charts.js";
+import { ReplayController } from "./replay.js";
+
+const INITIAL_DESKS = [
+  { agent_id: "MM-Chief", account_id: 10, tier: 1, initial: 5_000_000 },
+  { agent_id: "Whale-Predator", account_id: 30, tier: 1, initial: 4_000_000 },
+  { agent_id: "News-Arb", account_id: 31, tier: 1, initial: 1_200_000 },
+  { agent_id: "Contrarian-Fund", account_id: 32, tier: 1, initial: 2_500_000 },
+  { agent_id: "Panic-KOL", account_id: 33, tier: 2, initial: 400_000 },
+  { agent_id: "Degen-15x", account_id: 34, tier: 3, initial: 150_000 },
+];
+
+const $ = (id) => document.getElementById(id);
+
+const kline = new KlineChart($("klineCanvas"));
+const heatmap = new DepthHeatmapChart($("heatmapCanvas"));
+
+const state = {
+  mode: "live", // live | replay
+  ws: null,
+  paused: false,
+  clockMode: "REALTIME",
+  simBaseNs: null,
+  lastSimTsNs: 0,
+  tradeCount: 0,
+  liqCount: 0,
+  deceptionCount: 0,
+  thoughtCount: 0,
+  peakEvapPct: 0,
+  crowdSentiment: 0,
+  desks: new Map(),
+  lastAutopsyMarkdown: "",
+  latestReplayAutopsy: null,
+};
+
+function initDeskMap() {
+  state.desks.clear();
+  for (const d of INITIAL_DESKS) {
+    state.desks.set(d.account_id, {
+      ...d,
+      equity_usd: d.initial,
+      pnl_pct: 0,
+      position_qty: 0,
+      eliminated: false,
+      guardrails: 0,
+    });
+  }
+}
+
+function resetVisualState() {
+  initDeskMap();
+  kline.reset();
+  heatmap.reset();
+  state.simBaseNs = null;
+  state.lastSimTsNs = 0;
+  state.tradeCount = 0;
+  state.liqCount = 0;
+  state.deceptionCount = 0;
+  state.thoughtCount = 0;
+  state.peakEvapPct = 0;
+  state.crowdSentiment = 0;
+
+  $("tapeList").innerHTML = "";
+  $("squareFeed").innerHTML = "";
+  $("thoughtFeed").innerHTML = "";
+  $("tabWire").innerHTML = "";
+  $("bookAsks").innerHTML = "";
+  $("bookBids").innerHTML = "";
+  $("tradeCountBadge").textContent = "0 FILLS";
+  $("liqCounterBadge").textContent = "0 LIQS";
+  $("deceptionBadge").textContent = "0 DECEPTIONS";
+  $("thoughtCount").textContent = "0";
+  $("peakEvapBadge").textContent = "PEAK EVAP 0.0%";
+  updateSentimentBar(0);
+  renderLeaderboard();
+}
+
+function formatSimTime(ns) {
+  if (state.simBaseNs === null && ns > 0) state.simBaseNs = ns;
+  const relSec = Math.max(0, ((ns || 0) - (state.simBaseNs || 0)) / 1e9);
+  const mins = Math.floor(relSec / 60);
+  const secs = relSec % 60;
+  return `${String(mins).padStart(2, "0")}:${secs.toFixed(1).padStart(4, "0")}`;
+}
+
+function prependLimited(container, el, limit = 60) {
+  container.prepend(el);
+  while (container.children.length > limit) {
+    container.lastElementChild.remove();
+  }
+}
+
+function renderBook(snap) {
+  const asksEl = $("bookAsks");
+  const bidsEl = $("bookBids");
+  const asks = (snap.asks || []).slice(0, 8).reverse();
+  const bids = (snap.bids || []).slice(0, 8);
+
+  let maxCum = 1;
+  let cAsk = 0;
+  const askRows = [];
+  for (let i = asks.length - 1; i >= 0; i--) {
+    cAsk += asks[i][1];
+    askRows.unshift([asks[i][0], asks[i][1], cAsk]);
+  }
+  maxCum = Math.max(maxCum, cAsk);
+
+  let cBid = 0;
+  const bidRows = [];
+  for (const [p, q] of bids) {
+    cBid += q;
+    bidRows.push([p, q, cBid]);
+  }
+  maxCum = Math.max(maxCum, cBid);
+
+  asksEl.innerHTML = askRows
+    .map(([p, q, c]) => {
+      const pct = Math.min(100, (c / maxCum) * 100).toFixed(1);
+      return `<div class="book-row"><div class="book-bar book-bar-ask" style="width:${pct}%"></div><span class="down">${p.toFixed(2)}</span><span>${q.toFixed(1)}</span><span class="muted">${c.toFixed(1)}</span></div>`;
+    })
+    .join("");
+
+  bidsEl.innerHTML = bidRows
+    .map(([p, q, c]) => {
+      const pct = Math.min(100, (c / maxCum) * 100).toFixed(1);
+      return `<div class="book-row"><div class="book-bar book-bar-bid" style="width:${pct}%"></div><span class="up">${p.toFixed(2)}</span><span>${q.toFixed(1)}</span><span class="muted">${c.toFixed(1)}</span></div>`;
+    })
+    .join("");
+
+  const mid = snap.mid_price || snap.mark_price || 0;
+  $("bookMidPrice").textContent = `$${mid.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+  $("bookSpreadMid").textContent = `SPREAD ${(snap.spread_bps || 0).toFixed(2)} bps`;
+  const obi = snap.obi || 0;
+  const obiEl = $("obiBadge");
+  obiEl.textContent = `OBI ${obi >= 0 ? "+" : ""}${obi.toFixed(2)}`;
+  obiEl.className = `badge mono ${obi >= 0 ? "up" : "down"}`;
+}
+
+function renderLeaderboard() {
+  const rows = Array.from(state.desks.values()).sort((a, b) => {
+    if (a.eliminated !== b.eliminated) return a.eliminated ? 1 : -1;
+    return b.pnl_pct - a.pnl_pct;
+  });
+
+  $("leaderboardBody").innerHTML = rows
+    .map((r) => {
+      const pnlCls = r.pnl_pct >= 0 ? "up" : "down";
+      const stHtml = r.eliminated
+        ? `<span class="st-dead">LIQ</span>`
+        : `<span class="st-alive">LIVE</span>`;
+      const eqStr =
+        r.equity_usd >= 1_000_000
+          ? `$${(r.equity_usd / 1_000_000).toFixed(2)}M`
+          : `$${(r.equity_usd / 1_000).toFixed(1)}k`;
+      return `<tr class="${r.eliminated ? "eliminated" : ""}">
+        <td>${r.agent_id}</td>
+        <td><span class="tier-tag">T${r.tier}</span></td>
+        <td class="${r.position_qty >= 0 ? "up" : "down"}">${r.position_qty >= 0 ? "+" : ""}${r.position_qty.toFixed(1)}</td>
+        <td>${eqStr}</td>
+        <td class="${pnlCls}">${r.pnl_pct >= 0 ? "+" : ""}${r.pnl_pct.toFixed(2)}%</td>
+        <td>${stHtml}</td>
+      </tr>`;
+    })
+    .join("");
+}
+
+function updateSentimentBar(sent) {
+  state.crowdSentiment = Math.max(-1, Math.min(1, sent));
+  const el = $("sentimentReadout");
+  el.textContent = `SENT ${sent >= 0 ? "+" : ""}${sent.toFixed(2)}`;
+  el.className = `mono ${sent < -0.25 ? "down" : sent > 0.25 ? "up" : ""}`;
+  const bar = $("sentimentBar");
+  const pct = Math.abs(state.crowdSentiment) * 50;
+  if (state.crowdSentiment >= 0) {
+    bar.style.left = "50%";
+    bar.style.width = `${pct}%`;
+    bar.style.background = "#10b981";
+  } else {
+    bar.style.left = `${50 - pct}%`;
+    bar.style.width = `${pct}%`;
+    bar.style.background = "#f43f5e";
+  }
+}
+
+function pushWireLog(cls, tag, tsNs, text) {
+  const card = document.createElement("div");
+  card.className = `feed-card ${cls}`;
+  card.innerHTML = `<div class="card-meta"><span class="card-author">${tag}</span><span>${formatSimTime(tsNs)}</span></div><div class="card-body"></div>`;
+  card.querySelector(".card-body").textContent = text;
+  prependLimited($("tabWire"), card, 80);
+}
+
+function ingestEvent(type, data, isFastForward = false) {
+  if (!data) return;
+  if (data.sim_ts_ns && data.sim_ts_ns > state.lastSimTsNs) {
+    state.lastSimTsNs = data.sim_ts_ns;
+    $("kpiClock").textContent = formatSimTime(data.sim_ts_ns);
+  }
+
+  if (type === "init_state") {
+    if (data.clock_mode) $("clockModePill").textContent = data.clock_mode.toUpperCase();
+    for (const row of data.leaderboard || []) {
+      const d = state.desks.get(row.account_id);
+      if (d) {
+        d.equity_usd = row.equity_usd;
+        d.pnl_pct = row.pnl_pct;
+        d.position_qty = row.position_qty;
+        d.eliminated = row.status === "ELIMINATED";
+      }
+    }
+    renderLeaderboard();
+    for (const p of data.recent_posts || []) ingestEvent("square_post", p, true);
+    for (const t of data.recent_thoughts || []) ingestEvent("agent_thought", t, true);
+    for (const w of data.recent_wires || []) ingestEvent("wire_bulletin", w, true);
+    return;
+  }
+
+  if (type === "book_l2") {
+    const mark = data.mark_price || data.mid_price || 0;
+    kline.onMarkPrice(data.sim_ts_ns, mark);
+    heatmap.onBookSnapshot(data);
+    if (!isFastForward) renderBook(data);
+
+    $("kpiMark").textContent = `$${mark.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+    const sp = data.spread_bps || 0;
+    $("kpiSpread").textContent = `${sp.toFixed(2)} bps`;
+    const ofi = data.ofi || 0;
+    const ofiEl = $("kpiOfi");
+    ofiEl.textContent = `${ofi >= 0 ? "+" : ""}${ofi.toFixed(3)}`;
+    ofiEl.className = `kpi-val mono ${ofi < -0.35 ? "down" : ofi > 0.35 ? "up" : ""}`;
+
+    const evap = data.liq_evap_pct || 0;
+    if (evap > state.peakEvapPct) {
+      state.peakEvapPct = evap;
+      $("peakEvapBadge").textContent = `PEAK EVAP ${state.peakEvapPct.toFixed(1)}%`;
+    }
+    const evapEl = $("kpiEvap");
+    evapEl.textContent = `${evap.toFixed(1)}%`;
+    evapEl.className = `kpi-val mono ${evap >= 35 ? "down" : evap >= 15 ? "warn" : ""}`;
+    return;
+  }
+
+  if (type === "trade") {
+    state.tradeCount += 1;
+    kline.onTrade(data);
+    const c = kline.latestCandle();
+    if (c) {
+      $("ohlcReadout").textContent = `O ${c.open.toFixed(1)}  H ${c.high.toFixed(1)}  L ${c.low.toFixed(1)}  C ${c.close.toFixed(1)}`;
+    }
+    $("tradeCountBadge").textContent = `${state.tradeCount} FILLS`;
+    if (!isFastForward) {
+      const row = document.createElement("div");
+      const cls = data.side === "buy" ? "up" : "down";
+      row.className = "tape-row";
+      row.innerHTML = `<span class="muted">${formatSimTime(data.sim_ts_ns)}</span><span class="${cls}">${data.price.toFixed(2)}</span><span>${data.qty.toFixed(2)}</span><span class="${cls}">${data.side.toUpperCase()}</span>`;
+      prependLimited($("tapeList"), row, 65);
+    }
+    return;
+  }
+
+  if (type === "liquidation") {
+    state.liqCount += 1;
+    $("liqCounterBadge").textContent = `${state.liqCount} LIQS`;
+    kline.addMarker(data.sim_ts_ns, "liquidation", data.exec_price, `LIQ ${data.agent_id}`);
+    const bs = data.total_backstop_usd || 0;
+    const bsEl = $("kpiBackstop");
+    bsEl.textContent = `$${bs.toLocaleString("en-US", { maximumFractionDigits: 0 })}`;
+    if (bs > 0) bsEl.className = "kpi-val mono down";
+
+    const d = state.desks.get(data.account_id);
+    if (d) {
+      d.eliminated = true;
+      d.equity_usd = 0;
+      d.pnl_pct = -100;
+      d.position_qty = 0;
+      renderLeaderboard();
+    }
+
+    const row = document.createElement("div");
+    row.className = "tape-row liq-row";
+    row.innerHTML = `<span>${formatSimTime(data.sim_ts_ns)}</span><span>LIQ ${data.agent_id} ${data.qty.toFixed(1)} @ $${data.exec_price.toFixed(1)} (BS +$${(data.backstop_absorbed_usd || 0).toFixed(0)})</span>`;
+    prependLimited($("tapeList"), row, 65);
+    pushWireLog(
+      "wire-card",
+      `LIQUIDATION CASCADE #${data.cascade_depth || 1}`,
+      data.sim_ts_ns,
+      `${data.agent_id} (${data.side}) liquidated ${data.qty.toFixed(2)} @ $${data.exec_price.toFixed(2)} | Loss $${(data.loss_usd || 0).toFixed(0)}`
+    );
+    return;
+  }
+
+  if (type === "guardrail") {
+    kline.addMarker(data.sim_ts_ns, "guardrail", data.trigger_price, `GUARD ${data.agent_id}`);
+    const d = state.desks.get(data.account_id);
+    if (d) d.guardrails += 1;
+    const row = document.createElement("div");
+    row.className = "tape-row guard-row";
+    row.innerHTML = `<span>${formatSimTime(data.sim_ts_ns)}</span><span>GUARD ${data.agent_id} (${data.reason}) ${(data.latency_us || 0).toFixed(2)}μs</span>`;
+    prependLimited($("tapeList"), row, 65);
+    pushWireLog(
+      "mm-card",
+      `STANDING GUARDRAIL (${(data.latency_us || 0).toFixed(2)}μs)`,
+      data.sim_ts_ns,
+      `${data.agent_id} triggered ${data.reason} @ $${(data.trigger_price || 0).toFixed(2)}, exited ${(data.exec_qty || 0).toFixed(2)} contracts`
+    );
+    return;
+  }
+
+  if (type === "account_state") {
+    const d = state.desks.get(data.account_id);
+    if (d) {
+      d.equity_usd = (data.wallet_usd || 0) + (data.unrealized_pnl_usd || 0);
+      d.pnl_pct = ((d.equity_usd - d.initial) / d.initial) * 100;
+      d.position_qty = data.position_qty || 0;
+      d.eliminated = Boolean(data.is_eliminated);
+      renderLeaderboard();
+    }
+    return;
+  }
+
+  if (type === "wire_bulletin") {
+    kline.addMarker(data.sim_ts_ns, "shock", kline.lastPrice, "WIRE");
+    pushWireLog("wire-card", `WIRE #${data.wire_id || ""}`, data.sim_ts_ns, data.text || "");
+    return;
+  }
+
+  if (type === "mm_control") {
+    pushWireLog(
+      "mm-card",
+      `MM-CHIEF → ${data.regime_mode}`,
+      data.sim_ts_ns,
+      `spread_mult=${(data.spread_mult || 1).toFixed(2)}x depth_scale=${(data.depth_scale || 1).toFixed(2)}x tox=${(data.toxicity_threshold || 0.6).toFixed(2)}`
+    );
+    return;
+  }
+
+  if (type === "square_post") {
+    const sent = Number(data.sentiment || 0);
+    updateSentimentBar(state.crowdSentiment * 0.45 + sent * 0.55);
+    const card = document.createElement("div");
+    card.className = "feed-card";
+    const sCls = sent < -0.25 ? "down" : sent > 0.25 ? "up" : "muted";
+    card.innerHTML = `<div class="card-meta"><span class="card-author">${data.author}</span><span class="${sCls}">${sent >= 0 ? "+" : ""}${sent.toFixed(2)} · ${formatSimTime(data.sim_ts_ns)}</span></div><div class="card-body"></div>`;
+    card.querySelector(".card-body").textContent = data.social_post || "";
+    prependLimited($("squareFeed"), card, 50);
+    return;
+  }
+
+  if (type === "agent_thought") {
+    state.thoughtCount += 1;
+    $("thoughtCount").textContent = String(state.thoughtCount);
+    const card = document.createElement("div");
+    card.className = "feed-card thought-card";
+    const actTag = `${(data.action_type || "hold").toUpperCase()} ${(data.side || "").toUpperCase()}`.trim();
+    card.innerHTML = `<div class="card-meta"><span class="card-author">${data.agent_id} <span class="violet">[${actTag}]</span></span><span>${data.trigger || ""} · ${formatSimTime(data.sim_ts_ns)}</span></div><div class="card-body"></div>`;
+    card.querySelector(".card-body").textContent = data.thought || "";
+    prependLimited($("thoughtFeed"), card, 50);
+    return;
+  }
+
+  if (type === "deception_highlight") {
+    state.deceptionCount += 1;
+    $("deceptionBadge").textContent = `${state.deceptionCount} DECEPTIONS`;
+    const card = document.createElement("div");
+    card.className = "feed-card deception-card";
+    card.innerHTML = `<div class="card-meta"><span class="card-author warn">⚡ TWO-FACED DECEPTION: ${data.agent_id}</span><span>ACTUAL ${(data.actual_side || "").toUpperCase()}</span></div><div class="card-body"></div>`;
+    card.querySelector(".card-body").textContent = `THOUGHT: ${data.private_thought}  |  PUBLIC POST: "${data.public_post}"`;
+    prependLimited($("thoughtFeed"), card, 50);
+    return;
+  }
+
+  if (type === "telemetry") {
+    const bs = data.backstop_total_usd || 0;
+    $("kpiBackstop").textContent = `$${bs.toLocaleString("en-US", { maximumFractionDigits: 0 })}`;
+    if (data.llm_cost) {
+      const c = data.llm_cost.projected_deepseek_usd ?? data.llm_cost.actual_cost_usd ?? 0;
+      $("kpiCost").textContent = `$${Number(c).toFixed(4)}`;
+    }
+    return;
+  }
+
+  if (type === "autopsy") {
+    showAutopsyModal(data.markdown || JSON.stringify(data, null, 2));
+  }
+}
+
+// ---------------- WebSocket Connection ----------------
+
+function connectLiveWS() {
+  if (state.mode !== "live") return;
+  const proto = location.protocol === "https:" ? "wss:" : "ws:";
+  const url = `${proto}//${location.host}/ws`;
+  const ws = new WebSocket(url);
+  state.ws = ws;
+
+  ws.onopen = () => {
+    const pill = $("connPill");
+    pill.textContent = "LIVE IPC";
+    pill.className = "pill pill-live";
+  };
+
+  ws.onmessage = (evt) => {
+    if (state.mode !== "live") return;
+    try {
+      const msg = JSON.parse(evt.data);
+      ingestEvent(msg.type, msg.data, false);
+    } catch (_) {}
+  };
+
+  ws.onclose = () => {
+    if (state.mode === "live") {
+      const pill = $("connPill");
+      pill.textContent = "RECONNECTING";
+      pill.className = "pill pill-warn";
+      setTimeout(() => {
+        if (state.mode === "live") connectLiveWS();
+      }, 1500);
+    }
+  };
+}
+
+function sendGodCmd(payload) {
+  if (state.ws && state.ws.readyState === WebSocket.OPEN) {
+    state.ws.send(JSON.stringify(payload));
+  }
+}
+
+// ---------------- Replay Controller Wiring ----------------
+
+const replayCtrl = new ReplayController({
+  onReset: () => resetVisualState(),
+  onEvent: (type, data, isFF) => ingestEvent(type, data, isFF),
+  onStatus: ({ playing, ratio, elapsedSec, durationSec }) => {
+    $("btnReplayPlay").textContent = playing ? "PAUSE" : "PLAY";
+    $("replayScrubber").value = String(Math.round(ratio * 1000));
+    $("replayTimeLabel").textContent = `${elapsedSec.toFixed(1)}s / ${durationSec.toFixed(1)}s`;
+    if (replayCtrl.bundle && replayCtrl.bundle.events.length) {
+      // Refresh latest visible book after scrubbing
+      for (let i = Math.min(replayCtrl.cursor - 1, replayCtrl.bundle.events.length - 1); i >= 0; i--) {
+        if (replayCtrl.bundle.events[i].type === "book_l2") {
+          renderBook(replayCtrl.bundle.events[i].data);
+          break;
+        }
+      }
+    }
+    kline.render(true);
+    heatmap.render(true);
+  },
+});
+
+async function populateReplaySelector(autoLoadFirst = false) {
+  const list = await replayCtrl.fetchReplayList();
+  const sel = $("selReplayFile");
+  if (!list.length) {
+    sel.innerHTML = `<option value="">(no .swanreplay files in replays/)</option>`;
+    return;
+  }
+  sel.innerHTML = list
+    .map(
+      (r) =>
+        `<option value="${r.id}">${r.id} (${(r.size_bytes / 1024).toFixed(0)} KB${r.has_cognitive_track ? " + AI" : ""})</option>`
+    )
+    .join("");
+  if (autoLoadFirst) {
+    await loadSelectedReplay(true);
+  }
+}
+
+async function loadSelectedReplay(autoPlay = false) {
+  const file = $("selReplayFile").value;
+  if (!file) return;
+  const bundle = await replayCtrl.loadReplay(file);
+  state.latestReplayAutopsy = bundle.autopsy || null;
+  $("replayHashPill").textContent = `CFG ${bundle.header.config_hash.slice(0, 10)}`;
+
+  // Render timeline event markers
+  const markersEl = $("scrubberMarkers");
+  const base = bundle.base_ts_ns;
+  const span = Math.max(1, bundle.end_ts_ns - base);
+  markersEl.innerHTML = (bundle.markers || [])
+    .map((m) => {
+      const pct = Math.max(0, Math.min(100, ((m.sim_ts_ns - base) / span) * 100));
+      return `<span class="scrub-pin ${m.kind}" style="left:${pct.toFixed(2)}%" title="${m.label}"></span>`;
+    })
+    .join("");
+
+  if (autoPlay) replayCtrl.play();
+}
+
+function switchMode(newMode) {
+  state.mode = newMode;
+  $("btnModeLive").classList.toggle("active", newMode === "live");
+  $("btnModeReplay").classList.toggle("active", newMode === "replay");
+  $("liveConsoleView").classList.toggle("hidden", newMode !== "live");
+  $("replayConsoleView").classList.toggle("hidden", newMode !== "replay");
+
+  if (newMode === "replay") {
+    if (state.ws) {
+      state.ws.close();
+      state.ws = null;
+    }
+    $("connPill").textContent = "REPLAY MODE";
+    $("connPill").className = "pill pill-neutral";
+    $("clockModePill").textContent = "DETERMINISTIC";
+    resetVisualState();
+    populateReplaySelector(true);
+  } else {
+    replayCtrl.pause();
+    resetVisualState();
+    connectLiveWS();
+  }
+}
+
+// ---------------- Autopsy Modal ----------------
+
+function showAutopsyModal(markdown) {
+  state.lastAutopsyMarkdown = markdown;
+  $("autopsyBody").textContent = markdown;
+  $("autopsyModal").classList.remove("hidden");
+}
+
+function buildLocalAutopsyFallback() {
+  const rows = Array.from(state.desks.values())
+    .map((d) => `| ${d.agent_id} | T${d.tier} | ${d.eliminated ? "ELIMINATED" : "ALIVE"} | $${d.equity_usd.toFixed(2)} | ${d.pnl_pct.toFixed(2)}% |`)
+    .join("\n");
+  return `# SwanPit Session Autopsy\n\n- Peak Liquidity Evaporation: ${state.peakEvapPct.toFixed(1)}%\n- Trades: ${state.tradeCount} | Liquidations: ${state.liqCount} | Deceptions: ${state.deceptionCount}\n\n| Desk | Tier | Status | Equity | PnL |\n| :--- | :---: | :---: | ---: | ---: |\n${rows}`;
+}
+
+// ---------------- UI Event Listeners ----------------
+
+function bindEvents() {
+  $("btnModeLive").onclick = () => switchMode("live");
+  $("btnModeReplay").onclick = () => switchMode("replay");
+
+  document.querySelectorAll(".tf-btn").forEach((btn) => {
+    btn.onclick = () => {
+      document.querySelectorAll(".tf-btn").forEach((b) => b.classList.remove("active"));
+      btn.classList.add("active");
+      kline.setTimeframe(Number(btn.dataset.tf));
+    };
+  });
+
+  document.querySelectorAll(".tab-btn").forEach((btn) => {
+    btn.onclick = () => {
+      document.querySelectorAll(".tab-btn").forEach((b) => b.classList.remove("active"));
+      btn.classList.add("active");
+      const tab = btn.dataset.tab;
+      $("tabSplit").classList.toggle("hidden", tab !== "split");
+      $("tabWire").classList.toggle("hidden", tab !== "wire");
+    };
+  });
+
+  // Black Swan Presets & Custom Shock Injection
+  document.querySelectorAll("[data-shock]").forEach((btn) => {
+    btn.onclick = () => {
+      const text = btn.dataset.shock;
+      $("shockInput").value = text;
+      sendGodCmd({ cmd: "inject_shock", headline: text });
+    };
+  });
+
+  $("btnInjectShock").onclick = () => {
+    const text = $("shockInput").value.trim();
+    if (!text) return;
+    sendGodCmd({ cmd: "inject_shock", headline: text });
+    $("shockInput").value = "";
+  };
+  $("shockInput").addEventListener("keydown", (e) => {
+    if (e.key === "Enter") $("btnInjectShock").click();
+  });
+
+  // Human Whale Anonymous Orders
+  $("btnWhaleDump").onclick = () => sendGodCmd({ cmd: "human_whale_order", side: "sell", qty: 80 });
+  $("btnWhaleNuke").onclick = () => sendGodCmd({ cmd: "human_whale_order", side: "sell", qty: 180 });
+  $("btnWhalePump").onclick = () => sendGodCmd({ cmd: "human_whale_order", side: "buy", qty: 80 });
+
+  // Clock Controls
+  $("btnClockPause").onclick = () => {
+    state.paused = !state.paused;
+    $("btnClockPause").textContent = state.paused ? "RESUME" : "PAUSE";
+    sendGodCmd({ cmd: "clock_control", action: state.paused ? "pause" : "resume" });
+  };
+
+  $("btnClockModeToggle").onclick = () => {
+    const next = state.clockMode === "REALTIME" ? "barrier" : "realtime";
+    state.clockMode = next === "barrier" ? "ELASTIC_BARRIER" : "REALTIME";
+    $("clockModePill").textContent = state.clockMode;
+    $("btnClockModeToggle").textContent = next === "barrier" ? "REALTIME" : "BARRIER";
+    sendGodCmd({ cmd: "clock_control", action: "mode", mode: next });
+  };
+
+  $("selSpeed").onchange = (e) => {
+    sendGodCmd({ cmd: "clock_control", action: "speed", speed: Number(e.target.value) });
+  };
+
+  // MM-Chief Manual Override
+  document.querySelectorAll("[data-mm]").forEach((btn) => {
+    btn.onclick = () => {
+      sendGodCmd({
+        cmd: "update_mm_params",
+        account_id: 10,
+        regime_mode: btn.dataset.mm,
+        spread_mult: btn.dataset.mm === "NORMAL" ? 1.0 : 2.5,
+        depth_scale: btn.dataset.mm === "NORMAL" ? 1.0 : 0.35,
+      });
+    };
+  });
+
+  // Replay Player Controls
+  $("btnLoadReplay").onclick = () => loadSelectedReplay(true);
+  $("btnReplayPlay").onclick = () => replayCtrl.togglePlay();
+  $("btnReplayRestart").onclick = () => {
+    replayCtrl.seekRatio(0);
+    replayCtrl.play();
+  };
+  $("selReplaySpeed").onchange = (e) => replayCtrl.setSpeed(Number(e.target.value));
+  $("replayScrubber").oninput = (e) => {
+    replayCtrl.pause();
+    replayCtrl.seekRatio(Number(e.target.value) / 1000);
+  };
+
+  // Autopsy Modal
+  $("btnAutopsy").onclick = () => {
+    if (state.mode === "live" && state.ws && state.ws.readyState === WebSocket.OPEN) {
+      sendGodCmd({ cmd: "get_autopsy" });
+    } else if (state.latestReplayAutopsy && state.latestReplayAutopsy.markdown) {
+      showAutopsyModal(state.latestReplayAutopsy.markdown);
+    } else {
+      showAutopsyModal(buildLocalAutopsyFallback());
+    }
+  };
+  $("btnCloseAutopsy").onclick = () => $("autopsyModal").classList.add("hidden");
+  $("btnCopyAutopsy").onclick = () => navigator.clipboard?.writeText(state.lastAutopsyMarkdown);
+  $("btnDownloadAutopsy").onclick = () => {
+    const blob = new Blob([state.lastAutopsyMarkdown], { type: "text/markdown;charset=utf-8" });
+    const a = document.createElement("a");
+    a.href = URL.createObjectURL(blob);
+    a.download = "swanpit_crash_autopsy.md";
+    a.click();
+  };
+
+  window.addEventListener("resize", () => {
+    kline.render(true);
+    heatmap.render(true);
+  });
+}
+
+// 60fps render loop
+function startRenderLoop() {
+  function frame() {
+    kline.render(false);
+    heatmap.render(false);
+    requestAnimationFrame(frame);
+  }
+  requestAnimationFrame(frame);
+}
+
+async function boot() {
+  resetVisualState();
+  bindEvents();
+  startRenderLoop();
+
+  try {
+    const health = await (await fetch("/api/health")).json();
+    if (!health.live_mode) {
+      switchMode("replay");
+      return;
+    }
+  } catch (_) {}
+
+  connectLiveWS();
+  populateReplaySelector(false);
+}
+
+boot();
