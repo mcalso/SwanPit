@@ -348,9 +348,13 @@
             <input id="trApiKey" type="password" autocomplete="off" data-i18n-placeholder="phApiKey" placeholder="Leave blank for built-in / server env key..." />
           </label>
 
-          <label class="form-field form-span-2">
-            <span class="field-lbl" data-i18n="lblBaseUrl">CUSTOM BASE URL (OPTIONAL · OPENAI-COMPAT / OLLAMA)</span>
-            <input id="trBaseUrl" type="text" data-i18n-placeholder="phBaseUrl" placeholder="Default provider endpoint (e.g. https://api.deepseek.com or http://127.0.0.1:11434)" />
+          <label class="form-field">
+            <span class="field-lbl" data-i18n="lblBaseUrl">CUSTOM BASE URL (OPTIONAL)</span>
+            <input id="trBaseUrl" type="text" data-i18n-placeholder="phBaseUrl" placeholder="Default endpoint (e.g. https://api.deepseek.com)" />
+          </label>
+          <label class="form-field">
+            <span class="field-lbl" data-i18n="lblBudgetRmb">PER-BOT BUDGET CAP (¥ RMB)</span>
+            <input id="trBudgetRmb" type="number" min="1" max="500" step="1" value="20" required />
           </label>
 
           <label class="form-field form-span-2">

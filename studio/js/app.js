@@ -611,8 +611,14 @@ function ingestEvent(type, data, isFastForward = false) {
     const bs = data.backstop_total_usd || 0;
     $("kpiBackstop").textContent = `$${bs.toLocaleString("en-US", { maximumFractionDigits: 0 })}`;
     if (data.llm_cost) {
-      const c = data.llm_cost.projected_deepseek_usd ?? data.llm_cost.actual_cost_usd ?? 0;
-      $("kpiCost").textContent = `$${Number(c).toFixed(4)}`;
+      const actual = Number(data.llm_cost.actual_cost_usd || 0);
+      const proj = Number(data.llm_cost.projected_deepseek_usd || 0);
+      if (actual > 0) {
+        const rmb = Number(data.llm_cost.actual_cost_rmb || actual * 7.2);
+        $("kpiCost").textContent = getLang() === "zh" ? `¥${rmb.toFixed(3)}` : `$${actual.toFixed(4)}`;
+      } else {
+        $("kpiCost").textContent = `$${proj.toFixed(4)}`;
+      }
     }
     return;
   }
@@ -798,6 +804,7 @@ function resetAddTraderForm() {
   $("trModel").value = PROVIDER_DEFAULT_MODELS.demo;
   $("trApiKey").value = "";
   $("trBaseUrl").value = "";
+  if ($("trBudgetRmb")) $("trBudgetRmb").value = "20";
   applyTraderPreset("balanced", false);
   const fb = $("addTraderFeedback");
   if (fb) fb.classList.add("hidden");
@@ -1045,6 +1052,8 @@ function bindEvents() {
         model_name: $("trModel").value.trim(),
         api_key: $("trApiKey").value.trim(),
         base_url: $("trBaseUrl").value.trim(),
+        budget_rmb: Number($("trBudgetRmb")?.value) || 20,
+        lang: getLang(),
         personality_bio: $("trBio").value.trim(),
         allow_square_posts: $("trAllowSquare").checked,
       });

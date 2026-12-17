@@ -38,6 +38,7 @@ class PersonaSpec:
     api_key: str = ""             # Optional per-desk external LLM API key (in-memory only, never broadcast!)
     base_url: str = ""            # Optional custom OpenAI-compatible or Ollama base URL
     strategy_style: str = "balanced"  # balanced | momentum | contrarian | predator | cautious
+    budget_usd: float = 2.78      # Independent per-bot API budget cap (~¥20 RMB default)
     is_custom: bool = False
 
 
@@ -291,6 +292,8 @@ def build_custom_persona(
     api_key: str = "",
     base_url: str = "",
     allow_square_posts: bool = True,
+    budget_rmb: float = 20.0,
+    lang: str = "auto",
 ) -> PersonaSpec:
     """Constructs a validated live PersonaSpec for an online user-created AI trader."""
     clean_style = strategy_style if strategy_style in STYLE_DEFAULT_BIOS else "balanced"
@@ -300,6 +303,8 @@ def build_custom_persona(
     eff_lev = max(1, min(15, int(max_leverage)))
     eff_bal = max(10_000, min(5_000_000, int(initial_balance_usd)))
     mmr_ppm = 50_000 if eff_lev >= 10 else 10_000
+    eff_budget_rmb = max(1.0, min(500.0, float(budget_rmb or 20.0)))
+    eff_budget_usd = round(eff_budget_rmb / 7.20, 4)
 
     default_models = {
         "demo": "demo-v1",
@@ -317,6 +322,13 @@ def build_custom_persona(
     bio = (personality_bio or "").strip() or STYLE_DEFAULT_BIOS[clean_style]
     # Keep Truman Layer-1 clean even if a user accidentally types meta words in their custom bio
     bio = bio.replace("simulation", "market").replace("Truman", "floor").replace("black swan", "tail event")
+    has_cjk = any("\u4e00" <= ch <= "\u9fff" for ch in (agent_id + bio))
+    use_zh = (lang == "zh") or (lang == "auto" and has_cjk)
+    lang_rule = (
+        "Write \"thought\" and \"social_post\" in concise, natural Simplified Chinese."
+        if use_zh
+        else "Write \"thought\" and \"social_post\" in concise English."
+    )
     tier_note = (
         "You have NO institutional news wire; rely strictly on public floor chat and order book flow."
         if eff_tier == 3
@@ -326,7 +338,7 @@ def build_custom_persona(
             else "You receive real-time institutional news wires plus order book flow."
         )
     )
-    sys_prompt = f"You are {agent_id}, a live perpetual futures trader. {bio} {tier_note} {_COMMON_JSON_RULES}"
+    sys_prompt = f"You are {agent_id}, a live perpetual futures trader. {bio} {tier_note} {lang_rule} {_COMMON_JSON_RULES}"
 
     return PersonaSpec(
         agent_id=agent_id,
@@ -348,6 +360,7 @@ def build_custom_persona(
         api_key=(api_key or "").strip(),
         base_url=(base_url or "").strip(),
         strategy_style=clean_style,
+        budget_usd=eff_budget_usd,
         is_custom=True,
     )
 

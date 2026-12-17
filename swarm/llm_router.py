@@ -39,9 +39,14 @@ class LLMCallResult:
     projected_flash_cost_usd: float
 
 
+RMB_PER_USD = 7.20
+DEFAULT_PER_BOT_BUDGET_RMB = 20.0
+DEFAULT_PER_BOT_BUDGET_USD = round(DEFAULT_PER_BOT_BUDGET_RMB / RMB_PER_USD, 4)  # ~$2.78 USD (~20 RMB)
+
+
 @dataclass
 class CostTracker:
-    max_budget_usd: float = 0.05
+    max_budget_usd: float = DEFAULT_PER_BOT_BUDGET_USD
     total_calls: int = 0
     total_prompt_tokens: int = 0
     total_completion_tokens: int = 0
@@ -49,6 +54,7 @@ class CostTracker:
     total_projected_deepseek_usd: float = 0.0
     total_projected_gemini_flash_usd: float = 0.0
     calls_by_agent: dict[str, int] = field(default_factory=dict)
+    cost_by_agent_usd: dict[str, float] = field(default_factory=dict)
 
     @staticmethod
     def estimate_tokens(text: str) -> int:
@@ -73,11 +79,16 @@ class CostTracker:
             "gemini-2.5-flash", prompt_tokens, completion_tokens
         )
         self.calls_by_agent[agent_id] = self.calls_by_agent.get(agent_id, 0) + 1
+        self.cost_by_agent_usd[agent_id] = self.cost_by_agent_usd.get(agent_id, 0.0) + cost
         return cost
 
     @property
     def budget_exhausted(self) -> bool:
         return self.total_cost_usd >= self.max_budget_usd
+
+    def is_agent_budget_exhausted(self, agent_id: str, agent_cap_usd: Optional[float] = None) -> bool:
+        cap = agent_cap_usd if (agent_cap_usd is not None and agent_cap_usd > 0) else self.max_budget_usd
+        return self.cost_by_agent_usd.get(agent_id, 0.0) >= cap
 
     def summary(self) -> dict[str, Any]:
         return {
@@ -85,10 +96,13 @@ class CostTracker:
             "prompt_tokens": self.total_prompt_tokens,
             "completion_tokens": self.total_completion_tokens,
             "actual_cost_usd": round(self.total_cost_usd, 6),
+            "actual_cost_rmb": round(self.total_cost_usd * RMB_PER_USD, 4),
             "projected_deepseek_usd": round(self.total_projected_deepseek_usd, 6),
             "projected_gemini_flash_usd": round(self.total_projected_gemini_flash_usd, 6),
             "budget_cap_usd": self.max_budget_usd,
+            "per_bot_budget_rmb": round(self.max_budget_usd * RMB_PER_USD, 2),
             "calls_by_agent": dict(self.calls_by_agent),
+            "cost_by_agent_usd": {k: round(v, 6) for k, v in self.cost_by_agent_usd.items()},
         }
 
 
@@ -820,7 +834,7 @@ class LLMRouter:
         self,
         default_provider: str = "demo",
         default_model: str = "demo-v1",
-        max_budget_usd: float = 0.05,
+        max_budget_usd: float = DEFAULT_PER_BOT_BUDGET_USD,
         timeout_s: float = 15.0,
         simulated_demo_latency_ms: float = 0.0,
     ) -> None:
@@ -840,15 +854,19 @@ class LLMRouter:
         provider = persona.model_provider or self.default_provider
         model = persona.model_name or self.default_model
 
-        # Hard cost guard: fall back cleanly to hold if paid API budget exhausted
-        if provider not in ("demo", "ollama") and self.cost.budget_exhausted:
+        # Per-bot hard cost guard (default ¥20 RMB / ~$2.78 USD per bot, independent per agent!)
+        bot_cap_usd = getattr(persona, "budget_usd", 0.0) or self.cost.max_budget_usd
+        if provider not in ("demo", "ollama") and self.cost.is_agent_budget_exhausted(
+            persona.agent_id, bot_cap_usd
+        ):
             fallback = json.dumps(
                 {
-                    "thought": "Session compute budget limit reached; holding current risk posture.",
+                    "thought": f"本席位已达单 Bot 预算上限（约 ¥{bot_cap_usd * RMB_PER_USD:.0f}），自动保持空仓观望。",
                     "social_post": "",
                     "sentiment": 0.0,
                     "action": {"type": "hold", "side": "buy", "size_pct": 0.0, "price_offset_bps": 0},
-                }
+                },
+                ensure_ascii=False,
             )
             return LLMCallResult(fallback, "budget-guard", model, 0, 0, 0.0, 0.0, 0.0)
 

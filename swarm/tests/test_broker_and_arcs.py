@@ -269,6 +269,14 @@ class TestBrokerAndConcurrentArcs(unittest.TestCase):
                     init_dump = json.dumps(init_st)
                     self.assertIn("Custom-Swing-1", init_dump)
                     self.assertNotIn(secret_llm_key, init_dump)
+
+                    # 10. Per-bot independent budget isolation (default ¥20 / ~$2.78 per bot)
+                    ct = runtime.router.cost
+                    self.assertAlmostEqual(ct.max_budget_usd, 2.78, places=2)
+                    ct.cost_by_agent_usd["Bot-A"] = 2.80
+                    ct.cost_by_agent_usd["Bot-B"] = 0.01
+                    self.assertTrue(ct.is_agent_budget_exhausted("Bot-A", 2.78))
+                    self.assertFalse(ct.is_agent_budget_exhausted("Bot-B", 2.78))
                 finally:
                     await runtime.stop()
                     for p in (bots_proc, ex_proc):

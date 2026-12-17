@@ -113,6 +113,7 @@ class SwarmScheduler:
         self._barrier_lock = asyncio.Lock()
         self._noise_feed = AmbientNoiseFeed()
         self._noise_shock_id = 900_000
+        self._ambient_headlines: set[str] = set()
         self._bg_tasks: list[asyncio.Task[None]] = []
         self._pending_tasks: set[asyncio.Task[None]] = set()
         self._running = False
@@ -156,6 +157,8 @@ class SwarmScheduler:
         api_key: str = "",
         base_url: str = "",
         allow_square_posts: bool = True,
+        budget_rmb: float = 20.0,
+        lang: str = "auto",
     ) -> dict[str, Any]:
         """Dynamically enrolls a new AI trading desk live into the running exchange & swarm."""
         clean_id = "".join(ch for ch in str(agent_id or "").strip() if ch.isprintable() and ch not in "<>\"'`")[:20].strip()
@@ -183,6 +186,8 @@ class SwarmScheduler:
             api_key=api_key,
             base_url=base_url,
             allow_square_posts=allow_square_posts,
+            budget_rmb=budget_rmb,
+            lang=lang,
         )
 
         # 1. Register account live on C++20 exchange
@@ -288,7 +293,8 @@ class SwarmScheduler:
                 raw_headline=ev.headline,
             )
             self.wire_history.append(bulletin)
-            is_ambient = ev.wire_id >= 900_000
+            # Match by headline content too because C++ exchange assigns sequential wire_id!
+            is_ambient = (ev.wire_id >= 900_000) or (ev.headline in self._ambient_headlines)
             await self._emit_ui(
                 "wire_bulletin",
                 {
@@ -669,6 +675,7 @@ class SwarmScheduler:
                 continue
             self._noise_shock_id += 1
             headline = self._noise_feed.next_headline()
+            self._ambient_headlines.add(headline)
             try:
                 await self.client.inject_shock(self._noise_shock_id, headline)
             except OSError:

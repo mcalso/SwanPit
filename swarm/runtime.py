@@ -130,8 +130,8 @@ class SwarmRuntime:
         ws_host: str = "127.0.0.1",
         ws_port: int = 8765,
         enable_ws: bool = True,
-        max_budget_usd: float = 0.05,
-        ambient_noise_interval_s: float = 18.0,
+        max_budget_usd: float = 2.78,
+        ambient_noise_interval_s: float = 45.0,
         delay_scale: float = 1.0,
         fair_play_delay_ms: Optional[int] = None,
         record_cog_path: Optional[str] = None,
@@ -448,6 +448,8 @@ class SwarmRuntime:
                     api_key=str(cmd.get("api_key", "")),
                     base_url=str(cmd.get("base_url", "")),
                     allow_square_posts=bool(cmd.get("allow_square_posts", True)),
+                    budget_rmb=float(cmd.get("budget_rmb", 20.0)),
+                    lang=str(cmd.get("lang", "auto")),
                 )
                 return {
                     "type": "add_ai_trader_ack",

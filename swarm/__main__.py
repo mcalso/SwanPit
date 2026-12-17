@@ -33,9 +33,9 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--ws-host", default="127.0.0.1", help="WebSocket server bind host")
     p.add_argument("--ws-port", type=int, default=8765, help="WebSocket server bind port")
     p.add_argument("--no-ws", action="store_true", help="Disable WebSocket gateway")
-    p.add_argument("--budget", type=float, default=0.05, help="Hard LLM API cost cap in USD")
+    p.add_argument("--budget", type=float, default=2.78, help="Per-bot LLM API cost cap in USD (~¥20 RMB default)")
     p.add_argument("--shock", default=None, help="Optional black swan headline injected 1s after start")
-    p.add_argument("--noise-interval", type=float, default=18.0, help="Ambient noise wire interval (s)")
+    p.add_argument("--noise-interval", type=float, default=45.0, help="Ambient noise wire interval (s)")
     p.add_argument("--record-cog", default=None, help="Optional .swancog.jsonl path for cognitive replay track")
     return p.parse_args(argv)
 
