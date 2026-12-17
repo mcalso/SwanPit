@@ -120,9 +120,11 @@ public:
                         OnNewOrderFn&& on_new_order) {
     if (is_eliminated_) return;
 
-    const PriceTick ref_mid = snap.mid_price > 0
-                                  ? snap.mid_price
-                                  : (snap.mark_price > 0 ? snap.mark_price : snap.last_trade_price);
+    // Anchor fair mid to executed trade truth (last_trade_price) rather than MM's own
+    // un-traded skewed mid_price (prevents self-referential exponential quote-drift runaway!).
+    const PriceTick ref_mid = snap.last_trade_price > 0
+                                  ? snap.last_trade_price
+                                  : (snap.mark_price > 0 ? snap.mark_price : snap.mid_price);
     if (ref_mid <= 0) return;
 
     update_volatility(ref_mid);
@@ -212,21 +214,10 @@ public:
       ++toxicity_pull_count_;
     }
 
-    // 2. Avellaneda-Stoikov reservation price & spread calculation
-    //    r = m - gamma * q_norm * sigma^2 (clamped to prevent quadratic blow-up during crashes)
-    const double gamma = static_cast<double>(cfg_.inventory_skew_gamma_ppm) / kRateScale;
-    const double q_norm = std::clamp(
-        static_cast<double>(position_qty_) /
-            std::max<double>(1.0, static_cast<double>(cfg_.max_inventory_qty)),
-        -1.5,
-        1.5);
-    const double sigma_bps = std::clamp(vol_bps, 2.0, 60.0);
-    const double skew_bps = std::clamp(gamma * q_norm * (sigma_bps * sigma_bps) * 0.08, -45.0, 45.0);
-    const PriceTick reservation_px = std::max<PriceTick>(
-        1,
-        ref_mid - static_cast<PriceTick>(std::llround(
-                      static_cast<double>(ref_mid) * skew_bps / 10'000.0)));
-
+    // 2. Avellaneda-Stoikov spread & bounded inventory skew
+    //    Invariant: |skew_bps| <= 0.85 * half_spread_bps so best_bid_q < ref_mid < best_ask_q ALWAYS!
+    //    This ensures inventory skew attracts offsetting fills without ever quoting an ask below
+    //    last_trade_price (which would cause a self-exciting exponential price slide).
     double spread_mult = static_cast<double>(cfg_.spread_mult_ppm) / kRateScale;
     double depth_scale = static_cast<double>(cfg_.depth_scale_ppm) / kRateScale;
     if (effective == MMRegimeMode::DefensiveWiden) {
@@ -245,6 +236,21 @@ public:
         1.0,
         80.0);
 
+    const double gamma = static_cast<double>(cfg_.inventory_skew_gamma_ppm) / kRateScale;
+    const double q_norm = std::clamp(
+        static_cast<double>(position_qty_) /
+            std::max<double>(1.0, static_cast<double>(cfg_.max_inventory_qty)),
+        -1.5,
+        1.5);
+    const double sigma_bps = std::clamp(vol_bps, 2.0, 40.0);
+    const double max_skew_bps = std::min(12.0, half_spread_bps * 0.85);
+    const double raw_skew_bps = gamma * q_norm * (sigma_bps * sigma_bps) * 0.04;
+    const double skew_bps = std::clamp(raw_skew_bps, -max_skew_bps, max_skew_bps);
+    const PriceTick reservation_px = std::max<PriceTick>(
+        1,
+        ref_mid - static_cast<PriceTick>(std::llround(
+                      static_cast<double>(ref_mid) * skew_bps / 10'000.0)));
+
     const double bid_extra_bps = over_long_soft ? 18.0 : 0.0;
     const double ask_extra_bps = over_short_soft ? 18.0 : 0.0;
     const double bid_size_scale = over_long_soft ? 0.30 : 1.0;
@@ -252,10 +258,12 @@ public:
 
     const PriceTick best_bid_q = std::max<PriceTick>(
         1,
-        reservation_px - static_cast<PriceTick>(std::llround(
-                             static_cast<double>(ref_mid) * (half_spread_bps + bid_extra_bps) / 10'000.0)));
+        std::min<PriceTick>(
+            ref_mid - 1,
+            reservation_px - static_cast<PriceTick>(std::llround(
+                                 static_cast<double>(ref_mid) * (half_spread_bps + bid_extra_bps) / 10'000.0))));
     const PriceTick best_ask_q = std::max<PriceTick>(
-        best_bid_q + 1,
+        std::max<PriceTick>(ref_mid + 1, best_bid_q + 1),
         reservation_px + static_cast<PriceTick>(std::llround(
                              static_cast<double>(ref_mid) * (half_spread_bps + ask_extra_bps) / 10'000.0)));
 
@@ -315,12 +323,12 @@ public:
 private:
   void update_volatility(PriceTick px) noexcept {
     if (px <= 0) return;
-    if (last_price_ > 0 && px != last_price_) {
+    if (last_price_ > 0) {
       const double ret_bps =
           (static_cast<double>(px - last_price_) / static_cast<double>(last_price_)) * 10'000.0;
       const double sq = ret_bps * ret_bps;
-      // Fast EWMA variance (alpha = 0.15)
-      ewma_var_bps2_ = 0.85 * ewma_var_bps2_ + 0.15 * sq;
+      // Fast EWMA variance (alpha = 0.15); quiet zero-return ticks naturally decay realized vol!
+      ewma_var_bps2_ = std::max(4.0, 0.85 * ewma_var_bps2_ + 0.15 * sq);
     }
     last_price_ = px;
   }
