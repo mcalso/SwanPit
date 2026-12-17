@@ -16,6 +16,7 @@ REPO_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
 if REPO_ROOT not in sys.path:
     sys.path.insert(0, REPO_ROOT)
 
+from swarm.bot_config import load_bots_config_file, parse_bots_payload
 from swarm.client.wire import ClockMode
 from swarm.llm_router import DemoCognitiveEngine
 from swarm.runtime import SwarmRuntime
@@ -277,6 +278,47 @@ class TestBrokerAndConcurrentArcs(unittest.TestCase):
                     ct.cost_by_agent_usd["Bot-B"] = 0.01
                     self.assertTrue(ct.is_agent_budget_exhausted("Bot-A", 2.78))
                     self.assertFalse(ct.is_agent_budget_exhausted("Bot-B", 2.78))
+
+                    # 11. Batch bots config loader (example JSON + env expansion + enabled=False skip + live WS batch)
+                    example_path = os.path.join(REPO_ROOT, "config", "bots.example.json")
+                    loaded = load_bots_config_file(example_path)
+                    self.assertEqual(len(loaded), 4)
+
+                    os.environ["SWANPIT_TEST_SHARED_KEY"] = "sk-env-shared-test-key"
+                    try:
+                        parsed = parse_bots_payload(
+                            {
+                                "defaults": {"model_provider": "demo", "api_key": "${SWANPIT_TEST_SHARED_KEY}", "budget_rmb": 20},
+                                "bots": [
+                                    {"agent_id": "Batch-Bot-1", "tier": 2, "strategy_style": "balanced"},
+                                    {"agent_id": "Batch-Disabled", "enabled": False},
+                                    {"agent_id": "Batch-Bot-2", "tier": 3, "strategy_style": "contrarian"},
+                                ],
+                            }
+                        )
+                    finally:
+                        os.environ.pop("SWANPIT_TEST_SHARED_KEY", None)
+                    self.assertEqual([b["agent_id"] for b in parsed], ["Batch-Bot-1", "Batch-Bot-2"])
+                    self.assertEqual(parsed[0]["api_key"], "sk-env-shared-test-key")
+
+                    batch_ack = await runtime.handle_god_command(
+                        {
+                            "cmd": "add_ai_traders_batch",
+                            "config": {
+                                "defaults": {"model_provider": "demo", "budget_rmb": 20},
+                                "bots": [
+                                    {"agent_id": "Squad-Alpha", "tier": 2, "strategy_style": "momentum"},
+                                    {"agent_id": "Squad-Beta", "tier": 1, "strategy_style": "contrarian"},
+                                ],
+                            },
+                            "shared_api_key": "sk-batch-secret-never-leak",
+                        }
+                    )
+                    self.assertTrue(batch_ack["ok"])
+                    self.assertEqual(len(batch_ack["added"]), 2)
+                    self.assertIn("Squad-Alpha", runtime.scheduler.agents)
+                    self.assertIn("Squad-Beta", runtime.scheduler.agents)
+                    self.assertNotIn("sk-batch-secret-never-leak", json.dumps(batch_ack))
                 finally:
                     await runtime.stop()
                     for p in (bots_proc, ex_proc):

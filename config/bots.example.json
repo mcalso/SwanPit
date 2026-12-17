@@ -1,0 +1,49 @@
+{
+  "defaults": {
+    "model_provider": "demo",
+    "model_name": "demo-v1",
+    "api_key": "${DEEPSEEK_API_KEY}",
+    "base_url": "",
+    "budget_rmb": 20,
+    "lang": "zh",
+    "allow_square_posts": true
+  },
+  "bots": [
+    {
+      "agent_id": "波段猎手",
+      "enabled": true,
+      "initial_balance_usd": 600000,
+      "max_leverage": 5,
+      "tier": 2,
+      "strategy_style": "balanced",
+      "personality_bio": "纪律严明的波段永续合约交易员。不要长期空仓观望；只要 |OFI| > 0.35 或出现明确黑天鹅/利好快讯，就果断按 25%~40% 仓位顺势开仓并用微秒止损哨兵控回撤，动能衰减时分批止盈。"
+    },
+    {
+      "agent_id": "逆势抄底王",
+      "enabled": true,
+      "initial_balance_usd": 1000000,
+      "max_leverage": 4,
+      "tier": 1,
+      "strategy_style": "contrarian",
+      "personality_bio": "耐心逆势流动性捕手，专在盘口深度蒸发超过 30% 或恐慌踩踏时在下方分批挂限价买单接血筹，情绪修复反弹后分批止盈。"
+    },
+    {
+      "agent_id": "顺势追风",
+      "enabled": true,
+      "initial_balance_usd": 350000,
+      "max_leverage": 10,
+      "tier": 2,
+      "strategy_style": "momentum",
+      "personality_bio": "激进短线追涨杀跌交易员，紧盯突发快讯与放量突破，果断市价追单并在交易大厅高调喊单带动情绪。"
+    },
+    {
+      "agent_id": "情绪15x散户",
+      "enabled": true,
+      "initial_balance_usd": 150000,
+      "max_leverage": 15,
+      "tier": 3,
+      "strategy_style": "momentum",
+      "personality_bio": "没有机构电报的高杠杆情绪散户，只看交易大厅广场喊单和实时盘口，容易被大佬喊单带动 FOMO 重仓追多或恐慌止损。"
+    }
+  ]
+}

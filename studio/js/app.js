@@ -399,6 +399,29 @@ function ingestEvent(type, data, isFastForward = false) {
     return;
   }
 
+  if (type === "add_ai_traders_batch_ack") {
+    const fb = $("batchFeedback");
+    if (!fb) return;
+    fb.classList.remove("hidden", "ok", "err");
+    const added = Array.isArray(data.added) ? data.added : [];
+    const errors = Array.isArray(data.errors) ? data.errors : [];
+    for (const item of added) {
+      if (item.desk) ensureDeskEntry(item.desk);
+    }
+    if (added.length) renderLeaderboard();
+    if (data.ok && added.length) {
+      fb.classList.add("ok");
+      const names = added.map((a) => `${a.desk.agent_id}(#${a.desk.account_id})`).join("、");
+      const errNote = errors.length ? ` | 跳过 ${errors.length}: ${errors.join("; ")}` : "";
+      fb.textContent = `✓ ${t("msgBatchLaunched")} ${added.length} (${names})${errNote}`;
+      if ($("trBatchApiKey")) $("trBatchApiKey").value = "";
+    } else {
+      fb.classList.add("err");
+      fb.textContent = `⚠ ${data.error || errors.join("; ") || "Batch launch failed"}`;
+    }
+    return;
+  }
+
   if (type === "add_ai_trader_ack") {
     const fb = $("addTraderFeedback");
     if (!fb) return;
@@ -810,8 +833,74 @@ function resetAddTraderForm() {
   if (fb) fb.classList.add("hidden");
 }
 
+function defaultBatchTemplate(provider = "demo") {
+  const isDs = provider === "deepseek";
+  return JSON.stringify(
+    {
+      defaults: {
+        model_provider: isDs ? "deepseek" : "demo",
+        model_name: isDs ? "deepseek-chat" : "demo-v1",
+        budget_rmb: 20,
+        lang: getLang(),
+        allow_square_posts: true,
+      },
+      bots: [
+        {
+          agent_id: isDs ? "DS-波段猎手" : "波段猎手",
+          initial_balance_usd: 600000,
+          max_leverage: 5,
+          tier: 2,
+          strategy_style: "balanced",
+          personality_bio:
+            "纪律严明的波段交易员，不要长期空仓观望；只要 |OFI| > 0.35 或有突发黑天鹅/利好快讯，就按 25%~40% 仓位主动开仓并配微秒止损。",
+        },
+        {
+          agent_id: isDs ? "DS-逆势抄底王" : "逆势抄底王",
+          initial_balance_usd: 1000000,
+          max_leverage: 4,
+          tier: 1,
+          strategy_style: "contrarian",
+          personality_bio: "逆势抄底基金，专在盘口深度蒸发超过 30% 或恐慌踩踏时在下方分批限价接血筹。",
+        },
+        {
+          agent_id: isDs ? "DS-顺势追风" : "顺势追风",
+          initial_balance_usd: 350000,
+          max_leverage: 10,
+          tier: 2,
+          strategy_style: "momentum",
+          personality_bio: "激进短线追涨杀跌交易员，顺着强 OFI 与突发快讯重仓追单并在广场喊单。",
+        },
+        {
+          agent_id: isDs ? "DS-15x散户" : "情绪15x散户",
+          initial_balance_usd: 150000,
+          max_leverage: 15,
+          tier: 3,
+          strategy_style: "momentum",
+          personality_bio: "无电报的高杠杆情绪散户，只看交易大厅广场和盘口，极易受喊单情绪带动。",
+        },
+      ],
+    },
+    null,
+    2
+  );
+}
+
+function switchTraderModalTab(tab) {
+  document.querySelectorAll("[data-trader-tab]").forEach((b) => {
+    b.classList.toggle("active", b.dataset.traderTab === tab);
+  });
+  $("addTraderForm").classList.toggle("hidden", tab !== "single");
+  $("batchTradersPane").classList.toggle("hidden", tab !== "batch");
+  if ($("btnResetTraderForm")) $("btnResetTraderForm").classList.toggle("hidden", tab !== "single");
+}
+
 function openAddTraderModal() {
   resetAddTraderForm();
+  if ($("trBatchJson") && !$("trBatchJson").value.trim()) {
+    $("trBatchJson").value = defaultBatchTemplate("demo");
+  }
+  if ($("batchFeedback")) $("batchFeedback").classList.add("hidden");
+  switchTraderModalTab("single");
   $("addTraderModal").classList.remove("hidden");
 }
 
@@ -1005,6 +1094,62 @@ function bindEvents() {
   }
   if ($("btnCancelAddTrader")) {
     $("btnCancelAddTrader").onclick = () => $("addTraderModal").classList.add("hidden");
+  }
+  if ($("btnCancelBatch")) {
+    $("btnCancelBatch").onclick = () => $("addTraderModal").classList.add("hidden");
+  }
+  document.querySelectorAll("[data-trader-tab]").forEach((btn) => {
+    btn.onclick = () => switchTraderModalTab(btn.dataset.traderTab);
+  });
+  if ($("btnLoadDsSquad")) {
+    $("btnLoadDsSquad").onclick = () => {
+      $("trBatchJson").value = defaultBatchTemplate("deepseek");
+    };
+  }
+  if ($("trBatchFile")) {
+    $("trBatchFile").onchange = async (e) => {
+      const f = e.target.files?.[0];
+      if (!f) return;
+      try {
+        $("trBatchJson").value = await f.text();
+      } catch (_) {}
+      e.target.value = "";
+    };
+  }
+  if ($("btnDownloadTemplate")) {
+    $("btnDownloadTemplate").onclick = () => {
+      const txt = $("trBatchJson").value.trim() || defaultBatchTemplate("deepseek");
+      const blob = new Blob([txt], { type: "application/json;charset=utf-8" });
+      const a = document.createElement("a");
+      a.href = URL.createObjectURL(blob);
+      a.download = "bots.local.json";
+      a.click();
+    };
+  }
+  if ($("btnLaunchBatch")) {
+    $("btnLaunchBatch").onclick = () => {
+      const fb = $("batchFeedback");
+      if (state.mode !== "live" || !state.ws || state.ws.readyState !== WebSocket.OPEN) {
+        fb.classList.remove("hidden", "ok");
+        fb.classList.add("err");
+        fb.textContent = t("msgLiveOnly");
+        return;
+      }
+      const rawJson = $("trBatchJson").value.trim();
+      try {
+        JSON.parse(rawJson);
+      } catch (err) {
+        fb.classList.remove("hidden", "ok");
+        fb.classList.add("err");
+        fb.textContent = `⚠ JSON 格式错误: ${err.message}`;
+        return;
+      }
+      sendGodCmd({
+        cmd: "add_ai_traders_batch",
+        config_json: rawJson,
+        shared_api_key: $("trBatchApiKey")?.value.trim() || "",
+      });
+    };
   }
   if ($("btnResetTraderForm")) {
     $("btnResetTraderForm").onclick = () => resetAddTraderForm();

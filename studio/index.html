@@ -278,7 +278,13 @@
   <div id="addTraderModal" class="modal-backdrop hidden" role="dialog" aria-modal="true">
     <div class="modal-card modal-trader">
       <div class="modal-hdr modal-hdr-cyan">
-        <span data-i18n="modalAddTraderTitle">ADD LIVE AI TRADER</span>
+        <div class="modal-title-group">
+          <span data-i18n="modalAddTraderTitle">ADD LIVE AI TRADER</span>
+          <div class="mode-switch">
+            <button type="button" class="mode-btn active" data-trader-tab="single" data-i18n="tabSingleBot">SINGLE</button>
+            <button type="button" class="mode-btn" data-trader-tab="batch" data-i18n="tabBatchBots">BATCH JSON</button>
+          </div>
+        </div>
         <div class="modal-actions">
           <button id="btnResetTraderForm" type="button" class="btn btn-ghost" data-i18n="btnResetDefaults">RESET DEFAULTS</button>
           <button id="btnCloseAddTrader" type="button" class="btn btn-red-outline" data-i18n="btnClose">CLOSE</button>
@@ -378,6 +384,41 @@
           </div>
         </div>
       </form>
+
+      <!-- Batch JSON Import Pane -->
+      <div id="batchTradersPane" class="trader-form hidden">
+        <div class="batch-toolbar">
+          <div class="batch-toolbar-left">
+            <label class="btn btn-ghost file-btn">
+              <span data-i18n="btnImportJson">IMPORT .JSON FILE</span>
+              <input id="trBatchFile" type="file" accept=".json,application/json" hidden />
+            </label>
+            <button id="btnDownloadTemplate" type="button" class="btn btn-ghost" data-i18n="btnDownloadTpl">DOWNLOAD TEMPLATE</button>
+            <button id="btnLoadDsSquad" type="button" class="chip chip-mm" data-i18n="btnPresetDsSquad">4-Bot DeepSeek Squad</button>
+          </div>
+          <span class="muted mono mini-label" data-i18n="lblAutoConfigHint">Startup auto-load: config/bots.local.json</span>
+        </div>
+
+        <label class="form-field">
+          <span class="field-lbl" data-i18n="lblSharedApiKey">SHARED LLM API KEY (OPTIONAL · APPLIES TO ALL BOTS MISSING A KEY)</span>
+          <input id="trBatchApiKey" type="password" autocomplete="off" data-i18n-placeholder="phSharedApiKey" placeholder="Paste DeepSeek / OpenAI key once for all bots (memory only)..." />
+        </label>
+
+        <label class="form-field">
+          <span class="field-lbl" data-i18n="lblBatchJson">BOT ROSTER JSON (DEFAULTS + BOTS ARRAY)</span>
+          <textarea id="trBatchJson" class="mono batch-textarea" rows="11"></textarea>
+        </label>
+
+        <div id="batchFeedback" class="trader-feedback hidden mono"></div>
+
+        <div class="trader-footer">
+          <span class="muted mono mini-label" data-i18n="lblBatchIsolationNote">Same API key = zero shared conversation; each bot gets its own Broker key &amp; ¥20 cap.</span>
+          <div class="modal-actions">
+            <button id="btnCancelBatch" type="button" class="btn btn-ghost" data-i18n="btnCancel">CANCEL</button>
+            <button id="btnLaunchBatch" type="button" class="btn btn-green-outline" data-i18n="btnLaunchBatch">LAUNCH ALL BOTS</button>
+          </div>
+        </div>
+      </div>
     </div>
   </div>
 

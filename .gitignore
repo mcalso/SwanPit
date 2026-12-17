@@ -27,6 +27,8 @@ dist/
 .env
 .env.*
 !.env.example
+config/*.local.json
+config/bots.local.json
 
 # Runtime IPC & large local replay files
 *.sock

@@ -10,6 +10,7 @@ import time
 from typing import Any, Optional, TextIO
 
 from .autopsy import generate_crash_autopsy
+from .bot_config import load_bots_config_file, parse_bots_payload
 from .client.ipc_client import AsyncExchangeClient
 from .client.wire import (
     AccountRoleFlags,
@@ -135,6 +136,7 @@ class SwarmRuntime:
         delay_scale: float = 1.0,
         fair_play_delay_ms: Optional[int] = None,
         record_cog_path: Optional[str] = None,
+        bots_config_path: Optional[str] = None,
     ) -> None:
         self.client = AsyncExchangeClient(
             uds_path=uds_path,
@@ -172,6 +174,7 @@ class SwarmRuntime:
         self._god_shock_id = 1
         self._human_registered = False
         self._record_cog_path = record_cog_path
+        self._bots_config_path = bots_config_path
         self._cog_file: Optional[TextIO] = None
         self._active_arcs: dict[str, dict[str, Any]] = {}
         self._arc_task: Optional[asyncio.Task[None]] = None
@@ -183,6 +186,21 @@ class SwarmRuntime:
 
         await self.scheduler.bootstrap_accounts()
         await self._ensure_human_whale_account()
+
+        if self._bots_config_path:
+            specs = load_bots_config_file(self._bots_config_path)
+            loaded_ids: list[str] = []
+            for sp in specs:
+                try:
+                    res = await self.scheduler.add_live_ai_agent(**sp)
+                    loaded_ids.append(res["desk"]["agent_id"])
+                except Exception as exc:
+                    print(f"[swanpit-swarm] Skipped bot '{sp.get('agent_id', '?')}': {exc}")
+            if loaded_ids:
+                print(
+                    f"[swanpit-swarm] Loaded {len(loaded_ids)} custom AI bot(s) from "
+                    f"{self._bots_config_path}: {', '.join(loaded_ids)}"
+                )
 
         if self._record_cog_path:
             os.makedirs(os.path.dirname(os.path.abspath(self._record_cog_path)), exist_ok=True)
@@ -459,6 +477,32 @@ class SwarmRuntime:
                 }
             except (ValueError, TypeError) as exc:
                 return {"type": "add_ai_trader_ack", "ok": False, "error": str(exc)}
+
+        if action == "add_ai_traders_batch":
+            try:
+                raw_cfg = cmd.get("config")
+                if raw_cfg is None and cmd.get("config_json"):
+                    raw_cfg = json.loads(str(cmd.get("config_json")))
+                shared_key = str(cmd.get("shared_api_key", "")).strip()
+                specs = parse_bots_payload(raw_cfg, override_api_key=shared_key)
+                if not specs:
+                    return {"type": "add_ai_traders_batch_ack", "ok": False, "error": "No enabled bots found in config"}
+                added: list[dict[str, Any]] = []
+                errors: list[str] = []
+                for sp in specs:
+                    try:
+                        res = await self.scheduler.add_live_ai_agent(**sp)
+                        added.append({"desk": res["desk"], "broker_api_key": res["broker_api_key"]})
+                    except Exception as exc:
+                        errors.append(f"{sp.get('agent_id') or '?'}: {exc}")
+                return {
+                    "type": "add_ai_traders_batch_ack",
+                    "ok": len(added) > 0,
+                    "added": added,
+                    "errors": errors,
+                }
+            except (ValueError, TypeError, json.JSONDecodeError) as exc:
+                return {"type": "add_ai_traders_batch_ack", "ok": False, "error": str(exc), "added": [], "errors": []}
 
         if action == "human_whale_order":
             await self._ensure_human_whale_account()

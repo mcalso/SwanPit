@@ -14,6 +14,8 @@ PROVIDER="demo"
 CLOCK="realtime"
 PORT="8765"
 RECORD_PATH=""
+BOTS_CONFIG=""
+NO_LOCAL_BOTS=0
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -37,6 +39,14 @@ while [[ $# -gt 0 ]]; do
       RECORD_PATH="$2"
       shift 2
       ;;
+    --bots-config)
+      BOTS_CONFIG="$2"
+      shift 2
+      ;;
+    --no-local-bots)
+      NO_LOCAL_BOTS=1
+      shift
+      ;;
     -h|--help)
       echo "SwanPit One-Click Launcher"
       echo "Usage: ./scripts/run_demo.sh [options]"
@@ -45,6 +55,8 @@ while [[ $# -gt 0 ]]; do
       echo "  --clock <realtime|barrier>   Virtual clock mode (default: realtime)"
       echo "  --port <port>                Studio HTTP + WebSocket port (default: 8765)"
       echo "  --record <file.swanreplay>   Record session to .swanreplay + .swancog.jsonl"
+      echo "  --bots-config <file.json>    Auto-launch a batch of custom AI bots on startup"
+      echo "  --no-local-bots              Skip auto-loading config/bots.local.json if present"
       exit 0
       ;;
     *)
@@ -122,6 +134,13 @@ SWARM_ARGS=(--provider "$PROVIDER" --clock "$CLOCK" --uds "$UDS_PATH" --shm "$SH
 if [[ -n "$RECORD_PATH" ]]; then
   EX_ARGS+=(--record "$RECORD_PATH")
   SWARM_ARGS+=(--record-cog "${RECORD_PATH%.swanreplay}.swancog.jsonl")
+fi
+if [[ -z "$BOTS_CONFIG" && "$NO_LOCAL_BOTS" -eq 0 && -f "config/bots.local.json" ]]; then
+  BOTS_CONFIG="config/bots.local.json"
+fi
+if [[ -n "$BOTS_CONFIG" ]]; then
+  echo ">>> Custom AI roster config: ${BOTS_CONFIG}"
+  SWARM_ARGS+=(--bots-config "$BOTS_CONFIG")
 fi
 
 echo ">>> [Process 1/4] Starting swanpit-exchange (C++20, --eco --profile theatre)..."

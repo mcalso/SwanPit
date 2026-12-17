@@ -825,10 +825,39 @@ html, body {
 
 /* Add Live AI Trader Modal */
 .modal-trader {
-  width: min(680px, 94vw);
+  width: min(700px, 94vw);
 }
 .modal-hdr-cyan {
   color: var(--cyan);
+}
+.modal-title-group {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+.batch-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.batch-toolbar-left {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.file-btn {
+  display: inline-flex;
+  align-items: center;
+  cursor: pointer;
+}
+.batch-textarea {
+  font-family: var(--mono) !important;
+  font-size: 10.5px !important;
+  line-height: 1.4 !important;
+  white-space: pre;
 }
 .trader-form {
   display: flex;
