@@ -56,12 +56,16 @@ EXCHANGE_BIN = os.path.join(REPO_ROOT, "build", "swanpit-exchange")
 BOTS_BIN = os.path.join(REPO_ROOT, "build", "swanpit-bots")
 
 
-async def _ws_client_connect(host: str, port: int) -> tuple[asyncio.StreamReader, asyncio.StreamWriter]:
+async def _ws_client_connect(
+    host: str, port: int, token: str = ""
+) -> tuple[asyncio.StreamReader, asyncio.StreamWriter]:
     reader, writer = await asyncio.open_connection(host, port)
     key = base64.b64encode(os.urandom(16)).decode("ascii")
+    path = f"/ws?token={token}" if token else "/ws"
     req = (
-        f"GET / HTTP/1.1\r\n"
+        f"GET {path} HTTP/1.1\r\n"
         f"Host: {host}:{port}\r\n"
+        f"Origin: http://{host}:{port}\r\n"
         f"Upgrade: websocket\r\n"
         f"Connection: Upgrade\r\n"
         f"Sec-WebSocket-Key: {key}\r\n"
@@ -408,7 +412,9 @@ class TestPhase2Swarm(unittest.TestCase):
                 self.assertTrue(ok, "SwarmRuntime failed to connect to swanpit-exchange")
 
                 # Connect RFC 6455 Studio WebSocket client
-                ws_reader, ws_writer = await _ws_client_connect("127.0.0.1", rt.ws_server.bound_port)
+                ws_reader, ws_writer = await _ws_client_connect(
+                    "127.0.0.1", rt.ws_server.bound_port, token=rt.ws_server.auth_token
+                )
 
                 # Wait briefly for bots to populate L2 book
                 await asyncio.sleep(0.35)

@@ -7,6 +7,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from .client.wire import RATE_SCALE
+from .isolation import EpistemicAuditor
 
 
 @dataclass(frozen=True, slots=True)
@@ -46,7 +47,7 @@ class MarketSquareBus:
         weight: float = 1.0,
     ) -> tuple[SquarePost, bool]:
         """Publishes a public message and returns (post, is_social_spike)."""
-        clean_text = social_post.strip()[:240]
+        clean_text = EpistemicAuditor.sanitize(social_post.strip()[:240])
         clamped_sent = max(-1.0, min(1.0, float(sentiment)))
         post = SquarePost(
             post_id=self._next_id,

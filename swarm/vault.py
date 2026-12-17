@@ -22,6 +22,8 @@ import tempfile
 import uuid
 from typing import Any, Optional
 
+from .llm_router import validate_llm_base_url
+
 _REPO_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 DEFAULT_VAULT_PATH = os.path.join(_REPO_ROOT, "config", "local", "ai_studio_vault.json")
 
@@ -232,14 +234,26 @@ class AIStudioVault:
             label = str(item.get("label", "")).strip()[:40] or f"{prov.upper()} Key"
             model = str(item.get("model", "")).strip()[:64] or PROVIDER_DEFAULT_MODELS[prov]
             base_url = str(item.get("base_url", "")).strip()[:200]
+            if base_url:
+                base_url = validate_llm_base_url(base_url)
             incoming_key = str(item.get("api_key", "") or "").strip()
             clear_key = bool(item.get("clear_key", False))
+            existing = existing_map.get(kid, {})
             if clear_key:
                 raw_key = ""
+                self._persisted_key_ids.discard(kid)
             elif incoming_key:
                 raw_key = incoming_key
             else:
-                raw_key = str(existing_map.get(kid, {}).get("api_key", "") or "").strip()
+                # Security invariant: NEVER silently forward a preserved API key to a
+                # different base_url or provider! Changing destination clears the secret.
+                prev_url = str(existing.get("base_url", "") or "").strip()
+                prev_prov = str(existing.get("provider", "") or "").strip().lower()
+                if existing and prev_url == base_url and prev_prov == prov:
+                    raw_key = str(existing.get("api_key", "") or "").strip()
+                else:
+                    raw_key = ""
+                    self._persisted_key_ids.discard(kid)
             out.append(
                 {
                     "id": kid,

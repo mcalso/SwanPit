@@ -31,6 +31,7 @@ def _http_json(
     method: str = "GET",
     body: dict | None = None,
     api_key: str | None = None,
+    session_token: str | None = None,
 ) -> tuple[int, dict]:
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
     headers = {"Accept": "application/json"}
@@ -40,6 +41,8 @@ def _http_json(
         headers["Content-Type"] = "application/json"
     if api_key is not None:
         headers["Authorization"] = f"Bearer {api_key}"
+    if session_token is not None:
+        headers["X-SwanPit-Token"] = session_token
     req = urllib.request.Request(url, data=data, headers=headers, method=method)
     try:
         with opener.open(req, timeout=4.0) as resp:
@@ -336,6 +339,7 @@ class TestBrokerAndConcurrentArcs(unittest.TestCase):
                         _http_json,
                         f"{base}/api/ai-studio",
                         method="POST",
+                        session_token=runtime.ws_server.auth_token,
                         body={
                             "persist": True,
                             "save_keys": True,

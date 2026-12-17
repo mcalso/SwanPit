@@ -44,10 +44,41 @@ class EpistemicAuditor:
         "ai benchmark",
     )
 
+    _COMPILED_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = tuple(
+        (
+            term,
+            re.compile(
+                rf"(?<![a-z0-9]){re.escape(term)}(?![a-z0-9])"
+                if all(ord(ch) < 128 for ch in term)
+                else re.escape(term),
+                re.IGNORECASE,
+            ),
+        )
+        for term in FORBIDDEN_META_TERMS
+    )
+
     @classmethod
     def find_leaks(cls, text: str) -> list[str]:
-        lowered = text.lower()
-        return [term for term in cls.FORBIDDEN_META_TERMS if term in lowered]
+        return [term for term, pat in cls._COMPILED_PATTERNS if pat.search(text)]
+
+    @classmethod
+    def sanitize(cls, text: str, max_passes: int = 8) -> str:
+        """Iteratively strips meta-framing terms until fixed-point convergence (blocks nested bypasses)."""
+        cleaned = str(text or "")
+        for _ in range(max_passes):
+            prev = cleaned
+            for _term, pat in cls._COMPILED_PATTERNS:
+                cleaned = pat.sub("", cleaned)
+            # Also catch nested/concatenated ASCII smuggling like 'siSwanPitulator'
+            for term in cls.FORBIDDEN_META_TERMS:
+                if term == "swanpit":
+                    cleaned = re.sub(re.escape(term), "", cleaned, flags=re.IGNORECASE)
+            cleaned = re.sub(r"[ \t]{2,}", " ", cleaned).strip()
+            if cleaned == prev and not cls.find_leaks(cleaned):
+                break
+        if cls.find_leaks(cleaned):
+            return ""
+        return cleaned
 
     @classmethod
     def assert_clean(cls, text: str, context_label: str = "prompt") -> None:
@@ -87,9 +118,13 @@ class NewsWireFormatter:
         base_epoch_sec: int = 1765900800,
     ) -> WireBulletin:
         cleaned = cls._META_PREFIX_RE.sub("", raw_headline).strip()
-        # Strip any accidental meta keywords before wire delivery
-        for term in EpistemicAuditor.FORBIDDEN_META_TERMS:
-            cleaned = re.sub(re.escape(term), "", cleaned, flags=re.IGNORECASE).strip()
+        # Iteratively strip meta prefixes & forbidden keywords until convergence
+        for _ in range(4):
+            prev = cleaned
+            cleaned = cls._META_PREFIX_RE.sub("", cleaned).strip()
+            cleaned = EpistemicAuditor.sanitize(cleaned)
+            if cleaned == prev:
+                break
         if not cleaned:
             cleaned = "Market desks report routine cross-venue liquidity rebalancing."
 

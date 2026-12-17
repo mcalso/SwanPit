@@ -6,6 +6,7 @@ import asyncio
 import mmap
 import os
 import struct
+import sys
 import zlib
 from typing import Any, Awaitable, Callable, Optional
 
@@ -333,9 +334,18 @@ class AsyncExchangeClient:
                 ev = decode_event(msg_type, payload)
                 if ev is None:
                     continue
-                for cb in self._callbacks:
-                    res = cb(msg_type, ev)
-                    if asyncio.iscoroutine(res):
-                        await res
+                for cb in list(self._callbacks):
+                    try:
+                        res = cb(msg_type, ev)
+                        if asyncio.iscoroutine(res):
+                            await res
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception as exc:
+                        print(
+                            f"[swanpit-ipc] Event callback error on msg_type=0x{int(msg_type):04x}: {exc}",
+                            file=sys.stderr,
+                            flush=True,
+                        )
         except (asyncio.IncompleteReadError, ConnectionError, OSError, asyncio.CancelledError):
             self._connected = False

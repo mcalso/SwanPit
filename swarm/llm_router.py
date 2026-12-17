@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import asyncio
+import ipaddress
 import json
 import os
 import re
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from dataclasses import dataclass, field
 from typing import Any, Optional
@@ -834,6 +836,81 @@ class DemoCognitiveEngine:
         return sub
 
 
+_OFFICIAL_PROVIDER_HOSTS: dict[str, set[str]] = {
+    "deepseek": {"api.deepseek.com"},
+    "openai": {"api.openai.com"},
+    "gemini": {"generativelanguage.googleapis.com"},
+    "claude": {"api.anthropic.com"},
+}
+
+_BLOCKED_METADATA_HOSTS: set[str] = {
+    "169.254.169.254",
+    "169.254.170.2",
+    "metadata.google.internal",
+    "metadata.goog",
+    "metadata",
+    "fd00:ec2::254",
+    "0.0.0.0",
+    "::",
+}
+
+
+def validate_llm_base_url(url: str) -> str:
+    """Validates an LLM endpoint URL to block file://, userinfo, and cloud metadata SSRF."""
+    u = str(url or "").strip()
+    if not u:
+        return ""
+    parsed = urllib.parse.urlsplit(u)
+    if parsed.scheme not in ("http", "https"):
+        raise ValueError(f"Unsupported URL scheme '{parsed.scheme}': only http/https allowed")
+    if parsed.username or parsed.password:
+        raise ValueError("URL credentials (user:pass@host) are not allowed")
+    host = (parsed.hostname or "").strip().lower()
+    if not host:
+        raise ValueError("URL must include a valid hostname")
+    if host in _BLOCKED_METADATA_HOSTS:
+        raise ValueError(f"Blocked metadata/unspecified host: {host}")
+    try:
+        ip = ipaddress.ip_address(host)
+        if ip.is_link_local or ip.is_unspecified or ip.is_multicast:
+            raise ValueError(f"Blocked IP address for LLM endpoint: {host}")
+    except ValueError as exc:
+        if "Blocked" in str(exc):
+            raise
+    return u
+
+
+class _NoCrossOriginRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Prevents HTTP redirects from forwarding Authorization / API keys to another origin."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        orig = urllib.parse.urlsplit(req.full_url)
+        dest = urllib.parse.urlsplit(urllib.parse.urljoin(req.full_url, newurl))
+        validate_llm_base_url(dest.geturl())
+        if (orig.scheme.lower(), orig.netloc.lower()) != (dest.scheme.lower(), dest.netloc.lower()):
+            raise urllib.error.HTTPError(
+                req.full_url,
+                code,
+                f"Blocked cross-origin redirect from {orig.netloc} to {dest.netloc}",
+                headers,
+                fp,
+            )
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+_SAFE_HTTP_OPENER = urllib.request.build_opener(_NoCrossOriginRedirectHandler)
+
+
+def _is_official_provider_url(provider: str, url: str) -> bool:
+    if not url:
+        return True
+    try:
+        host = (urllib.parse.urlsplit(url).hostname or "").lower()
+    except ValueError:
+        return False
+    return host in _OFFICIAL_PROVIDER_HOSTS.get(provider, set())
+
+
 class LLMRouter:
     """Async multi-provider LLM router with strict cost cap and offline --demo support."""
 
@@ -943,31 +1020,43 @@ class LLMRouter:
                 return u.rstrip("/") + "/chat/completions"
             return u.rstrip("/") + "/v1/chat/completions"
 
+        def _resolve_key(prov_name: str, env_var: str, explicit_key: str, custom_url: str) -> str:
+            if explicit_key:
+                return explicit_key
+            if custom_url and not _is_official_provider_url(prov_name, custom_url):
+                raise ValueError(
+                    f"Refusing to send host {env_var} to non-official custom base_url; pass explicit api_key"
+                )
+            return os.environ.get(env_var, "")
+
         if provider == "deepseek":
-            api_key = override_api_key or os.environ.get("DEEPSEEK_API_KEY", "")
             url = _norm_chat_url(
                 override_base_url,
                 os.environ.get("DEEPSEEK_BASE_URL", "https://api.deepseek.com/chat/completions"),
             )
+            validate_llm_base_url(url)
+            api_key = _resolve_key("deepseek", "DEEPSEEK_API_KEY", override_api_key, override_base_url)
             return self._call_openai_compat(
                 url, api_key, model or "deepseek-chat", system_prompt, user_prompt
             )
 
         if provider == "openai":
-            api_key = override_api_key or os.environ.get("OPENAI_API_KEY", "")
             url = _norm_chat_url(
                 override_base_url,
                 os.environ.get("OPENAI_BASE_URL", "https://api.openai.com/v1/chat/completions"),
             )
+            validate_llm_base_url(url)
+            api_key = _resolve_key("openai", "OPENAI_API_KEY", override_api_key, override_base_url)
             return self._call_openai_compat(
                 url, api_key, model or "gpt-4o-mini", system_prompt, user_prompt
             )
 
         if provider == "gemini":
-            api_key = override_api_key or os.environ.get("GEMINI_API_KEY", "")
             m = model or "gemini-2.5-flash"
             base = (override_base_url or "https://generativelanguage.googleapis.com").rstrip("/")
-            url = f"{base}/v1beta/models/{m}:generateContent?key={api_key}"
+            url = f"{base}/v1beta/models/{m}:generateContent"
+            validate_llm_base_url(url)
+            api_key = _resolve_key("gemini", "GEMINI_API_KEY", override_api_key, override_base_url)
             body = {
                 "system_instruction": {"parts": [{"text": system_prompt}]},
                 "contents": [{"role": "user", "parts": [{"text": user_prompt}]}],
@@ -977,7 +1066,11 @@ class LLMRouter:
                     "responseMimeType": "application/json",
                 },
             }
-            resp = self._post_json(url, body, {"Content-Type": "application/json"})
+            headers = {
+                "Content-Type": "application/json",
+                "x-goog-api-key": api_key,
+            }
+            resp = self._post_json(url, body, headers)
             text = resp["candidates"][0]["content"]["parts"][0]["text"]
             usage = resp.get("usageMetadata", {})
             ptok = int(usage.get("promptTokenCount", self.cost.estimate_tokens(system_prompt + user_prompt)))
@@ -985,10 +1078,11 @@ class LLMRouter:
             return text, ptok, ctok
 
         if provider == "claude":
-            api_key = override_api_key or os.environ.get("ANTHROPIC_API_KEY", "")
             m = model or "claude-3-5-haiku-latest"
             base = (override_base_url or "https://api.anthropic.com").rstrip("/")
             url = base if base.endswith("/v1/messages") else f"{base}/v1/messages"
+            validate_llm_base_url(url)
+            api_key = _resolve_key("claude", "ANTHROPIC_API_KEY", override_api_key, override_base_url)
             body = {
                 "model": m,
                 "max_tokens": 320,
@@ -1012,6 +1106,7 @@ class LLMRouter:
             base = (override_base_url or os.environ.get("OLLAMA_HOST", "http://127.0.0.1:11434")).rstrip("/")
             m = model or "qwen2.5:7b"
             url = f"{base}/api/chat"
+            validate_llm_base_url(url)
             body = {
                 "model": m,
                 "stream": False,
@@ -1054,11 +1149,12 @@ class LLMRouter:
         return text, ptok, ctok
 
     def _post_json(self, url: str, body: dict[str, Any], headers: dict[str, str]) -> dict[str, Any]:
+        validate_llm_base_url(url)
         req = urllib.request.Request(
             url,
             data=json.dumps(body).encode("utf-8"),
             headers=headers,
             method="POST",
         )
-        with urllib.request.urlopen(req, timeout=self.timeout_s) as resp:
+        with _SAFE_HTTP_OPENER.open(req, timeout=self.timeout_s) as resp:
             return json.loads(resp.read().decode("utf-8"))

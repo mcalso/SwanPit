@@ -35,7 +35,7 @@ from .client.wire import (
     UpdateMMParamsReq,
 )
 from .isolation import NewsWireFormatter, WireBulletin
-from .llm_router import LLMRouter
+from .llm_router import LLMRouter, validate_llm_base_url
 from .personas.catalog import get_default_personas
 from .social_bus import MarketSquareBus
 from .vault import AIStudioVault, PROVIDER_ENV_VARS
@@ -558,8 +558,16 @@ class SwarmRuntime:
                 mname = str(cmd.get("model_name", "")).strip()
                 raw_key = str(cmd.get("api_key", "")).strip()
                 base_url = str(cmd.get("base_url", "")).strip()
+                if base_url:
+                    validate_llm_base_url(base_url)
                 if key_id:
                     resolved = self.vault.resolve_key(key_id, inline_api_key=raw_key)
+                    if base_url and base_url != resolved["base_url"] and not raw_key:
+                        return {
+                            "type": "add_ai_trader_ack",
+                            "ok": False,
+                            "error": "Cannot override base_url on a saved key_id without providing an explicit api_key.",
+                        }
                     prov = prov or resolved["provider"]
                     mname = mname or resolved["model"]
                     raw_key = resolved["api_key"]
@@ -572,6 +580,14 @@ class SwarmRuntime:
                             "error": f"API Key '{resolved['label']}' has no key configured; please paste a key in the left Key menu first.",
                         }
                 prov = prov or "demo"
+                if base_url:
+                    validate_llm_base_url(base_url)
+                    if prov in PROVIDER_ENV_VARS and not raw_key:
+                        return {
+                            "type": "add_ai_trader_ack",
+                            "ok": False,
+                            "error": "Custom base_url requires an explicit api_key (host env keys are never sent to custom endpoints).",
+                        }
 
                 res = await self.scheduler.add_live_ai_agent(
                     agent_id=str(cmd.get("agent_id", "")),
@@ -639,6 +655,14 @@ class SwarmRuntime:
                     inline_key = str(b.get("api_key", "") or ephemeral_keys.get(key_id, "")).strip()
                     resolved = self.vault.resolve_key(key_id, inline_api_key=inline_key)
                     prov = resolved["provider"]
+                    b_url = resolved["base_url"]
+                    if b_url:
+                        validate_llm_base_url(b_url)
+                        if prov in PROVIDER_ENV_VARS and not resolved["api_key"]:
+                            errors.append(
+                                f"{agent_name}: custom base_url requires explicit API Key"
+                            )
+                            continue
                     env_var = PROVIDER_ENV_VARS.get(prov, "")
                     if prov in PROVIDER_ENV_VARS and not resolved["api_key"] and not os.environ.get(env_var, "").strip():
                         errors.append(
@@ -689,13 +713,21 @@ class SwarmRuntime:
                 if raw_cfg is None and cmd.get("config_json"):
                     raw_cfg = json.loads(str(cmd.get("config_json")))
                 shared_key = str(cmd.get("shared_api_key", "")).strip()
-                specs = parse_bots_payload(raw_cfg, override_api_key=shared_key)
+                # Never expand host ${ENV_VAR} from untrusted WebSocket JSON payloads!
+                specs = parse_bots_payload(
+                    raw_cfg, override_api_key=shared_key, allow_env_expansion=False
+                )
                 if not specs:
                     return {"type": "add_ai_traders_batch_ack", "ok": False, "error": "No enabled bots found in config"}
                 added: list[dict[str, Any]] = []
                 errors: list[str] = []
                 for sp in specs:
                     try:
+                        b_url = sp.get("base_url", "")
+                        if b_url:
+                            validate_llm_base_url(b_url)
+                            if sp.get("model_provider") in PROVIDER_ENV_VARS and not sp.get("api_key"):
+                                raise ValueError("Custom base_url requires an explicit api_key")
                         res = await self.scheduler.add_live_ai_agent(**sp)
                         added.append({"desk": res["desk"], "broker_api_key": res["broker_api_key"]})
                     except Exception as exc:

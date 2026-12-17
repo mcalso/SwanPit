@@ -11,9 +11,11 @@ from __future__ import annotations
 import asyncio
 import base64
 import hashlib
+import hmac
 import json
 import mimetypes
 import os
+import secrets
 import struct
 import time
 import urllib.parse
@@ -25,6 +27,14 @@ from .replay_reader import list_replay_files, load_replay_bundle, resolve_replay
 from .vault import AIStudioVault
 
 _WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+_MAX_WS_FRAME_BYTES = 1_048_576          # 1 MiB max incoming WS frame
+_MAX_WS_WRITE_BUFFER_BYTES = 2_097_152   # 2 MiB max queued bytes per slow WS client
+_MAX_HTTP_HEADER_BYTES = 32_768          # 32 KiB max HTTP header block
+_HTTP_IO_TIMEOUT_S = 10.0                # Prevent Slowloris header/body stalls
+
+
+class _WSFrameTooLargeError(Exception):
+    """Raised when an incoming WebSocket frame exceeds _MAX_WS_FRAME_BYTES."""
 
 CommandHandler = Callable[[dict[str, Any]], Awaitable[Optional[dict[str, Any]]]]
 
@@ -48,7 +58,9 @@ def _ws_encode_frame(opcode: int, payload: bytes) -> bytes:
     return bytes(header) + payload
 
 
-async def _ws_read_frame(reader: asyncio.StreamReader) -> tuple[int, bytes]:
+async def _ws_read_frame(
+    reader: asyncio.StreamReader, max_bytes: int = _MAX_WS_FRAME_BYTES
+) -> tuple[int, bytes]:
     b1, b2 = await reader.readexactly(2)
     opcode = b1 & 0x0F
     masked = (b2 & 0x80) != 0
@@ -57,10 +69,14 @@ async def _ws_read_frame(reader: asyncio.StreamReader) -> tuple[int, bytes]:
         length = struct.unpack("!H", await reader.readexactly(2))[0]
     elif length == 127:
         length = struct.unpack("!Q", await reader.readexactly(8))[0]
+    if length > max_bytes:
+        raise _WSFrameTooLargeError(f"WebSocket frame length {length} exceeds limit {max_bytes}")
     mask_key = await reader.readexactly(4) if masked else b""
     payload = await reader.readexactly(length) if length > 0 else b""
     if masked and payload:
-        payload = bytes(b ^ mask_key[i & 3] for i, b in enumerate(payload))
+        n = len(payload)
+        full_mask = (mask_key * ((n + 3) // 4))[:n]
+        payload = (int.from_bytes(payload, "big") ^ int.from_bytes(full_mask, "big")).to_bytes(n, "big")
     return opcode, payload
 
 
@@ -89,6 +105,7 @@ class SwanPitWSServer:
         self.broker = broker
         self.vault = vault
         self.session_id = f"sp-{int(time.time() * 1000)}"
+        self.auth_token: str = secrets.token_urlsafe(32)
 
         self._server: Optional[asyncio.base_events.Server] = None
         self._clients: set[asyncio.StreamWriter] = set()
@@ -147,21 +164,79 @@ class SwanPitWSServer:
         dead: list[asyncio.StreamWriter] = []
         for w in list(self._clients):
             try:
+                transport = w.transport
+                if (
+                    transport is None
+                    or transport.is_closing()
+                    or transport.get_write_buffer_size() > _MAX_WS_WRITE_BUFFER_BYTES
+                ):
+                    dead.append(w)
+                    continue
                 w.write(frame)
-            except OSError:
+            except (OSError, RuntimeError):
                 dead.append(w)
         for w in dead:
             self._clients.discard(w)
             try:
                 w.close()
-            except OSError:
+                if w.transport is not None:
+                    w.transport.abort()
+            except (OSError, RuntimeError):
                 pass
+
+    def _is_allowed_origin(self, origin: str) -> bool:
+        raw = (origin or "").strip()
+        if not raw or raw.lower() == "null":
+            return False
+        try:
+            parsed = urllib.parse.urlsplit(raw)
+        except ValueError:
+            return False
+        if parsed.scheme not in ("http", "https"):
+            return False
+        host = (parsed.hostname or "").lower()
+        allowed_hosts = {"127.0.0.1", "localhost", "::1", self.host.lower()}
+        if host not in allowed_hosts:
+            return False
+        port = parsed.port if parsed.port is not None else (443 if parsed.scheme == "https" else 80)
+        return port == self.bound_port
+
+    @staticmethod
+    def _extract_cookie(headers: dict[str, str], name: str) -> str:
+        raw = headers.get("cookie", "")
+        if not raw:
+            return ""
+        for part in raw.split(";"):
+            k, sep, v = part.strip().partition("=")
+            if sep and k.strip() == name:
+                return v.strip()
+        return ""
+
+    def _verify_session_token(
+        self, headers: dict[str, str], query: dict[str, list[str]]
+    ) -> bool:
+        candidates = (
+            headers.get("x-swanpit-token", "").strip(),
+            (query.get("token") or [""])[0].strip(),
+            self._extract_cookie(headers, "swanpit_session"),
+        )
+        for cand in candidates:
+            if cand and hmac.compare_digest(cand, self.auth_token):
+                return True
+        return False
 
     async def _handle_client(
         self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter
     ) -> None:
         try:
-            raw_hdr = await reader.readuntil(b"\r\n\r\n")
+            raw_hdr = await asyncio.wait_for(
+                reader.readuntil(b"\r\n\r\n"), timeout=_HTTP_IO_TIMEOUT_S
+            )
+            if len(raw_hdr) > _MAX_HTTP_HEADER_BYTES:
+                await self._send_http(
+                    writer, "431 Request Header Fields Too Large", "text/plain", b"Headers too large"
+                )
+                return
             lines = raw_hdr.decode("latin-1").split("\r\n")
             if not lines:
                 writer.close()
@@ -176,23 +251,72 @@ class SwanPitWSServer:
                     k, v = line.split(":", 1)
                     headers[k.strip().lower()] = v.strip()
 
-            # Check if client is requesting a WebSocket upgrade
+            parsed_target = urllib.parse.urlsplit(target)
+            target_query = urllib.parse.parse_qs(parsed_target.query)
+
+            # Check if client is requesting a WebSocket upgrade (enforce Origin + session token!)
             ws_key = headers.get("sec-websocket-key")
             if ws_key and headers.get("upgrade", "").lower() == "websocket":
+                origin = headers.get("origin")
+                if origin is not None and not self._is_allowed_origin(origin):
+                    await self._send_http(
+                        writer,
+                        "403 Forbidden",
+                        "application/json; charset=utf-8",
+                        b'{"error":"Cross-origin WebSocket rejected"}',
+                    )
+                    return
+                if not self._verify_session_token(headers, target_query):
+                    await self._send_http(
+                        writer,
+                        "403 Forbidden",
+                        "application/json; charset=utf-8",
+                        b'{"error":"Missing or invalid SwanPit session token"}',
+                    )
+                    return
                 await self._serve_websocket(reader, writer, ws_key)
                 return
 
             body_bytes = b""
-            content_len = int(headers.get("content-length", "0") or "0")
+            raw_cl = headers.get("content-length", "0") or "0"
+            try:
+                content_len = int(raw_cl)
+            except ValueError:
+                await self._send_http(
+                    writer, "400 Bad Request", "application/json", b'{"error":"Invalid Content-Length"}'
+                )
+                return
+            if content_len < 0:
+                await self._send_http(
+                    writer, "400 Bad Request", "application/json", b'{"error":"Invalid Content-Length"}'
+                )
+                return
             if content_len > 0:
                 if content_len > 262_144:
-                    await self._send_http(writer, "413 Payload Too Large", "application/json", b'{"error":"Body too large"}')
+                    await self._send_http(
+                        writer, "413 Payload Too Large", "application/json", b'{"error":"Body too large"}'
+                    )
                     return
-                body_bytes = await reader.readexactly(content_len)
+                body_bytes = await asyncio.wait_for(
+                    reader.readexactly(content_len), timeout=_HTTP_IO_TIMEOUT_S
+                )
 
             # Serve Studio HTTP static assets, REST replay APIs, and /v1/* Agent Broker Gateway
             await self._serve_http(writer, method, target, headers, body_bytes)
-        except (asyncio.IncompleteReadError, ConnectionError, OSError, asyncio.CancelledError):
+        except asyncio.LimitOverrunError:
+            try:
+                await self._send_http(
+                    writer, "431 Request Header Fields Too Large", "text/plain", b"Headers too large"
+                )
+            except (OSError, RuntimeError):
+                pass
+        except (
+            asyncio.IncompleteReadError,
+            asyncio.TimeoutError,
+            ConnectionError,
+            OSError,
+            asyncio.CancelledError,
+        ):
             pass
         finally:
             self._clients.discard(writer)
@@ -215,9 +339,9 @@ class SwanPitWSServer:
         )
         writer.write(resp.encode("ascii"))
         await writer.drain()
-        self._clients.add(writer)
 
-        # Immediately push initial snapshot/state if command handler supports get_state
+        # Immediately push initial snapshot/state BEFORE registering in self._clients
+        # so init_state never races or interleaves with concurrent live broadcasts!
         if self.command_handler is not None:
             init_reply = await self.command_handler({"cmd": "get_state"})
             if init_reply is not None:
@@ -225,8 +349,18 @@ class SwanPitWSServer:
                 writer.write(_ws_encode_frame(0x1, raw))
                 await writer.drain()
 
+        self._clients.add(writer)
+
         while True:
-            opcode, payload = await _ws_read_frame(reader)
+            try:
+                opcode, payload = await _ws_read_frame(reader)
+            except _WSFrameTooLargeError:
+                try:
+                    writer.write(_ws_encode_frame(0x8, struct.pack("!H", 1009)))
+                    await writer.drain()
+                except (OSError, RuntimeError):
+                    pass
+                break
             if opcode == 0x8:  # Close
                 writer.write(_ws_encode_frame(0x8, b""))
                 await writer.drain()
@@ -238,7 +372,7 @@ class SwanPitWSServer:
             if opcode == 0x1:  # Text JSON command
                 try:
                     cmd = json.loads(payload.decode("utf-8"))
-                except json.JSONDecodeError:
+                except (json.JSONDecodeError, UnicodeDecodeError):
                     continue
                 if self.command_handler is not None and isinstance(cmd, dict):
                     reply = await self.command_handler(cmd)
@@ -264,9 +398,20 @@ class SwanPitWSServer:
             await self._serve_broker_api(writer, method, path, query, headers, body_bytes)
             return
 
+        # Reject cross-origin browser requests to local management APIs
+        origin = headers.get("origin")
+        if path.startswith("/api/") and origin is not None and not self._is_allowed_origin(origin):
+            await self._send_http(
+                writer,
+                "403 Forbidden",
+                "application/json; charset=utf-8",
+                b'{"error":"Cross-origin API request rejected"}',
+            )
+            return
+
         # ---- Local AI Studio Vault API (/api/ai-studio) ----
         if path == "/api/ai-studio":
-            await self._serve_vault_api(writer, method, body_bytes)
+            await self._serve_vault_api(writer, method, headers, query, body_bytes)
             return
 
         if method != "GET":
@@ -323,7 +468,11 @@ class SwanPitWSServer:
             return
         base_dir = os.path.realpath(self.studio_dir)
         file_path = os.path.realpath(os.path.join(base_dir, rel_asset))
-        if not file_path.startswith(base_dir) or not os.path.isfile(file_path):
+        try:
+            in_studio = os.path.commonpath([base_dir, file_path]) == base_dir
+        except ValueError:
+            in_studio = False
+        if not in_studio or not os.path.isfile(file_path):
             await self._send_http(writer, "404 Not Found", "text/plain", b"Not Found")
             return
 
@@ -335,12 +484,23 @@ class SwanPitWSServer:
 
         with open(file_path, "rb") as fh:
             data = fh.read()
-        await self._send_http(writer, "200 OK", ctype, data)
+
+        extra_headers: list[str] = []
+        if rel_asset == "index.html":
+            meta_tag = f'  <meta name="swanpit-token" content="{self.auth_token}" />\n</head>'.encode("utf-8")
+            if b"</head>" in data:
+                data = data.replace(b"</head>", meta_tag, 1)
+            extra_headers.append(
+                f"Set-Cookie: swanpit_session={self.auth_token}; HttpOnly; SameSite=Strict; Path=/"
+            )
+        await self._send_http(writer, "200 OK", ctype, data, extra_headers=extra_headers)
 
     async def _serve_vault_api(
         self,
         writer: asyncio.StreamWriter,
         method: str,
+        headers: dict[str, str],
+        query: dict[str, list[str]],
         body_bytes: bytes,
     ) -> None:
         if self.vault is None:
@@ -358,6 +518,23 @@ class SwanPitWSServer:
             return
 
         if method == "POST":
+            ctype = headers.get("content-type", "").split(";", 1)[0].strip().lower()
+            if ctype != "application/json":
+                await self._send_http(
+                    writer,
+                    "415 Unsupported Media Type",
+                    "application/json; charset=utf-8",
+                    b'{"ok":false,"error":"Content-Type must be application/json"}',
+                )
+                return
+            if not self._verify_session_token(headers, query):
+                await self._send_http(
+                    writer,
+                    "403 Forbidden",
+                    "application/json; charset=utf-8",
+                    b'{"ok":false,"error":"Missing or invalid SwanPit session token"}',
+                )
+                return
             try:
                 req_json = json.loads(body_bytes.decode("utf-8")) if body_bytes else {}
                 if not isinstance(req_json, dict):
@@ -502,13 +679,22 @@ class SwanPitWSServer:
 
     @staticmethod
     async def _send_http(
-        writer: asyncio.StreamWriter, status: str, content_type: str, body: bytes
+        writer: asyncio.StreamWriter,
+        status: str,
+        content_type: str,
+        body: bytes,
+        *,
+        extra_headers: Optional[list[str]] = None,
     ) -> None:
+        extra_block = "".join(f"{h}\r\n" for h in (extra_headers or ()))
         hdr = (
             f"HTTP/1.1 {status}\r\n"
             f"Content-Type: {content_type}\r\n"
             f"Content-Length: {len(body)}\r\n"
+            "X-Content-Type-Options: nosniff\r\n"
+            "X-Frame-Options: DENY\r\n"
             "Cache-Control: no-store, no-cache, must-revalidate\r\n"
+            f"{extra_block}"
             "Connection: close\r\n\r\n"
         ).encode("ascii")
         writer.write(hdr + body)

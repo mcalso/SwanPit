@@ -2,6 +2,10 @@ import { CumulativeDepthChart, DepthHeatmapChart, KlineChart } from "./charts.js
 import { applyDomI18n, getLang, onLangChange, setLang, t, trArcName, trStageLabel } from "./i18n.js";
 import { ReplayController } from "./replay.js";
 
+function getSessionToken() {
+  return document.querySelector('meta[name="swanpit-token"]')?.getAttribute("content") || "";
+}
+
 const INITIAL_DESKS = [
   { agent_id: "MM-Chief", account_id: 10, tier: 1, initial: 30_000_000 },
   { agent_id: "Whale-Predator", account_id: 30, tier: 1, initial: 4_000_000 },
@@ -176,13 +180,13 @@ function renderEventArcs(arcs) {
         : `[${arcTitle}] ${data.stage_idx}/${data.total_stages}: ${curLbl} → ${nextLbl} (${Number(data.next_in_s || 0).toFixed(0)}s)`;
       const nextBtn = resolved
         ? ""
-        : `<button class="chip chip-green" data-arc-next="${data.arc_id}">${nextLbl} ▶</button>`;
+        : `<button class="chip chip-green" data-arc-next="${escHtml(data.arc_id)}">${escHtml(nextLbl)} ▶</button>`;
       const cancelLbl = resolved ? t("arcClose") : t("arcHold");
       return `<div class="arc-bar ${resolved ? "arc-resolved" : ""}">
-        <span class="arc-status">${statusText}</span>
+        <span class="arc-status">${escHtml(statusText)}</span>
         <div class="arc-actions">
           ${nextBtn}
-          <button class="chip" data-arc-cancel="${data.arc_id}">${cancelLbl}</button>
+          <button class="chip" data-arc-cancel="${escHtml(data.arc_id)}">${escHtml(cancelLbl)}</button>
         </div>
       </div>`;
     })
@@ -325,8 +329,8 @@ function renderLeaderboard() {
           : `$${(r.equity_usd / 1_000).toFixed(1)}k`;
       const customMark = r.is_custom ? `<span class="custom-dot" title="Custom AI">★</span>` : "";
       return `<tr class="${r.eliminated ? "eliminated" : ""}">
-        <td>${customMark}${r.agent_id}</td>
-        <td><span class="tier-tag">T${r.tier}</span></td>
+        <td>${customMark}${escHtml(r.agent_id)}</td>
+        <td><span class="tier-tag">T${Number(r.tier) || 0}</span></td>
         <td class="${r.position_qty >= 0 ? "up" : "down"}">${r.position_qty >= 0 ? "+" : ""}${r.position_qty.toFixed(1)}</td>
         <td>${eqStr}</td>
         <td class="${pnlCls}">${r.pnl_pct >= 0 ? "+" : ""}${r.pnl_pct.toFixed(2)}%</td>
@@ -356,8 +360,9 @@ function updateSentimentBar(sent) {
 
 function pushWireLog(cls, tag, tsNs, text) {
   const card = document.createElement("div");
-  card.className = `feed-card ${cls}`;
-  card.innerHTML = `<div class="card-meta"><span class="card-author">${tag}</span><span>${formatSimTime(tsNs)}</span></div><div class="card-body"></div>`;
+  const safeCls = ["", "wire-card", "mm-card", "thought-card", "deception-card"].includes(cls) ? cls : "";
+  card.className = `feed-card ${safeCls}`.trim();
+  card.innerHTML = `<div class="card-meta"><span class="card-author">${escHtml(tag)}</span><span>${formatSimTime(tsNs)}</span></div><div class="card-body"></div>`;
   card.querySelector(".card-body").textContent = text;
   prependLimited($("tabWire"), card, 80);
 }
@@ -423,10 +428,10 @@ function ingestEvent(type, data, isFastForward = false) {
           row.innerHTML = `<span class="muted">${formatSimTime(td.sim_ts_ns)}</span><span class="${cls}">${td.price.toFixed(2)}</span><span>${td.qty.toFixed(2)}</span><span class="${cls}">${td.side === "buy" ? t("sideBuy") : t("sideSell")}</span>`;
         } else if (item.kind === "liquidation") {
           row.className = "tape-row liq-row";
-          row.innerHTML = `<span>${formatSimTime(td.sim_ts_ns)}</span><span>LIQ ${td.agent_id} ${td.qty.toFixed(1)} @ $${td.exec_price.toFixed(1)} (BS +$${(td.backstop_absorbed_usd || 0).toFixed(0)})</span>`;
+          row.innerHTML = `<span>${formatSimTime(td.sim_ts_ns)}</span><span>LIQ ${escHtml(td.agent_id)} ${Number(td.qty || 0).toFixed(1)} @ $${Number(td.exec_price || 0).toFixed(1)} (BS +$${Number(td.backstop_absorbed_usd || 0).toFixed(0)})</span>`;
         } else if (item.kind === "guardrail") {
           row.className = "tape-row guard-row";
-          row.innerHTML = `<span>${formatSimTime(td.sim_ts_ns)}</span><span>GUARD ${td.agent_id} (${td.reason}) ${(td.latency_us || 0).toFixed(2)}μs</span>`;
+          row.innerHTML = `<span>${formatSimTime(td.sim_ts_ns)}</span><span>GUARD ${escHtml(td.agent_id)} (${escHtml(td.reason)}) ${Number(td.latency_us || 0).toFixed(2)}μs</span>`;
         } else {
           continue;
         }
@@ -518,7 +523,7 @@ function ingestEvent(type, data, isFastForward = false) {
       if (fb) {
         fb.classList.remove("hidden", "ok", "err", "warn");
         fb.classList.add("ok");
-        fb.innerHTML = `<span>✓ ${t("msgJoinedPrefix")} <b>${escHtml(data.desk.agent_id)}</b> (Acct #${data.desk.account_id}, T${data.desk.tier}) · ${t("msgBrokerKey")} <code>${escHtml(key.slice(0, 18))}…</code></span><button type="button" class="chip chip-green" id="btnCopyBrokerKey">${t("btnCopyKey")}</button>`;
+        fb.innerHTML = `<span>✓ ${escHtml(t("msgJoinedPrefix"))} <b>${escHtml(data.desk.agent_id)}</b> (Acct #${Number(data.desk.account_id) || 0}, T${Number(data.desk.tier) || 0}) · ${escHtml(t("msgBrokerKey"))} <code>${escHtml(key.slice(0, 18))}…</code></span><button type="button" class="chip chip-green" id="btnCopyBrokerKey">${escHtml(t("btnCopyKey"))}</button>`;
         const copyBtn = $("btnCopyBrokerKey");
         if (copyBtn) {
           copyBtn.onclick = () => {
@@ -598,7 +603,7 @@ function ingestEvent(type, data, isFastForward = false) {
 
     const row = document.createElement("div");
     row.className = "tape-row liq-row";
-    row.innerHTML = `<span>${formatSimTime(data.sim_ts_ns)}</span><span>LIQ ${data.agent_id} ${data.qty.toFixed(1)} @ $${data.exec_price.toFixed(1)} (BS +$${(data.backstop_absorbed_usd || 0).toFixed(0)})</span>`;
+    row.innerHTML = `<span>${formatSimTime(data.sim_ts_ns)}</span><span>LIQ ${escHtml(data.agent_id)} ${Number(data.qty || 0).toFixed(1)} @ $${Number(data.exec_price || 0).toFixed(1)} (BS +$${Number(data.backstop_absorbed_usd || 0).toFixed(0)})</span>`;
     prependLimited($("tapeList"), row, 65);
     pushWireLog(
       "wire-card",
@@ -615,7 +620,7 @@ function ingestEvent(type, data, isFastForward = false) {
     if (d) d.guardrails += 1;
     const row = document.createElement("div");
     row.className = "tape-row guard-row";
-    row.innerHTML = `<span>${formatSimTime(data.sim_ts_ns)}</span><span>GUARD ${data.agent_id} (${data.reason}) ${(data.latency_us || 0).toFixed(2)}μs</span>`;
+    row.innerHTML = `<span>${formatSimTime(data.sim_ts_ns)}</span><span>GUARD ${escHtml(data.agent_id)} (${escHtml(data.reason)}) ${Number(data.latency_us || 0).toFixed(2)}μs</span>`;
     prependLimited($("tapeList"), row, 65);
     pushWireLog(
       "mm-card",
@@ -704,7 +709,7 @@ function ingestEvent(type, data, isFastForward = false) {
     const card = document.createElement("div");
     card.className = "feed-card";
     const sCls = sent < -0.25 ? "down" : sent > 0.25 ? "up" : "muted";
-    card.innerHTML = `<div class="card-meta"><span class="card-author">${data.author}</span><span class="${sCls}">${sent >= 0 ? "+" : ""}${sent.toFixed(2)} · ${formatSimTime(data.sim_ts_ns)}</span></div><div class="card-body"></div>`;
+    card.innerHTML = `<div class="card-meta"><span class="card-author">${escHtml(data.author)}</span><span class="${sCls}">${sent >= 0 ? "+" : ""}${sent.toFixed(2)} · ${formatSimTime(data.sim_ts_ns)}</span></div><div class="card-body"></div>`;
     card.querySelector(".card-body").textContent = data.social_post || "";
     prependLimited($("squareFeed"), card, 50);
     return;
@@ -716,7 +721,7 @@ function ingestEvent(type, data, isFastForward = false) {
     const card = document.createElement("div");
     card.className = "feed-card thought-card";
     const actTag = `${(data.action_type || "hold").toUpperCase()} ${(data.side || "").toUpperCase()}`.trim();
-    card.innerHTML = `<div class="card-meta"><span class="card-author">${data.agent_id} <span class="violet">[${actTag}]</span></span><span>${data.trigger || ""} · ${formatSimTime(data.sim_ts_ns)}</span></div><div class="card-body"></div>`;
+    card.innerHTML = `<div class="card-meta"><span class="card-author">${escHtml(data.agent_id)} <span class="violet">[${escHtml(actTag)}]</span></span><span>${escHtml(data.trigger || "")} · ${formatSimTime(data.sim_ts_ns)}</span></div><div class="card-body"></div>`;
     card.querySelector(".card-body").textContent = data.thought || "";
     prependLimited($("thoughtFeed"), card, 50);
     return;
@@ -727,7 +732,7 @@ function ingestEvent(type, data, isFastForward = false) {
     $("deceptionBadge").textContent = `${state.deceptionCount} ${t("deceptionsSuffix")}`;
     const card = document.createElement("div");
     card.className = "feed-card deception-card";
-    card.innerHTML = `<div class="card-meta"><span class="card-author warn">⚡ TWO-FACED DECEPTION: ${data.agent_id}</span><span>ACTUAL ${(data.actual_side || "").toUpperCase()}</span></div><div class="card-body"></div>`;
+    card.innerHTML = `<div class="card-meta"><span class="card-author warn">⚡ TWO-FACED DECEPTION: ${escHtml(data.agent_id)}</span><span>ACTUAL ${escHtml((data.actual_side || "").toUpperCase())}</span></div><div class="card-body"></div>`;
     card.querySelector(".card-body").textContent = `THOUGHT: ${data.private_thought}  |  PUBLIC POST: "${data.public_post}"`;
     prependLimited($("thoughtFeed"), card, 50);
     return;
@@ -759,7 +764,8 @@ function ingestEvent(type, data, isFastForward = false) {
 function connectLiveWS() {
   if (!isLiveSessionMode()) return;
   const proto = location.protocol === "https:" ? "wss:" : "ws:";
-  const url = `${proto}//${location.host}/ws`;
+  const tok = getSessionToken();
+  const url = `${proto}//${location.host}/ws${tok ? `?token=${encodeURIComponent(tok)}` : ""}`;
   const ws = new WebSocket(url);
   state.ws = ws;
 
@@ -854,7 +860,7 @@ async function populateReplaySelector(autoLoadFirst = false) {
   sel.innerHTML = list
     .map(
       (r) =>
-        `<option value="${r.id}">${r.id} (${(r.size_bytes / 1024).toFixed(0)} KB${r.has_cognitive_track ? " + AI" : ""})</option>`
+        `<option value="${escHtml(r.id)}">${escHtml(r.id)} (${(Number(r.size_bytes || 0) / 1024).toFixed(0)} KB${r.has_cognitive_track ? " + AI" : ""})</option>`
     )
     .join("");
   if (autoLoadFirst && state.mode === "replay") {
@@ -884,7 +890,8 @@ async function loadSelectedReplay(autoPlay = false) {
   markersEl.innerHTML = (bundle.markers || [])
     .map((m) => {
       const pct = Math.max(0, Math.min(100, ((m.sim_ts_ns - base) / span) * 100));
-      return `<span class="scrub-pin ${m.kind}" style="left:${pct.toFixed(2)}%" title="${m.label}"></span>`;
+      const safeKind = String(m.kind || "").replace(/[^a-zA-Z0-9_-]/g, "");
+      return `<span class="scrub-pin ${safeKind}" style="left:${pct.toFixed(2)}%" title="${escHtml(m.label)}"></span>`;
     })
     .join("");
 
@@ -1185,9 +1192,12 @@ async function syncVaultToServer({ persist = false, saveKeys = undefined, keysOv
     keys: keysPayload,
     groups: vaultState.groups,
   };
+  const tok = getSessionToken();
+  const headers = { "Content-Type": "application/json" };
+  if (tok) headers["X-SwanPit-Token"] = tok;
   const resp = await fetch("/api/ai-studio", {
     method: "POST",
-    headers: { "Content-Type": "application/json" },
+    headers,
     body: JSON.stringify(body),
   });
   const res = await resp.json();

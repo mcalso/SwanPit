@@ -321,7 +321,11 @@ def build_custom_persona(
 
     bio = (personality_bio or "").strip() or STYLE_DEFAULT_BIOS[clean_style]
     # Keep Truman Layer-1 clean even if a user accidentally types meta words in their custom bio
-    bio = bio.replace("simulation", "market").replace("Truman", "floor").replace("black swan", "tail event")
+    bio = EpistemicAuditor.sanitize(
+        bio.replace("Truman", "floor").replace("black swan", "tail event")
+    )
+    safe_agent_id = EpistemicAuditor.sanitize(agent_id) or "Custom-Trader"
+    agent_id = safe_agent_id
     has_cjk = any("\u4e00" <= ch <= "\u9fff" for ch in (agent_id + bio))
     use_zh = (lang == "zh") or (lang == "auto" and has_cjk)
     lang_rule = (
@@ -435,9 +439,9 @@ def build_agent_user_prompt(
     if public_square_posts:
         lines.append("TRADING_FLOOR_CHAT:")
         for post in public_square_posts[-6:]:
-            # Hard guard: ensure only public fields are read
-            author = str(post.get("author", "Trader"))
-            text = str(post.get("social_post", ""))
+            # Hard guard: ensure only public fields are read & sanitized against epistemic DoS
+            author = EpistemicAuditor.sanitize(str(post.get("author", "Trader"))) or "Trader"
+            text = EpistemicAuditor.sanitize(str(post.get("social_post", "")))
             if text:
                 lines.append(f"  [{author}]: {text}")
     else:
@@ -512,8 +516,8 @@ def build_agent_user_prompt_from_snapshot(
         lines.append("TRADING_FLOOR_CHAT:")
         for post in posts[-6:]:
             if isinstance(post, dict):
-                author = str(post.get("author", "Trader"))
-                text = str(post.get("social_post", ""))
+                author = EpistemicAuditor.sanitize(str(post.get("author", "Trader"))) or "Trader"
+                text = EpistemicAuditor.sanitize(str(post.get("social_post", "")))
                 if text:
                     lines.append(f"  [{author}]: {text}")
     else:

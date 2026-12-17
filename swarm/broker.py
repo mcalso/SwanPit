@@ -21,6 +21,7 @@ import secrets
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Optional
 
+from .isolation import EpistemicAuditor
 from .client.wire import (
     AccountRoleFlags,
     MMRegimeMode,
@@ -583,7 +584,7 @@ class AgentBrokerGateway:
         """POST /v1/square — publishes a public Market Square message signed as `cred.agent_id`."""
         cred = self.authenticate(api_key)
         self._check_not_eliminated(cred)
-        msg = str(text or "").strip()[:280]
+        msg = EpistemicAuditor.sanitize(str(text or "").strip()[:280])
         if not msg:
             raise BrokerError(400, "text is required")
         sent = max(-1.0, min(1.0, float(sentiment)))

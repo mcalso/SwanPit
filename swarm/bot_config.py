@@ -9,15 +9,39 @@ from typing import Any
 
 _ENV_RE = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}")
 
+_ALLOWED_ENV_PREFIXES: tuple[str, ...] = (
+    "DEEPSEEK_",
+    "OPENAI_",
+    "GEMINI_",
+    "GOOGLE_API_KEY",
+    "ANTHROPIC_",
+    "CLAUDE_",
+    "OLLAMA_",
+    "SWANPIT_",
+)
 
-def _expand_env(val: Any) -> str:
+
+def _is_allowed_env_var(name: str) -> bool:
+    upper = name.upper()
+    return any(upper == p or upper.startswith(p) for p in _ALLOWED_ENV_PREFIXES)
+
+
+def _expand_env(val: Any, *, allow_env: bool = True) -> str:
     s = str(val or "").strip()
-    if not s:
-        return ""
-    return _ENV_RE.sub(lambda m: os.environ.get(m.group(1), ""), s).strip()
+    if not s or not allow_env:
+        return s
+    return _ENV_RE.sub(
+        lambda m: os.environ.get(m.group(1), "") if _is_allowed_env_var(m.group(1)) else "",
+        s,
+    ).strip()
 
 
-def parse_bots_payload(raw: Any, *, override_api_key: str = "") -> list[dict[str, Any]]:
+def parse_bots_payload(
+    raw: Any,
+    *,
+    override_api_key: str = "",
+    allow_env_expansion: bool = True,
+) -> list[dict[str, Any]]:
     """Parses either `{"defaults": {...}, "bots": [...]}` or a plain list `[...]` into normalized bot specs."""
     defaults: dict[str, Any] = {}
     if isinstance(raw, dict):
@@ -42,7 +66,7 @@ def parse_bots_payload(raw: Any, *, override_api_key: str = "") -> list[dict[str
         if merged.get("enabled", True) is False:
             continue
 
-        api_key = _expand_env(merged.get("api_key", ""))
+        api_key = _expand_env(merged.get("api_key", ""), allow_env=allow_env_expansion)
         if not api_key and override_api_key:
             api_key = override_api_key.strip()
 
@@ -57,7 +81,7 @@ def parse_bots_payload(raw: Any, *, override_api_key: str = "") -> list[dict[str
                 "model_provider": str(merged.get("model_provider", "demo")).strip().lower(),
                 "model_name": str(merged.get("model_name", "")).strip(),
                 "api_key": api_key,
-                "base_url": _expand_env(merged.get("base_url", "")),
+                "base_url": _expand_env(merged.get("base_url", ""), allow_env=allow_env_expansion),
                 "allow_square_posts": bool(merged.get("allow_square_posts", True)),
                 "budget_rmb": float(merged.get("budget_rmb", 20.0)),
                 "lang": str(merged.get("lang", "auto")).strip().lower(),
