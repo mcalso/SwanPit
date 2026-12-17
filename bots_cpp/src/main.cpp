@@ -7,6 +7,7 @@
 #include <csignal>
 #include <cstring>
 #include <iostream>
+#include <random>
 #include <string>
 #include <thread>
 
@@ -39,6 +40,7 @@ int main(int argc, char** argv) {
   std::string uds_path = "/tmp/swanpit/exchange.sock";
   std::string shm_name = "/swanpit_md_ring";
   bool busy_spin = false;
+  bool has_explicit_seed = false;
   uint64_t seed = 0x5357414E424F5453ULL;
 
   for (int i = 1; i < argc; ++i) {
@@ -53,10 +55,17 @@ int main(int argc, char** argv) {
       busy_spin = true;
     } else if (arg == "--seed" && i + 1 < argc) {
       seed = static_cast<uint64_t>(std::strtoull(argv[++i], nullptr, 10));
+      has_explicit_seed = true;
     } else if (arg == "--help" || arg == "-h") {
       print_usage(argv[0]);
       return 0;
     }
+  }
+  if (!has_explicit_seed) {
+    std::random_device rd;
+    const uint64_t t_ns = static_cast<uint64_t>(
+        std::chrono::high_resolution_clock::now().time_since_epoch().count());
+    seed = (static_cast<uint64_t>(rd()) << 32U) ^ static_cast<uint64_t>(rd()) ^ t_ns;
   }
 
   std::signal(SIGINT, on_signal);
@@ -122,17 +131,23 @@ int main(int argc, char** argv) {
 
   HawkesConfig hk_cfg{};
   hk_cfg.account_id = 20;
-  hk_cfg.min_order_qty = 3'500;          // 3.5 lots retail baseline
-  hk_cfg.max_order_qty = 36'000;         // 36 lots heavy-tailed bursts (~1 touch level)
+  hk_cfg.base_rate_hz = 5.5;
+  hk_cfg.excitation_alpha = 1.6;         // Sub-critical branching (1.6 / 4.5 < 0.4) -> organic bursts, no self-blowup
+  hk_cfg.decay_beta = 4.5;
+  hk_cfg.min_order_qty = 2'000;          // 2.0 lots calm retail baseline
+  hk_cfg.max_order_qty = 18'000;         // 18.0 lots burst (~half of MM1 touch level -> smooth two-way tape)
   hk_cfg.rng_seed = seed;
   HawkesFlowBot hawkes(hk_cfg);
 
   MeanReversionConfig mr_cfg{};
-  mr_cfg.order_qty = 8'000;              // 8 lots gentle calm-regime fade
+  mr_cfg.deviation_trigger_bps = 12.0;   // Gently anchors calm-market noise around fair value
+  mr_cfg.max_toxicity_ofi = 0.65;        // Steps aside immediately during genuine black-swan crashes
+  mr_cfg.order_qty = 12'000;             // 12 lots calm-regime fade
   MeanReversionBot mean_rev(mr_cfg);
 
   MomentumConfig mom_cfg{};
-  mom_cfg.order_qty = 20'000;            // 20 lots breakout chaser
+  mom_cfg.breakout_bps = 65.0;           // Only chases genuine breakouts/shocks, not calm ripples
+  mom_cfg.order_qty = 16'000;            // 16 lots breakout chaser
   MomentumChaserBot momentum(mom_cfg);
 
   auto send_bc = [&](const BatchCancelReq& r) { client.send_pod(MsgType::BatchCancelReq, r); };
@@ -166,7 +181,10 @@ int main(int argc, char** argv) {
             std::memcpy(&te, ev.payload, sizeof(te));
             mm1.on_trade(te);
             mm2.on_trade(te);
-            hawkes.on_external_trade(te.sim_ts_ns);
+            // Only excite Hawkes on truly EXTERNAL aggressor trades (avoid double-counting own fills!)
+            if (te.taker_acct != hk_cfg.account_id) {
+              hawkes.on_external_trade(te.sim_ts_ns);
+            }
           }
           break;
         case MsgType::AccountStateEvent:

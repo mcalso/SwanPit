@@ -391,7 +391,7 @@ class SwarmScheduler:
                 continue
 
             move_pct = abs(snap.mark_price - st.last_mark_at_wakeup) / float(st.last_mark_at_wakeup)
-            if move_pct >= 0.005:  # >= 0.5% price move
+            if move_pct >= 0.0085:  # >= 0.85% meaningful price move (avoids calm noise hyperventilation)
                 to_wake.append(p.agent_id)
                 reason_map[p.agent_id] = f"PRICE_MOVE_PCT:{move_pct * 100:.2f}%"
                 continue

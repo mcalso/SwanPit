@@ -132,11 +132,13 @@ public:
     // Assess real-time toxicity from OFI and realized volatility
     const int32_t ofi = snap.ofi_ppm;
     const double vol_bps = std::sqrt(ewma_var_bps2_);
-    const int32_t pull_thresh = std::max<int32_t>(cfg_.toxicity_threshold_ppm, 820'000);
-    const bool extreme_sell_dump = (ofi <= -pull_thresh);
-    const bool moderate_toxic_flow = (std::abs(ofi) >= cfg_.toxicity_threshold_ppm);
+    const int32_t pull_thresh = std::max<int32_t>(cfg_.toxicity_threshold_ppm, 850'000);
     const bool extreme_vol = (vol_bps >= cfg_.vol_pull_threshold_bps);
     const bool elevated_vol = (vol_bps >= cfg_.vol_widen_threshold_bps);
+    // Require BOTH extreme sell toxicity AND realized volatility jump before auto-pulling all bids
+    // (prevents a calm-market 1s noise burst from creating an asymmetric downward bid vacuum!)
+    const bool extreme_sell_dump = (ofi <= -pull_thresh) && elevated_vol;
+    const bool moderate_toxic_flow = (std::abs(ofi) >= cfg_.toxicity_threshold_ppm);
 
     // Determine effective regime combining AI control plane + microsecond C++ reflex
     MMRegimeMode effective = cfg_.regime_mode;

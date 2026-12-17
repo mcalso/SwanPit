@@ -92,16 +92,16 @@ public:
     // Self-excite on own arrival
     excitation_r_ = std::min(25.0, excitation_r_ + 1.0);
 
-    // Realistic signed order-flow persistence (Lillo-Farmer child-order splitting):
-    // Short-lived micro-waves drift organically instead of alternating 50/50 bid-ask ping-pong.
-    if (rng_.uniform01() < std::min(0.35, dt_sec * 0.45)) {
-      micro_wave_ = (rng_.uniform01() * 2.0 - 1.0) * 0.24; // subtle +-24% temporary order-flow wave
+    // Mean-reverting Ornstein-Uhlenbeck micro-wave (short-lived symmetric ripples, never 20s one-way dumps)
+    micro_wave_ *= std::exp(-0.65 * dt_sec);
+    if (rng_.uniform01() < std::min(0.40, dt_sec * 1.2)) {
+      micro_wave_ = std::clamp(micro_wave_ + (rng_.uniform01() * 2.0 - 1.0) * 0.14, -0.14, 0.14);
     }
 
     // Sentiment skews buy probability from 0.50 (neutral) to 0.15 (-1.0) or 0.85 (+1.0)
     const double base_buy_prob = std::clamp(0.50 + 0.35 * sentiment_, 0.15, 0.85);
     const double eff_buy_prob =
-        (std::abs(sentiment_) > 0.4) ? base_buy_prob : std::clamp(base_buy_prob + micro_wave_, 0.20, 0.80);
+        (std::abs(sentiment_) > 0.35) ? base_buy_prob : std::clamp(base_buy_prob + micro_wave_, 0.32, 0.68);
     const Side side = (rng_.uniform01() < eff_buy_prob) ? Side::Buy : Side::Sell;
 
     // Power-law / heavy-tailed order sizing (mostly small retail, occasional medium burst)

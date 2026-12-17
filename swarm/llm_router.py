@@ -158,8 +158,15 @@ class DemoCognitiveEngine:
         wire_section = self._extract_section(user_prompt, "WIRE_FEED:", "TRADING_FLOOR_CHAT:")
         chat_section = self._extract_section(user_prompt, "TRADING_FLOOR_CHAT:", None)
 
+        # Never let an agent scare/hype itself by re-reading its OWN past public posts!
+        own_prefix = f"[{persona.agent_id}]:"
+        peer_chat_lines = [
+            ln for ln in chat_section.splitlines() if own_prefix not in ln
+        ]
+        peer_chat_section = "\n".join(peer_chat_lines)
+
         wire_bias = self._score_text(wire_section)
-        chat_bias = self._score_text(chat_section)
+        chat_bias = self._score_text(peer_chat_section)
 
         # Tier 3 never sees wire_section (enforced by prompt builder & respected here)
         if persona.tier == 3:
@@ -208,8 +215,8 @@ class DemoCognitiveEngine:
 
         # 1. MM-Chief: Controls C++ MarketMakerBot regime via UpdateMMParamsReq
         if aid == "MM-Chief":
-            if wire_bias <= -0.6 or ofi <= -0.78 or liqs >= 2:
-                mode = "PULL_ALL_BIDS" if (wire_bias <= -0.8 or ofi <= -0.82) else "DEFENSIVE_WIDEN"
+            if wire_bias <= -0.6 or (ofi <= -0.85 and evap >= 40.0) or liqs >= 2:
+                mode = "PULL_ALL_BIDS" if (wire_bias <= -0.8 or (ofi <= -0.88 and evap >= 50.0)) else "DEFENSIVE_WIDEN"
                 return {
                     "thought": (
                         f"Severe negative shock/toxicity detected (wire={wire_bias:+.2f}, OFI={ofi:+.2f}, "
@@ -515,9 +522,9 @@ class DemoCognitiveEngine:
 
         # 5. Panic-KOL: Tier 2 megaphone — reacts symmetrically to real shocks/cascades, NOT calm noise
         if aid == "Panic-KOL":
-            if wire_bias <= -0.5 or ofi <= -0.72 or liqs >= 1 or (evap >= 55.0 and ofi <= -0.25):
+            if wire_bias <= -0.5 or liqs >= 1 or (ofi <= -0.82 and evap >= 45.0):
                 return {
-                    "thought": "电报确认突发利空且盘口点差扩大，立刻市价避险并在广场发出紧急预警！",
+                    "thought": "电报确认突发利空或盘口深度剧烈蒸发，立刻市价避险并在广场发出紧急预警！",
                     "social_post": (
                         f"紧急预警！！突发暴雷风险，盘口深度蒸发 {evap:.0f}%、点差飙到 {spread_bps:.0f}bps，"
                         "高杠杆立刻减仓避险，强平连环雷要炸了！"
@@ -535,7 +542,7 @@ class DemoCognitiveEngine:
                         "exit_ratio": 1.0,
                     },
                 }
-            if wire_bias >= 0.5 or ofi >= 0.72:
+            if wire_bias >= 0.5 or (ofi >= 0.82 and evap >= 45.0):
                 return {
                     "thought": "强势利好突破，广场喊单顺势做多。",
                     "social_post": "突破信号确认！买盘疯狂扫货，空头马上被连环爆仓！",
@@ -572,13 +579,13 @@ class DemoCognitiveEngine:
                 "action": {"type": "hold", "side": "buy", "size_pct": 0.0, "price_offset_bps": 0},
             }
 
-        # 6. Degen-15x: Tier 3 (NO direct wire!) reacts strictly to fresh Square chat + book tape!
+        # 6. Degen-15x: Tier 3 (NO direct wire!) reacts strictly to fresh peer Square chat + book tape!
         if aid == "Degen-15x":
-            if (chat_bias <= -0.40 or ofi <= -0.65 or liqs >= 1 or "DRAWDOWN" in trigger_line) and pos > -90.0:
+            if (chat_bias <= -0.45 or (ofi <= -0.82 and evap >= 40.0) or liqs >= 1 or "DRAWDOWN" in trigger_line) and pos > -90.0:
                 return {
                     "thought": "广场都在喊暴雷且盘口买单瞬间没了，15x 杠杆扛不住了，立刻市价割肉反手！",
-                    "social_post": "完了，买盘全空了！止损砸盘先保命！",
-                    "sentiment": -0.85,
+                    "social_post": "完了，买盘全空了！止损砸盘先保命！" if pos > -30.0 else "",
+                    "sentiment": -0.85 if pos > -30.0 else -0.20,
                     "action": {
                         "type": "market",
                         "side": "sell",
@@ -592,7 +599,7 @@ class DemoCognitiveEngine:
                         "exit_ratio": 1.0,
                     },
                 }
-            if (chat_bias >= 0.35 or ofi >= 0.65) and pos < 90.0:
+            if (chat_bias >= 0.45 or (ofi >= 0.82 and evap >= 40.0)) and pos < 90.0:
                 return {
                     "thought": "广场大佬说底部承接很强、大资金在扫货，15x 杠杆冲进去吃主升浪！",
                     "social_post": "跟着大佬冲了，15x 多单干进去！",

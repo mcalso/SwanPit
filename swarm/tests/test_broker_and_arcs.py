@@ -483,6 +483,43 @@ class TestBrokerAndConcurrentArcs(unittest.TestCase):
         )
         self.assertEqual(chk.returncode, 0, "config/local/ai_studio_vault.json MUST be git-ignored!")
 
+    def test_03_demo_engine_ignores_own_past_posts_no_self_panic_loop(self) -> None:
+        from swarm.personas.catalog import build_agent_user_prompt, get_persona_by_id
+
+        engine = DemoCognitiveEngine()
+        degen = get_persona_by_id("Degen-15x")
+        kol = get_persona_by_id("Panic-KOL")
+        assert degen is not None and kol is not None
+
+        # Own stale panic post in TRADING_FLOOR_CHAT must NOT scare Degen-15x into selling again!
+        prompt_own = build_agent_user_prompt(
+            persona=degen,
+            trigger_reason="PRICE_MOVE_PCT:0.90%",
+            book=None,
+            account_state=None,
+            visible_wires=[],
+            public_square_posts=[
+                {"author": "Degen-15x", "social_post": "完了，买盘全空了！止损砸盘先保命！暴雷崩盘！"}
+            ],
+        )
+        dec_own = json.loads(engine.infer(degen, prompt_own))
+        self.assertEqual(dec_own["action"]["type"], "hold")
+
+        # Peer panic post (from Panic-KOL) SHOULD still trigger authentic contagion!
+        prompt_peer = build_agent_user_prompt(
+            persona=degen,
+            trigger_reason="SOCIAL_SPIKE:Panic-KOL",
+            book=None,
+            account_state=None,
+            visible_wires=[],
+            public_square_posts=[
+                {"author": "Panic-KOL", "social_post": "紧急预警！！突发暴雷风险，强平连环雷要炸了！"}
+            ],
+        )
+        dec_peer = json.loads(engine.infer(degen, prompt_peer))
+        self.assertEqual(dec_peer["action"]["type"], "market")
+        self.assertEqual(dec_peer["action"]["side"], "sell")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
