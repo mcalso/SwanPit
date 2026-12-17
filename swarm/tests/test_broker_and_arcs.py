@@ -602,6 +602,26 @@ class TestBrokerAndConcurrentArcs(unittest.TestCase):
                     self.assertGreater(cur_st["bar_idx"], cur_st["key_indices"]["peak_start"])
                     self.assertGreater(runtime._total_trades, 0)
 
+                    # Pausing Historical Arena MUST freeze BOTH timeline AND C++ order matching (0 trades)!
+                    p_ack = await runtime.handle_god_command(
+                        {"cmd": "historical_control", "action": "pause"}
+                    )
+                    self.assertTrue(p_ack["data"]["paused"])
+                    await asyncio.sleep(0.20)  # allow in-flight orders to drain
+                    trades_at_pause = runtime._total_trades
+                    bar_at_pause = runtime.historical.bar_idx
+                    await asyncio.sleep(0.75)
+                    self.assertEqual(runtime._total_trades, trades_at_pause, "Orders must freeze when paused!")
+                    self.assertEqual(runtime.historical.bar_idx, bar_at_pause)
+
+                    # Resume immediately restores matching!
+                    r_ack = await runtime.handle_god_command(
+                        {"cmd": "historical_control", "action": "resume"}
+                    )
+                    self.assertFalse(r_ack["data"]["paused"])
+                    await asyncio.sleep(0.8)
+                    self.assertGreater(runtime._total_trades, trades_at_pause)
+
                     # Autopsy MUST reveal real historical event title & Scheme B basis metrics!
                     autopsy = await runtime.handle_god_command({"cmd": "get_autopsy"})
                     md = autopsy["data"]["markdown"]

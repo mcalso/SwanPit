@@ -158,6 +158,7 @@ int main(int argc, char** argv) {
 
   EgressEvent ev{};
   uint64_t snapshots_seen = 0;
+  bool engine_paused = false;
   while (!g_stop.load(std::memory_order_acquire)) {
     bool did_work = false;
     while (client.poll_event(ev)) {
@@ -168,11 +169,20 @@ int main(int argc, char** argv) {
             BookL2Snapshot snap{};
             std::memcpy(&snap, ev.payload, sizeof(snap));
             ++snapshots_seen;
-            mm1.on_book_snapshot(snap, send_bc, send_ord);
-            mm2.on_book_snapshot(snap, send_bc, send_ord);
-            hawkes.step(snap.sim_ts_ns, snap, send_ord);
-            mean_rev.step(snap.sim_ts_ns, snap, send_ord);
-            momentum.step(snap.sim_ts_ns, snap, send_ord);
+            if (!engine_paused) {
+              mm1.on_book_snapshot(snap, send_bc, send_ord);
+              mm2.on_book_snapshot(snap, send_bc, send_ord);
+              hawkes.step(snap.sim_ts_ns, snap, send_ord);
+              mean_rev.step(snap.sim_ts_ns, snap, send_ord);
+              momentum.step(snap.sim_ts_ns, snap, send_ord);
+            }
+          }
+          break;
+        case MsgType::ClockStateEvent:
+          if (ev.payload_len == sizeof(ClockStateEvent)) {
+            ClockStateEvent cs{};
+            std::memcpy(&cs, ev.payload, sizeof(cs));
+            engine_paused = (cs.is_paused != 0);
           }
           break;
         case MsgType::TradeEvent:

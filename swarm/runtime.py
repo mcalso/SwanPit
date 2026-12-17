@@ -171,9 +171,11 @@ class SwarmRuntime:
         self.historical = HistoricalScenarioRunner(
             client=self.client,
             get_local_perp_price=lambda: self._last_mark_usd,
+            get_clock_mode=lambda: self.scheduler.clock_mode,
             on_state_broadcast=self._broadcast_historical_state,
             on_wire_inject=self._inject_historical_wire,
             on_mode_change=self._on_historical_mode_change,
+            on_pause_change=self._on_pause_change,
         )
         self.ws_server = SwanPitWSServer(
             host=ws_host,
@@ -728,8 +730,10 @@ class SwarmRuntime:
         if action == "clock_control":
             sub = str(cmd.get("action", "resume")).lower()
             if sub == "pause":
+                self.scheduler.is_paused = True
                 await self.client.clock_control(ClockCommand.Pause, self.scheduler.clock_mode)
             elif sub == "resume":
+                self.scheduler.is_paused = False
                 await self.client.clock_control(ClockCommand.Resume, self.scheduler.clock_mode)
             elif sub == "speed":
                 sp = max(0.1, min(20.0, float(cmd.get("speed", 1.0))))
@@ -873,6 +877,9 @@ class SwarmRuntime:
         # Sparse AI wakeups in Historical Arena save LLM API spend over 9-day event spans
         self.scheduler.price_move_threshold = 0.015 if active else 0.0085
         self.scheduler.suppress_ambient_noise = active
+
+    def _on_pause_change(self, paused: bool) -> None:
+        self.scheduler.is_paused = paused
 
     def _get_ongoing_crisis_bulletins(self) -> list[WireBulletin]:
         """Provides anonymized reminders of still-unresolved crises when multiple crises overlap."""

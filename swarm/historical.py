@@ -21,7 +21,7 @@ import os
 from typing import Any, Awaitable, Callable, Optional
 
 from .client.ipc_client import AsyncExchangeClient
-from .client.wire import PRICE_SCALE, RATE_SCALE
+from .client.wire import ClockCommand, ClockMode, PRICE_SCALE, RATE_SCALE
 
 _REPO_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 DEFAULT_SCENARIOS_DIR = os.path.join(_REPO_ROOT, "scenarios")
@@ -103,16 +103,20 @@ class HistoricalScenarioRunner:
         *,
         scenarios_dir: str = DEFAULT_SCENARIOS_DIR,
         get_local_perp_price: Optional[Callable[[], float]] = None,
+        get_clock_mode: Optional[Callable[[], ClockMode]] = None,
         on_state_broadcast: Optional[Callable[[dict[str, Any]], Awaitable[None]]] = None,
         on_wire_inject: Optional[Callable[[str], Awaitable[None]]] = None,
         on_mode_change: Optional[Callable[[bool], None]] = None,
+        on_pause_change: Optional[Callable[[bool], None]] = None,
     ) -> None:
         self.client = client
         self.scenarios_dir = scenarios_dir
         self._get_local_perp_price = get_local_perp_price
+        self._get_clock_mode = get_clock_mode
         self._on_state_broadcast = on_state_broadcast
         self._on_wire_inject = on_wire_inject
         self._on_mode_change = on_mode_change
+        self._on_pause_change = on_pause_change
 
         self.active: bool = False
         self.bundle: Optional[dict[str, Any]] = None
@@ -271,6 +275,7 @@ class HistoricalScenarioRunner:
         self.spot_index_usd = float(bars[self.bar_idx][1])
         if self._on_mode_change:
             self._on_mode_change(True)
+        await self._set_exchange_paused(False)
 
         await self._push_index_tick(self.spot_index_usd, vol_bps=8)
         self._task = asyncio.create_task(self._driver_loop())
@@ -282,6 +287,7 @@ class HistoricalScenarioRunner:
     async def stop(self) -> dict[str, Any]:
         await self._cancel_task()
         was_active = self.active
+        was_paused = self.paused
         self.active = False
         self.paused = False
         self.forked = False
@@ -289,6 +295,8 @@ class HistoricalScenarioRunner:
         self.bundle = None
         if self._on_mode_change:
             self._on_mode_change(False)
+        if was_paused:
+            await self._set_exchange_paused(False)
         if was_active and self.client.is_connected:
             try:
                 await self.client.set_external_index(0, 0, 0, 0)
@@ -299,6 +307,19 @@ class HistoricalScenarioRunner:
             await self._on_state_broadcast(state)
         return state
 
+    async def _set_exchange_paused(self, paused: bool) -> None:
+        if self._on_pause_change:
+            self._on_pause_change(paused)
+        if self.client.is_connected:
+            cmode = self._get_clock_mode() if self._get_clock_mode else ClockMode.RealtimeTheatre
+            try:
+                await self.client.clock_control(
+                    ClockCommand.Pause if paused else ClockCommand.Resume,
+                    cmode,
+                )
+            except OSError:
+                pass
+
     async def control(self, action: str, value: Any = None) -> dict[str, Any]:
         act = str(action or "").strip().lower()
         if act == "stop":
@@ -308,8 +329,10 @@ class HistoricalScenarioRunner:
 
         if act == "pause":
             self.paused = True
+            await self._set_exchange_paused(True)
         elif act == "resume":
             self.paused = False
+            await self._set_exchange_paused(False)
         elif act == "speed":
             self.speed = max(0.5, min(12.0, float(value or 2.5)))
         elif act == "auto_slowmo":

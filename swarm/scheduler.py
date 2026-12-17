@@ -100,6 +100,7 @@ class SwarmScheduler:
         self.manual_mm_override_until_ns: int = 0
         self.price_move_threshold: float = 0.0085
         self.suppress_ambient_noise: bool = False
+        self.is_paused: bool = False
         self.ongoing_crises_provider: Optional[Callable[[], list[WireBulletin]]] = None
 
         # Hard Per-Account API_KEY Broker Gateway + thin per-agent scaffolds
@@ -431,6 +432,8 @@ class SwarmScheduler:
     async def _wake_batch(
         self, agent_ids: list[str], trigger_reason: str, bypass_cooldown: bool = False
     ) -> None:
+        if self.is_paused:
+            return
         eligible: list[PersonaSpec] = []
         for aid in agent_ids:
             st = self.agents.get(aid)
