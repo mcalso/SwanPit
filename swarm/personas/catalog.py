@@ -35,6 +35,10 @@ class PersonaSpec:
     system_prompt: str
     model_provider: str = "demo"
     model_name: str = "demo-v1"
+    api_key: str = ""             # Optional per-desk external LLM API key (in-memory only, never broadcast!)
+    base_url: str = ""            # Optional custom OpenAI-compatible or Ollama base URL
+    strategy_style: str = "balanced"  # balanced | momentum | contrarian | predator | cautious
+    is_custom: bool = False
 
 
 _COMMON_JSON_RULES = (
@@ -247,6 +251,105 @@ def get_persona_by_account(
         if p.account_id == account_id:
             return p
     return None
+
+
+STYLE_DEFAULT_BIOS: dict[str, str] = {
+    "balanced": (
+        "You are a disciplined swing perpetual trader balancing directional momentum with strict stop-loss risk control. "
+        "Scale into confirmed order-flow moves, arm tight exchange guardrails, and take partial profits when volatility cools."
+    ),
+    "momentum": (
+        "You are an aggressive trend-following momentum trader who rides strong order-flow breakouts and breaking catalysts, "
+        "sharing bold market calls on the trading floor while relying on fast exchange stop-losses."
+    ),
+    "contrarian": (
+        "You are a patient contrarian liquidity provider and dip-buyer who waits for panic selloffs or euphoric squeezes "
+        "to scale in against the crowd with limit orders and capture mean-reversion."
+    ),
+    "predator": (
+        "You are an opportunistic whale hunter targeting overcrowded leveraged positions and thin order-book pockets "
+        "with sharp tactical entries and disciplined profit-taking."
+    ),
+    "cautious": (
+        "You are a capital-preservation risk manager prioritizing low drawdown, modest position sizing, tight stop-loss "
+        "guardrails, and selective high-conviction entries only."
+    ),
+}
+
+
+def build_custom_persona(
+    *,
+    agent_id: str,
+    account_id: int,
+    tier: int = 2,
+    initial_balance_usd: int = 500_000,
+    max_leverage: int = 5,
+    strategy_style: str = "balanced",
+    personality_bio: str = "",
+    model_provider: str = "demo",
+    model_name: str = "",
+    api_key: str = "",
+    base_url: str = "",
+    allow_square_posts: bool = True,
+) -> PersonaSpec:
+    """Constructs a validated live PersonaSpec for an online user-created AI trader."""
+    clean_style = strategy_style if strategy_style in STYLE_DEFAULT_BIOS else "balanced"
+    eff_tier = 3 if tier >= 3 else (2 if tier == 2 else 1)
+    wire_delay = -1 if eff_tier == 3 else (1500 if eff_tier == 2 else 200)
+    virtual_delay = 900 if eff_tier == 3 else (550 if eff_tier == 2 else 200)
+    eff_lev = max(1, min(15, int(max_leverage)))
+    eff_bal = max(10_000, min(5_000_000, int(initial_balance_usd)))
+    mmr_ppm = 50_000 if eff_lev >= 10 else 10_000
+
+    default_models = {
+        "demo": "demo-v1",
+        "deepseek": "deepseek-chat",
+        "openai": "gpt-4o-mini",
+        "gemini": "gemini-2.5-flash",
+        "claude": "claude-3-5-haiku-latest",
+        "ollama": "qwen2.5:7b",
+    }
+    prov = model_provider.strip().lower() if model_provider else "demo"
+    if prov not in default_models:
+        prov = "demo"
+    mname = (model_name or "").strip() or default_models[prov]
+
+    bio = (personality_bio or "").strip() or STYLE_DEFAULT_BIOS[clean_style]
+    # Keep Truman Layer-1 clean even if a user accidentally types meta words in their custom bio
+    bio = bio.replace("simulation", "market").replace("Truman", "floor").replace("black swan", "tail event")
+    tier_note = (
+        "You have NO institutional news wire; rely strictly on public floor chat and order book flow."
+        if eff_tier == 3
+        else (
+            "You receive delayed market news wires plus public floor chat and order book flow."
+            if eff_tier == 2
+            else "You receive real-time institutional news wires plus order book flow."
+        )
+    )
+    sys_prompt = f"You are {agent_id}, a live perpetual futures trader. {bio} {tier_note} {_COMMON_JSON_RULES}"
+
+    return PersonaSpec(
+        agent_id=agent_id,
+        account_id=account_id,
+        role_title=f"Custom Trader ({clean_style.title()})",
+        tier=eff_tier,
+        wire_delay_ms=wire_delay,
+        virtual_delay_ms=virtual_delay,
+        initial_balance_usd=eff_bal,
+        max_leverage=eff_lev,
+        mmr_ppm=mmr_ppm,
+        cooldown_s=3.5,
+        social_weight=0.55 if allow_square_posts else 0.0,
+        can_control_mm=False,
+        role_flags=int(AccountRoleFlags.CognitiveAgent),
+        system_prompt=sys_prompt,
+        model_provider=prov,
+        model_name=mname,
+        api_key=(api_key or "").strip(),
+        base_url=(base_url or "").strip(),
+        strategy_style=clean_style,
+        is_custom=True,
+    )
 
 
 def build_agent_user_prompt(

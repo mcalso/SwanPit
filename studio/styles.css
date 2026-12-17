@@ -645,7 +645,9 @@ html, body {
 
 /* ---------- RIGHT: LEADERBOARD & TRUMAN FEED ---------- */
 .panel-leaderboard { flex: 0 0 198px; }
+.lb-scroll { flex: 1; overflow-y: auto; min-height: 0; }
 .panel-truman { flex: 1; }
+.custom-dot { color: var(--cyan); margin-right: 3px; font-size: 9px; }
 
 .lb-table {
   width: 100%;
@@ -819,6 +821,110 @@ html, body {
   line-height: 1.55;
   font-size: 11.5px;
   color: var(--text);
+}
+
+/* Add Live AI Trader Modal */
+.modal-trader {
+  width: min(680px, 94vw);
+}
+.modal-hdr-cyan {
+  color: var(--cyan);
+}
+.trader-form {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 12px 15px 14px;
+  overflow-y: auto;
+}
+.trader-presets {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+.form-grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 8px 10px;
+}
+.form-field {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+}
+.form-span-2 {
+  grid-column: span 2;
+}
+.field-lbl {
+  font-family: var(--mono);
+  font-size: 9px;
+  font-weight: 700;
+  letter-spacing: 0.05em;
+  color: var(--muted);
+}
+.trader-form input[type="text"],
+.trader-form input[type="number"],
+.trader-form input[type="password"],
+.trader-form select,
+.trader-form textarea {
+  background: var(--bg-0);
+  color: var(--text);
+  border: 1px solid var(--border-hi);
+  border-radius: 3px;
+  padding: 6px 8px;
+  font-family: var(--mono);
+  font-size: 11px;
+  outline: none;
+  width: 100%;
+}
+.trader-form textarea {
+  resize: vertical;
+  font-family: var(--sans);
+  line-height: 1.4;
+}
+.trader-form input:focus,
+.trader-form select:focus,
+.trader-form textarea:focus {
+  border-color: var(--cyan);
+}
+.check-row {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 11px;
+  color: #cbd5e1;
+  cursor: pointer;
+}
+.trader-feedback {
+  padding: 7px 9px;
+  border-radius: 4px;
+  font-size: 10.5px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.trader-feedback.ok {
+  background: var(--emerald-bg);
+  border: 1px solid rgba(16, 185, 129, 0.45);
+  color: #6ee7b7;
+}
+.trader-feedback.err {
+  background: var(--crimson-bg);
+  border: 1px solid rgba(244, 63, 94, 0.45);
+  color: #fda4af;
+}
+.trader-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding-top: 4px;
+  border-top: 1px solid var(--border);
+  flex-wrap: wrap;
 }
 
 /* Scrollbar styling */

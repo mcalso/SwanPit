@@ -228,6 +228,47 @@ class TestBrokerAndConcurrentArcs(unittest.TestCase):
                     await runtime.handle_god_command({"cmd": "cancel_event_arc", "arc_id": "custodian_halt"})
                     self.assertNotIn("custodian_halt", runtime._active_arcs)
                     self.assertIn("bridge_exploit", runtime._active_arcs)
+
+                    # 9. Online Add Live AI Trader via God Console WS command (with defaults & secret key isolation)
+                    secret_llm_key = "sk-super-secret-llm-key-never-leak"
+                    add_ack = await runtime.handle_god_command(
+                        {
+                            "cmd": "add_ai_trader",
+                            "agent_id": "Custom-Swing-1",
+                            "initial_balance_usd": 600_000,
+                            "max_leverage": 6,
+                            "tier": 3,
+                            "strategy_style": "momentum",
+                            "model_provider": "demo",
+                            "api_key": secret_llm_key,
+                            "allow_square_posts": True,
+                        }
+                    )
+                    self.assertTrue(add_ack["ok"])
+                    self.assertEqual(add_ack["desk"]["agent_id"], "Custom-Swing-1")
+                    self.assertEqual(add_ack["desk"]["account_id"], 40)
+                    self.assertTrue(add_ack["broker_api_key"].startswith("sk-sp-"))
+                    self.assertNotIn(secret_llm_key, json.dumps(add_ack))
+
+                    # Duplicate name cleanly rejected
+                    dup_ack = await runtime.handle_god_command(
+                        {"cmd": "add_ai_trader", "agent_id": "Custom-Swing-1"}
+                    )
+                    self.assertFalse(dup_ack["ok"])
+
+                    # Wait briefly for onboarding DESK_JOINED wakeup & live order execution
+                    await asyncio.sleep(0.45)
+                    self.assertGreaterEqual(runtime.scheduler.agents["Custom-Swing-1"].wakeup_count, 1)
+                    # New T3 custom desk is strictly wire-blocked via its Broker API key!
+                    st, _ = await asyncio.to_thread(
+                        _http_json, f"{base}/v1/wire", api_key=add_ack["broker_api_key"]
+                    )
+                    self.assertEqual(st, 403)
+                    # init_state includes the custom desk and NEVER leaks its LLM API key
+                    init_st = await runtime.handle_god_command({"cmd": "get_state"})
+                    init_dump = json.dumps(init_st)
+                    self.assertIn("Custom-Swing-1", init_dump)
+                    self.assertNotIn(secret_llm_key, init_dump)
                 finally:
                     await runtime.stop()
                     for p in (bots_proc, ex_proc):

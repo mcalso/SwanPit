@@ -31,7 +31,12 @@ from .client.wire import (
 from .broker import AgentBrokerGateway, AgentScaffoldClient
 from .isolation import AmbientNoiseFeed, NewsWireFormatter, WireBulletin
 from .llm_router import LLMRouter
-from .personas.catalog import PersonaSpec, build_agent_user_prompt, build_agent_user_prompt_from_snapshot
+from .personas.catalog import (
+    PersonaSpec,
+    build_agent_user_prompt,
+    build_agent_user_prompt_from_snapshot,
+    build_custom_persona,
+)
 from .social_bus import MarketSquareBus
 from .validator import ValidatedDecision, validate_decision
 
@@ -104,6 +109,7 @@ class SwarmScheduler:
 
         self._sim_ts_ns: int = 0
         self._barrier_seq: int = 0
+        self._next_custom_acct_id: int = 40
         self._barrier_lock = asyncio.Lock()
         self._noise_feed = AmbientNoiseFeed()
         self._noise_shock_id = 900_000
@@ -135,6 +141,85 @@ class SwarmScheduler:
                 taker_fee_ppm=400,
                 role_flags=p.role_flags,
             )
+
+    async def add_live_ai_agent(
+        self,
+        *,
+        agent_id: str,
+        tier: int = 2,
+        initial_balance_usd: int = 500_000,
+        max_leverage: int = 5,
+        strategy_style: str = "balanced",
+        personality_bio: str = "",
+        model_provider: str = "demo",
+        model_name: str = "",
+        api_key: str = "",
+        base_url: str = "",
+        allow_square_posts: bool = True,
+    ) -> dict[str, Any]:
+        """Dynamically enrolls a new AI trading desk live into the running exchange & swarm."""
+        clean_id = "".join(ch for ch in str(agent_id or "").strip() if ch.isprintable() and ch not in "<>\"'`")[:20].strip()
+        if not clean_id:
+            idx = 1
+            while f"Custom-AI-{idx}" in self.agents:
+                idx += 1
+            clean_id = f"Custom-AI-{idx}"
+        if clean_id in self.agents:
+            raise ValueError(f"Trader '{clean_id}' already exists")
+
+        acct_id = self._next_custom_acct_id
+        self._next_custom_acct_id += 1
+
+        persona = build_custom_persona(
+            agent_id=clean_id,
+            account_id=acct_id,
+            tier=tier,
+            initial_balance_usd=initial_balance_usd,
+            max_leverage=max_leverage,
+            strategy_style=strategy_style,
+            personality_bio=personality_bio,
+            model_provider=model_provider,
+            model_name=model_name,
+            api_key=api_key,
+            base_url=base_url,
+            allow_square_posts=allow_square_posts,
+        )
+
+        # 1. Register account live on C++20 exchange
+        await self.client.register_account(
+            account_id=persona.account_id,
+            initial_balance_quote=persona.initial_balance_usd * QUOTE_SCALE,
+            max_leverage=persona.max_leverage,
+            mmr_ppm=persona.mmr_ppm,
+            maker_fee_ppm=-50,
+            taker_fee_ppm=400,
+            role_flags=persona.role_flags,
+        )
+
+        # 2. Mount into scheduler + issue isolated Broker API_KEY & thin scaffold
+        self.personas.append(persona)
+        self.agents[persona.agent_id] = AgentRuntimeState(persona=persona)
+        self.acct_to_agent[persona.account_id] = persona.agent_id
+        broker_key = self.broker.issue_credential_for_persona(persona)
+        self.scaffolds[persona.agent_id] = AgentScaffoldClient(self.broker, broker_key)
+
+        # 3. Broadcast strictly public desk metadata (NEVER persona.api_key!)
+        desk_meta = {
+            "agent_id": persona.agent_id,
+            "account_id": persona.account_id,
+            "tier": persona.tier,
+            "initial": persona.initial_balance_usd,
+            "max_leverage": persona.max_leverage,
+            "strategy_style": persona.strategy_style,
+            "model_provider": persona.model_provider,
+            "model_name": persona.model_name,
+            "is_custom": True,
+        }
+        await self._emit_ui("desk_added", desk_meta)
+
+        # 4. Trigger an immediate onboarding wakeup so the new desk starts trading right away
+        self._spawn(self._wake_batch([persona.agent_id], "DESK_JOINED", bypass_cooldown=True))
+        return {"desk": desk_meta, "broker_api_key": broker_key}
 
     def start_background_tasks(self, enable_ambient_noise: bool = True) -> None:
         self._running = True

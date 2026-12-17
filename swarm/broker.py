@@ -89,31 +89,34 @@ class AgentBrokerGateway:
         self.auth_denied_401: int = 0
         self.permission_denied_403: int = 0
 
+    def issue_credential_for_persona(self, persona: Any) -> str:
+        """Issues (or returns existing) unique Broker API key for a single persona."""
+        if persona.agent_id in self._key_by_agent:
+            return self._key_by_agent[persona.agent_id]
+        slug = "".join(ch for ch in persona.agent_id.lower() if ch.isascii() and ch.isalnum())[:12] or "desk"
+        key = f"sk-sp-{slug}-{secrets.token_hex(12)}"
+        cred = AgentCredential(
+            api_key=key,
+            agent_id=persona.agent_id,
+            account_id=persona.account_id,
+            tier=persona.tier,
+            wire_delay_ms=persona.wire_delay_ms,
+            can_control_mm=persona.can_control_mm,
+            max_leverage=persona.max_leverage,
+            initial_balance_usd=persona.initial_balance_usd,
+            role_flags=persona.role_flags,
+            social_weight=persona.social_weight,
+            is_external=bool(getattr(persona, "is_custom", False)),
+        )
+        self._creds_by_key[key] = cred
+        self._key_by_agent[persona.agent_id] = key
+        return key
+
     def issue_builtin_credentials(self) -> dict[str, str]:
         """Issues unique per-desk API keys for all built-in personas."""
         issued: dict[str, str] = {}
         for p in self._sched.personas:
-            if p.agent_id in self._key_by_agent:
-                issued[p.agent_id] = self._key_by_agent[p.agent_id]
-                continue
-            slug = "".join(ch for ch in p.agent_id.lower() if ch.isalnum())[:12] or "desk"
-            key = f"sk-sp-{slug}-{secrets.token_hex(12)}"
-            cred = AgentCredential(
-                api_key=key,
-                agent_id=p.agent_id,
-                account_id=p.account_id,
-                tier=p.tier,
-                wire_delay_ms=p.wire_delay_ms,
-                can_control_mm=p.can_control_mm,
-                max_leverage=p.max_leverage,
-                initial_balance_usd=p.initial_balance_usd,
-                role_flags=p.role_flags,
-                social_weight=p.social_weight,
-                is_external=False,
-            )
-            self._creds_by_key[key] = cred
-            self._key_by_agent[p.agent_id] = key
-            issued[p.agent_id] = key
+            issued[p.agent_id] = self.issue_credential_for_persona(p)
         return issued
 
     def get_key_for_agent(self, agent_id: str) -> Optional[str]:

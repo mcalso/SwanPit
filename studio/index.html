@@ -57,6 +57,7 @@
           <button class="lang-btn" data-lang="zh">中文</button>
           <button class="lang-btn active" data-lang="en">EN</button>
         </div>
+        <button id="btnAddTrader" class="btn btn-cyan" data-i18n="btnAddTrader">+ ADD AI</button>
         <button id="btnAutopsy" class="btn btn-amber" data-i18n="btnAutopsy">CRASH AUTOPSY</button>
       </div>
     </header>
@@ -218,19 +219,21 @@
             <span data-i18n="hdrLeaderboard">DESK SURVIVAL &amp; PNL LEADERBOARD</span>
             <span id="liqCounterBadge" class="badge badge-red mono">0 LIQS</span>
           </div>
-          <table class="lb-table mono">
-            <thead>
-              <tr>
-                <th data-i18n="thDesk">DESK</th>
-                <th data-i18n="thTier">T</th>
-                <th data-i18n="thPos">POS</th>
-                <th data-i18n="thEquity">EQUITY</th>
-                <th data-i18n="thPnl">PNL</th>
-                <th data-i18n="thStatus">ST</th>
-              </tr>
-            </thead>
-            <tbody id="leaderboardBody"></tbody>
-          </table>
+          <div class="lb-scroll">
+            <table class="lb-table mono">
+              <thead>
+                <tr>
+                  <th data-i18n="thDesk">DESK</th>
+                  <th data-i18n="thTier">T</th>
+                  <th data-i18n="thPos">POS</th>
+                  <th data-i18n="thEquity">EQUITY</th>
+                  <th data-i18n="thPnl">PNL</th>
+                  <th data-i18n="thStatus">ST</th>
+                </tr>
+              </thead>
+              <tbody id="leaderboardBody"></tbody>
+            </table>
+          </div>
         </div>
 
         <div class="panel panel-truman">
@@ -269,6 +272,109 @@
         </div>
       </section>
     </main>
+  </div>
+
+  <!-- Add Live AI Trader Modal -->
+  <div id="addTraderModal" class="modal-backdrop hidden" role="dialog" aria-modal="true">
+    <div class="modal-card modal-trader">
+      <div class="modal-hdr modal-hdr-cyan">
+        <span data-i18n="modalAddTraderTitle">ADD LIVE AI TRADER</span>
+        <div class="modal-actions">
+          <button id="btnResetTraderForm" type="button" class="btn btn-ghost" data-i18n="btnResetDefaults">RESET DEFAULTS</button>
+          <button id="btnCloseAddTrader" type="button" class="btn btn-red-outline" data-i18n="btnClose">CLOSE</button>
+        </div>
+      </div>
+      <form id="addTraderForm" class="trader-form">
+        <div class="trader-presets">
+          <span class="muted mono mini-label" data-i18n="lblQuickPreset">STYLE PRESET:</span>
+          <button type="button" class="chip chip-mm active" data-style-preset="balanced" data-i18n="styleBalanced">Balanced (Default)</button>
+          <button type="button" class="chip" data-style-preset="momentum" data-i18n="styleMomentum">Momentum</button>
+          <button type="button" class="chip" data-style-preset="contrarian" data-i18n="styleContrarian">Contrarian</button>
+          <button type="button" class="chip chip-red" data-style-preset="predator" data-i18n="stylePredator">Predator</button>
+          <button type="button" class="chip chip-green" data-style-preset="cautious" data-i18n="styleCautious">Cautious</button>
+        </div>
+
+        <div class="form-grid">
+          <label class="form-field">
+            <span class="field-lbl" data-i18n="lblAgentName">TRADER NAME</span>
+            <input id="trName" type="text" maxlength="20" value="Custom-AI-1" required />
+          </label>
+          <label class="form-field">
+            <span class="field-lbl" data-i18n="lblCapital">INITIAL CAPITAL (USD)</span>
+            <input id="trCapital" type="number" min="10000" max="5000000" step="10000" value="500000" required />
+          </label>
+
+          <label class="form-field">
+            <span class="field-lbl" data-i18n="lblLeverage">MAX LEVERAGE (1x–15x)</span>
+            <input id="trLeverage" type="number" min="1" max="15" step="1" value="5" required />
+          </label>
+          <label class="form-field">
+            <span class="field-lbl" data-i18n="lblTier">INFO ACCESS TIER</span>
+            <select id="trTier">
+              <option value="1" data-i18n="optTier1">T1 · Institutional (0ms Real-Time Wire)</option>
+              <option value="2" selected data-i18n="optTier2">T2 · Active Desk (1.5s Delayed Wire)</option>
+              <option value="3" data-i18n="optTier3">T3 · Retail (No Wire · Floor Chat &amp; Book Only)</option>
+            </select>
+          </label>
+
+          <label class="form-field">
+            <span class="field-lbl" data-i18n="lblStyle">TRADING PERSONALITY</span>
+            <select id="trStyle">
+              <option value="balanced" selected data-i18n="optStyleBalanced">Balanced Swing (Discipline + Guardrails)</option>
+              <option value="momentum" data-i18n="optStyleMomentum">Momentum Chaser (Trend &amp; Catalysts)</option>
+              <option value="contrarian" data-i18n="optStyleContrarian">Contrarian Dip-Buyer (Fade Panic/Euphoria)</option>
+              <option value="predator" data-i18n="optStylePredator">Aggressive Predator (Hunt Stops &amp; Vacuum)</option>
+              <option value="cautious" data-i18n="optStyleCautious">Cautious Risk Manager (Low Drawdown)</option>
+            </select>
+          </label>
+          <label class="form-field">
+            <span class="field-lbl" data-i18n="lblProvider">AI MODEL PROVIDER</span>
+            <select id="trProvider">
+              <option value="demo" selected data-i18n="optProvDemo">Built-in Cognitive Engine (Free · 0ms)</option>
+              <option value="deepseek">DeepSeek (deepseek-chat)</option>
+              <option value="openai">OpenAI / Compatible (gpt-4o-mini)</option>
+              <option value="gemini">Google Gemini (gemini-2.5-flash)</option>
+              <option value="claude">Anthropic Claude (claude-3-5-haiku)</option>
+              <option value="ollama">Local Ollama (qwen2.5:7b)</option>
+            </select>
+          </label>
+
+          <label class="form-field">
+            <span class="field-lbl" data-i18n="lblModelName">MODEL NAME</span>
+            <input id="trModel" type="text" value="demo-v1" />
+          </label>
+          <label class="form-field">
+            <span class="field-lbl" data-i18n="lblApiKey">LLM API KEY (OPTIONAL · MEMORY ONLY)</span>
+            <input id="trApiKey" type="password" autocomplete="off" data-i18n-placeholder="phApiKey" placeholder="Leave blank for built-in / server env key..." />
+          </label>
+
+          <label class="form-field form-span-2">
+            <span class="field-lbl" data-i18n="lblBaseUrl">CUSTOM BASE URL (OPTIONAL · OPENAI-COMPAT / OLLAMA)</span>
+            <input id="trBaseUrl" type="text" data-i18n-placeholder="phBaseUrl" placeholder="Default provider endpoint (e.g. https://api.deepseek.com or http://127.0.0.1:11434)" />
+          </label>
+
+          <label class="form-field form-span-2">
+            <span class="field-lbl" data-i18n="lblBio">INVESTMENT PERSONALITY &amp; STRATEGY BIO</span>
+            <textarea id="trBio" rows="2"></textarea>
+          </label>
+        </div>
+
+        <label class="check-row">
+          <input id="trAllowSquare" type="checkbox" checked />
+          <span data-i18n="lblAllowSquare">Allow posting public messages to Market Square floor chat</span>
+        </label>
+
+        <div id="addTraderFeedback" class="trader-feedback hidden mono"></div>
+
+        <div class="trader-footer">
+          <span class="muted mono mini-label" data-i18n="lblBrokerNote">Each trader automatically gets its own isolated Broker API_KEY &amp; exchange account.</span>
+          <div class="modal-actions">
+            <button id="btnCancelAddTrader" type="button" class="btn btn-ghost" data-i18n="btnCancel">CANCEL</button>
+            <button id="btnSubmitAddTrader" type="submit" class="btn btn-green-outline" data-i18n="btnJoinMarket">JOIN LIVE MARKET</button>
+          </div>
+        </div>
+      </form>
+    </div>
   </div>
 
   <!-- Crash Autopsy Modal -->

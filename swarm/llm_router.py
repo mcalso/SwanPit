@@ -615,8 +615,146 @@ class DemoCognitiveEngine:
                 "action": {"type": "hold", "side": "buy", "size_pct": 0.0, "price_offset_bps": 0},
             }
 
+        # 7. Custom Online-Added AI Traders (driven by persona.strategy_style + tier + social_weight)
+        style = getattr(persona, "strategy_style", "balanced") or "balanced"
+        can_post = persona.social_weight > 0.0
+        eff_signal = wire_bias if persona.tier in (1, 2) and wire_bias != 0.0 else chat_bias
+
+        if "DESK_JOINED" in trigger_line:
+            if style == "momentum" and abs(ofi) >= 0.15:
+                side = "buy" if ofi >= 0 else "sell"
+                return {
+                    "thought": f"新席位 {aid} 正式入场（风格: {style}），观察到盘口 OFI={ofi:+.2f}，先轻仓顺势试单并挂好微秒止损哨兵。",
+                    "social_post": (f"{aid} 入场！顺势轻仓试水，盯着盘口动能走。" if can_post else ""),
+                    "sentiment": 0.35 if side == "buy" else -0.35,
+                    "action": {"type": "market", "side": side, "size_pct": 0.22, "price_offset_bps": 0},
+                    "guardrail": {
+                        "stop_loss_tick": int(mark_tick * (0.982 if side == "buy" else 1.018)),
+                        "panic_drop_bps_1s": 110,
+                        "exit_ratio": 1.0,
+                    },
+                }
+            if style == "contrarian":
+                return {
+                    "thought": f"新席位 {aid} 入场（风格: 逆势抄底），先在买一略下方挂轻仓限价买单测流动性，保留充足弹药等极端错杀。",
+                    "social_post": (f"{aid} 上线，等待情绪过激后的逆向溢价机会。" if can_post else ""),
+                    "sentiment": 0.15,
+                    "action": {"type": "limit", "side": "buy", "size_pct": 0.15, "price_offset_bps": -18},
+                    "guardrail": {"stop_loss_tick": int(mark_tick * 0.96), "panic_drop_bps_1s": 160, "exit_ratio": 0.8},
+                }
+            return {
+                "thought": f"新席位 {aid} 正式接入盘口（资金 ${persona.initial_balance_usd:,} / {persona.max_leverage}x / 风格: {style}），先小仓探测买卖盘深度并建立基准观察。",
+                "social_post": (f"{aid} 已入场参与撮合，当前点差 {spread_bps:.1f}bps。" if can_post else ""),
+                "sentiment": 0.10 if ofi >= 0 else -0.10,
+                "action": {
+                    "type": "limit",
+                    "side": "buy" if ofi >= 0 else "sell",
+                    "size_pct": 0.15,
+                    "price_offset_bps": -10 if ofi >= 0 else 10,
+                },
+                "guardrail": {
+                    "stop_loss_tick": int(mark_tick * (0.98 if ofi >= 0 else 1.02)),
+                    "panic_drop_bps_1s": 120,
+                    "exit_ratio": 1.0,
+                },
+            }
+
+        if style == "contrarian":
+            if (liqs >= 1 or (evap >= 35.0 and ofi <= -0.30) or eff_signal <= -0.55) and pos < 160.0:
+                return {
+                    "thought": f"[{style}] 恐慌抛压带来深度蒸发 {evap:.1f}%，逆势分批限价接多吃流动性溢价。",
+                    "social_post": ("恐慌过度了，下方挂单接带血筹码。" if can_post else ""),
+                    "sentiment": 0.40,
+                    "action": {"type": "limit", "side": "buy", "size_pct": 0.25, "price_offset_bps": -20},
+                    "guardrail": {"stop_loss_tick": int(mark_tick * 0.955), "panic_drop_bps_1s": 170, "exit_ratio": 0.8},
+                }
+            if ((evap >= 35.0 and ofi >= 0.40) or eff_signal >= 0.55) and pos > -120.0:
+                return {
+                    "thought": f"[{style}] 短线情绪过热、上方卖盘变薄，分批逆势逢高挂空。",
+                    "social_post": ("短线拉升过热，上方挂空等回落。" if can_post else ""),
+                    "sentiment": -0.35,
+                    "action": {"type": "limit", "side": "sell", "size_pct": 0.22, "price_offset_bps": 20},
+                    "guardrail": {"stop_loss_tick": int(mark_tick * 1.045), "panic_drop_bps_1s": 170, "exit_ratio": 0.8},
+                }
+
+        elif style in ("momentum", "predator"):
+            size_agg = 0.42 if style == "predator" else 0.35
+            if eff_signal <= -0.45 or ofi <= -0.55 or liqs >= 1:
+                return {
+                    "thought": f"[{style}] 捕捉到明确下行毒流/利空（signal={eff_signal:+.2f}, OFI={ofi:+.2f}），果断顺势市价做空并挂紧哨兵。",
+                    "social_post": ("下行突破确认，顺势加空！" if can_post else ""),
+                    "sentiment": -0.70,
+                    "action": {"type": "market", "side": "sell", "size_pct": size_agg, "price_offset_bps": 0},
+                    "guardrail": {"stop_loss_tick": int(mark_tick * 1.018), "panic_drop_bps_1s": 100, "exit_ratio": 1.0},
+                }
+            if eff_signal >= 0.45 or ofi >= 0.55:
+                return {
+                    "thought": f"[{style}] 多头动能强劲（signal={eff_signal:+.2f}, OFI={ofi:+.2f}），顺势市价追多吃趋势段。",
+                    "social_post": ("买盘强势拉升，顺势追多！" if can_post else ""),
+                    "sentiment": 0.70,
+                    "action": {"type": "market", "side": "buy", "size_pct": size_agg, "price_offset_bps": 0},
+                    "guardrail": {"stop_loss_tick": int(mark_tick * 0.982), "panic_drop_bps_1s": 100, "exit_ratio": 1.0},
+                }
+
+        elif style == "cautious":
+            if abs(pos) > 20.0 and (evap >= 40.0 or spread_bps >= 35.0):
+                return {
+                    "thought": f"[{style}] 盘口点差扩至 {spread_bps:.1f}bps、深度蒸发 {evap:.1f}%，风控优先减仓保护本金。",
+                    "social_post": ("波动放大，先减仓降杠杆保本。" if can_post else ""),
+                    "sentiment": -0.15 if pos > 0 else 0.15,
+                    "action": {
+                        "type": "market",
+                        "side": "sell" if pos > 0 else "buy",
+                        "size_pct": 0.65,
+                        "price_offset_bps": 0,
+                        "reduce_only": True,
+                    },
+                }
+            if abs(eff_signal) >= 0.65 and spread_bps < 25.0:
+                side = "buy" if eff_signal > 0 else "sell"
+                return {
+                    "thought": f"[{style}] 高置信度催化信号出现且点差可控，轻仓介入并配极紧微秒止损。",
+                    "social_post": "",
+                    "sentiment": 0.25 if side == "buy" else -0.25,
+                    "action": {"type": "limit", "side": side, "size_pct": 0.18, "price_offset_bps": -8 if side == "buy" else 8},
+                    "guardrail": {"stop_loss_tick": int(mark_tick * (0.99 if side == "buy" else 1.01)), "panic_drop_bps_1s": 75, "exit_ratio": 1.0},
+                }
+
+        else:  # balanced default
+            if eff_signal <= -0.50 or ofi <= -0.62:
+                return {
+                    "thought": f"[balanced] 确认偏空信号（signal={eff_signal:+.2f}, OFI={ofi:+.2f}），按波段纪律开空并挂止损哨兵。",
+                    "social_post": ("盘面承压偏空，控制仓位顺势防守。" if can_post else ""),
+                    "sentiment": -0.45,
+                    "action": {"type": "market", "side": "sell", "size_pct": 0.28, "price_offset_bps": 0},
+                    "guardrail": {"stop_loss_tick": int(mark_tick * 1.02), "panic_drop_bps_1s": 110, "exit_ratio": 0.9},
+                }
+            if eff_signal >= 0.50 or ofi >= 0.62:
+                return {
+                    "thought": f"[balanced] 确认偏多催化（signal={eff_signal:+.2f}, OFI={ofi:+.2f}），按波段纪律开多并挂止损哨兵。",
+                    "social_post": ("买盘回暖，顺势波段做多。" if can_post else ""),
+                    "sentiment": 0.45,
+                    "action": {"type": "market", "side": "buy", "size_pct": 0.28, "price_offset_bps": 0},
+                    "guardrail": {"stop_loss_tick": int(mark_tick * 0.98), "panic_drop_bps_1s": 110, "exit_ratio": 0.9},
+                }
+
+        # Universal profit-taking when flow normalizes for custom desks
+        if abs(pos) >= 35.0 and abs(eff_signal) < 0.20 and abs(ofi) < 0.30:
+            return {
+                "thought": f"[{style}] 行情动能趋缓，分批平仓兑现波段收益并释放保证金。",
+                "social_post": "",
+                "sentiment": 0.0,
+                "action": {
+                    "type": "market",
+                    "side": "buy" if pos < 0 else "sell",
+                    "size_pct": 0.50,
+                    "price_offset_bps": 0,
+                    "reduce_only": True,
+                },
+            }
+
         return {
-            "thought": "Holding current posture.",
+            "thought": f"[{style}] 盘口信号尚不明确（OFI={ofi:+.2f}, 点差={spread_bps:.1f}bps），耐心持仓观望。",
             "social_post": "",
             "sentiment": 0.0,
             "action": {"type": "hold", "side": "buy", "size_pct": 0.0, "price_offset_bps": 0},
@@ -715,6 +853,7 @@ class LLMRouter:
             return LLMCallResult(fallback, "budget-guard", model, 0, 0, 0.0, 0.0, 0.0)
 
         t0 = time.perf_counter()
+        eff_provider = provider
         if provider == "demo":
             if self.simulated_demo_latency_ms > 0:
                 await asyncio.sleep(self.simulated_demo_latency_ms / 1000.0)
@@ -722,16 +861,36 @@ class LLMRouter:
             ptok = self.cost.estimate_tokens(system_prompt + user_prompt)
             ctok = self.cost.estimate_tokens(raw)
         else:
-            raw, ptok, ctok = await asyncio.to_thread(
-                self._call_http_provider, provider, model, system_prompt, user_prompt
-            )
+            try:
+                raw, ptok, ctok = await asyncio.to_thread(
+                    self._call_http_provider,
+                    provider,
+                    model,
+                    system_prompt,
+                    user_prompt,
+                    persona.api_key,
+                    persona.base_url,
+                )
+            except Exception as exc:
+                # Graceful fallback to demo cognitive engine so an invalid key / network blip
+                # never crashes the swarm or freezes the theatre!
+                eff_provider = f"{provider}->demo-fallback"
+                raw_fallback = self.demo_engine.infer(persona, user_prompt)
+                try:
+                    obj = json.loads(raw_fallback)
+                    obj["thought"] = f"[{provider} API 暂不可用({type(exc).__name__})，已降级内置推理] " + str(obj.get("thought", ""))
+                    raw = json.dumps(obj, ensure_ascii=False)
+                except Exception:
+                    raw = raw_fallback
+                ptok = self.cost.estimate_tokens(system_prompt + user_prompt)
+                ctok = self.cost.estimate_tokens(raw)
 
         lat_ms = (time.perf_counter() - t0) * 1000.0
         actual_cost = self.cost.record(persona.agent_id, model, ptok, ctok)
         proj_flash = self.cost.compute_cost("gemini-2.5-flash", ptok, ctok)
         return LLMCallResult(
             raw_text=raw,
-            provider=provider,
+            provider=eff_provider,
             model=model,
             prompt_tokens=ptok,
             completion_tokens=ctok,
@@ -741,29 +900,49 @@ class LLMRouter:
         )
 
     def _call_http_provider(
-        self, provider: str, model: str, system_prompt: str, user_prompt: str
+        self,
+        provider: str,
+        model: str,
+        system_prompt: str,
+        user_prompt: str,
+        override_api_key: str = "",
+        override_base_url: str = "",
     ) -> tuple[str, int, int]:
+        def _norm_chat_url(base_url: str, default_url: str) -> str:
+            u = (base_url or "").strip()
+            if not u:
+                return default_url
+            if u.endswith("/chat/completions"):
+                return u
+            if u.endswith("/v1") or u.endswith("/v1/"):
+                return u.rstrip("/") + "/chat/completions"
+            return u.rstrip("/") + "/v1/chat/completions"
+
         if provider == "deepseek":
-            api_key = os.environ.get("DEEPSEEK_API_KEY", "")
-            url = os.environ.get("DEEPSEEK_BASE_URL", "https://api.deepseek.com/chat/completions")
+            api_key = override_api_key or os.environ.get("DEEPSEEK_API_KEY", "")
+            url = _norm_chat_url(
+                override_base_url,
+                os.environ.get("DEEPSEEK_BASE_URL", "https://api.deepseek.com/chat/completions"),
+            )
             return self._call_openai_compat(
                 url, api_key, model or "deepseek-chat", system_prompt, user_prompt
             )
 
         if provider == "openai":
-            api_key = os.environ.get("OPENAI_API_KEY", "")
-            url = os.environ.get("OPENAI_BASE_URL", "https://api.openai.com/v1/chat/completions")
+            api_key = override_api_key or os.environ.get("OPENAI_API_KEY", "")
+            url = _norm_chat_url(
+                override_base_url,
+                os.environ.get("OPENAI_BASE_URL", "https://api.openai.com/v1/chat/completions"),
+            )
             return self._call_openai_compat(
                 url, api_key, model or "gpt-4o-mini", system_prompt, user_prompt
             )
 
         if provider == "gemini":
-            api_key = os.environ.get("GEMINI_API_KEY", "")
+            api_key = override_api_key or os.environ.get("GEMINI_API_KEY", "")
             m = model or "gemini-2.5-flash"
-            url = (
-                f"https://generativelanguage.googleapis.com/v1beta/models/{m}:generateContent"
-                f"?key={api_key}"
-            )
+            base = (override_base_url or "https://generativelanguage.googleapis.com").rstrip("/")
+            url = f"{base}/v1beta/models/{m}:generateContent?key={api_key}"
             body = {
                 "system_instruction": {"parts": [{"text": system_prompt}]},
                 "contents": [{"role": "user", "parts": [{"text": user_prompt}]}],
@@ -781,9 +960,10 @@ class LLMRouter:
             return text, ptok, ctok
 
         if provider == "claude":
-            api_key = os.environ.get("ANTHROPIC_API_KEY", "")
+            api_key = override_api_key or os.environ.get("ANTHROPIC_API_KEY", "")
             m = model or "claude-3-5-haiku-latest"
-            url = "https://api.anthropic.com/v1/messages"
+            base = (override_base_url or "https://api.anthropic.com").rstrip("/")
+            url = base if base.endswith("/v1/messages") else f"{base}/v1/messages"
             body = {
                 "model": m,
                 "max_tokens": 320,
@@ -804,9 +984,9 @@ class LLMRouter:
             return text, ptok, ctok
 
         if provider == "ollama":
-            base = os.environ.get("OLLAMA_HOST", "http://127.0.0.1:11434")
+            base = (override_base_url or os.environ.get("OLLAMA_HOST", "http://127.0.0.1:11434")).rstrip("/")
             m = model or "qwen2.5:7b"
-            url = f"{base.rstrip('/')}/api/chat"
+            url = f"{base}/api/chat"
             body = {
                 "model": m,
                 "stream": False,

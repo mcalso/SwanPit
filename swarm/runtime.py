@@ -434,6 +434,30 @@ class SwarmRuntime:
                 "active_arc_count": len(self._active_arcs),
             }
 
+        if action == "add_ai_trader":
+            try:
+                res = await self.scheduler.add_live_ai_agent(
+                    agent_id=str(cmd.get("agent_id", "")),
+                    tier=int(cmd.get("tier", 2)),
+                    initial_balance_usd=int(float(cmd.get("initial_balance_usd", 500_000))),
+                    max_leverage=int(float(cmd.get("max_leverage", 5))),
+                    strategy_style=str(cmd.get("strategy_style", "balanced")),
+                    personality_bio=str(cmd.get("personality_bio", "")),
+                    model_provider=str(cmd.get("model_provider", "demo")),
+                    model_name=str(cmd.get("model_name", "")),
+                    api_key=str(cmd.get("api_key", "")),
+                    base_url=str(cmd.get("base_url", "")),
+                    allow_square_posts=bool(cmd.get("allow_square_posts", True)),
+                )
+                return {
+                    "type": "add_ai_trader_ack",
+                    "ok": True,
+                    "desk": res["desk"],
+                    "broker_api_key": res["broker_api_key"],
+                }
+            except (ValueError, TypeError) as exc:
+                return {"type": "add_ai_trader_ack", "ok": False, "error": str(exc)}
+
         if action == "human_whale_order":
             await self._ensure_human_whale_account()
             side = Side.Sell if str(cmd.get("side", "sell")).lower() == "sell" else Side.Buy
@@ -511,6 +535,18 @@ class SwarmRuntime:
                     "clock_mode": self.scheduler.clock_mode.name,
                     "provider": self.router.default_provider,
                     "leaderboard": autopsy["leaderboard"],
+                    "desks": [
+                        {
+                            "agent_id": p.agent_id,
+                            "account_id": p.account_id,
+                            "tier": p.tier,
+                            "initial": p.initial_balance_usd,
+                            "strategy_style": p.strategy_style,
+                            "model_provider": p.model_provider,
+                            "is_custom": p.is_custom,
+                        }
+                        for p in self.scheduler.personas
+                    ],
                     "llm_cost": autopsy["llm_cost"],
                     "recent_posts": self.social_bus.recent_public_posts(20),
                     "recent_thoughts": self.scheduler.private_thoughts[-20:],

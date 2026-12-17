@@ -1,5 +1,5 @@
 import { CumulativeDepthChart, DepthHeatmapChart, KlineChart } from "./charts.js";
-import { applyDomI18n, onLangChange, setLang, t, trArcName, trStageLabel } from "./i18n.js";
+import { applyDomI18n, getLang, onLangChange, setLang, t, trArcName, trStageLabel } from "./i18n.js";
 import { ReplayController } from "./replay.js";
 
 const INITIAL_DESKS = [
@@ -10,6 +10,63 @@ const INITIAL_DESKS = [
   { agent_id: "Panic-KOL", account_id: 33, tier: 2, initial: 400_000 },
   { agent_id: "Degen-15x", account_id: 34, tier: 3, initial: 150_000 },
 ];
+
+const PROVIDER_DEFAULT_MODELS = {
+  demo: "demo-v1",
+  deepseek: "deepseek-chat",
+  openai: "gpt-4o-mini",
+  gemini: "gemini-2.5-flash",
+  claude: "claude-3-5-haiku-latest",
+  ollama: "qwen2.5:7b",
+};
+
+const TRADER_STYLE_PRESETS = {
+  balanced: {
+    capital: 500000,
+    leverage: 5,
+    tier: "2",
+    style: "balanced",
+    allowSquare: true,
+    bioZh: "纪律严明的波段永续合约交易员，顺势轻仓建仓并严格配置微秒止损哨兵，行情降温时分批止盈。",
+    bioEn: "Disciplined swing perpetual trader balancing directional momentum with tight stop-loss guardrails and partial profit-taking.",
+  },
+  momentum: {
+    capital: 350000,
+    leverage: 10,
+    tier: "2",
+    style: "momentum",
+    allowSquare: true,
+    bioZh: "激进趋势动能追击者，偏好在放量突破和重大快讯落地时快速追单，并在大厅积极发声影响情绪。",
+    bioEn: "Aggressive trend-following momentum trader riding strong order-flow breakouts and catalysts while posting bold calls on the floor.",
+  },
+  contrarian: {
+    capital: 1000000,
+    leverage: 4,
+    tier: "1",
+    style: "contrarian",
+    allowSquare: true,
+    bioZh: "耐心逆势抄底基金经理，平时按兵不动，专在爆仓踩踏和盘口深度大幅蒸发时分批限价承接筹码。",
+    bioEn: "Patient contrarian liquidity provider who scales in with limit orders during panic liquidations and overshoots.",
+  },
+  predator: {
+    capital: 1500000,
+    leverage: 6,
+    tier: "1",
+    style: "predator",
+    allowSquare: true,
+    bioZh: "机会主义激进猎杀者，紧盯薄弱盘口与高杠杆聚集区，擅长借毒流冲击打穿支撑并快速获利离场。",
+    bioEn: "Opportunistic whale predator targeting thin order-book pockets and crowded leveraged positions with sharp tactical exits.",
+  },
+  cautious: {
+    capital: 800000,
+    leverage: 2,
+    tier: "1",
+    style: "cautious",
+    allowSquare: false,
+    bioZh: "稳健低回撤资金管理人，严控仓位与杠杆，仅在极高置信度催化出现时轻仓介入并立刻减仓避险。",
+    bioEn: "Capital-preservation risk manager prioritizing low drawdown, modest sizing, tight stop-losses, and high-conviction entries only.",
+  },
+};
 
 const $ = (id) => document.getElementById(id);
 
@@ -218,6 +275,27 @@ function renderBook(snap) {
   obiEl.className = `badge mono ${obi >= 0 ? "up" : "down"}`;
 }
 
+function ensureDeskEntry(d) {
+  if (!d || !d.account_id) return null;
+  const existing = state.desks.get(d.account_id);
+  if (existing) return existing;
+  const initial = Number(d.initial || d.initial_balance_usd || 500_000);
+  const entry = {
+    agent_id: d.agent_id || `Acct-${d.account_id}`,
+    account_id: d.account_id,
+    tier: Number(d.tier || 2),
+    initial,
+    equity_usd: initial,
+    pnl_pct: 0,
+    position_qty: 0,
+    eliminated: false,
+    guardrails: 0,
+    is_custom: Boolean(d.is_custom),
+  };
+  state.desks.set(d.account_id, entry);
+  return entry;
+}
+
 function renderLeaderboard() {
   const rows = Array.from(state.desks.values()).sort((a, b) => {
     if (a.eliminated !== b.eliminated) return a.eliminated ? 1 : -1;
@@ -234,8 +312,9 @@ function renderLeaderboard() {
         r.equity_usd >= 1_000_000
           ? `$${(r.equity_usd / 1_000_000).toFixed(2)}M`
           : `$${(r.equity_usd / 1_000).toFixed(1)}k`;
+      const customMark = r.is_custom ? `<span class="custom-dot" title="Custom AI">★</span>` : "";
       return `<tr class="${r.eliminated ? "eliminated" : ""}">
-        <td>${r.agent_id}</td>
+        <td>${customMark}${r.agent_id}</td>
         <td><span class="tier-tag">T${r.tier}</span></td>
         <td class="${r.position_qty >= 0 ? "up" : "down"}">${r.position_qty >= 0 ? "+" : ""}${r.position_qty.toFixed(1)}</td>
         <td>${eqStr}</td>
@@ -291,6 +370,9 @@ function ingestEvent(type, data, isFastForward = false) {
 
   if (type === "init_state") {
     if (data.clock_mode) $("clockModePill").textContent = data.clock_mode.toUpperCase();
+    for (const dm of data.desks || []) {
+      ensureDeskEntry(dm);
+    }
     for (const row of data.leaderboard || []) {
       const d = state.desks.get(row.account_id);
       if (d) {
@@ -308,6 +390,38 @@ function ingestEvent(type, data, isFastForward = false) {
       renderEventArcs(state.activeArcs);
     }
     for (const w of data.recent_wires || []) ingestEvent("wire_bulletin", w, true);
+    return;
+  }
+
+  if (type === "desk_added") {
+    ensureDeskEntry(data);
+    renderLeaderboard();
+    return;
+  }
+
+  if (type === "add_ai_trader_ack") {
+    const fb = $("addTraderFeedback");
+    if (!fb) return;
+    fb.classList.remove("hidden", "ok", "err");
+    if (data.ok && data.desk) {
+      ensureDeskEntry(data.desk);
+      renderLeaderboard();
+      fb.classList.add("ok");
+      const key = data.broker_api_key || "";
+      fb.innerHTML = `<span>✓ ${t("msgJoinedPrefix")} <b>${data.desk.agent_id}</b> (Acct #${data.desk.account_id}, T${data.desk.tier}) · ${t("msgBrokerKey")} <code>${key.slice(0, 18)}…</code></span><button type="button" class="chip chip-green" id="btnCopyBrokerKey">${t("btnCopyKey")}</button>`;
+      const copyBtn = $("btnCopyBrokerKey");
+      if (copyBtn) {
+        copyBtn.onclick = () => {
+          navigator.clipboard?.writeText(key);
+          copyBtn.textContent = t("btnCopied");
+        };
+      }
+      $("trName").value = nextCustomTraderName();
+      $("trApiKey").value = "";
+    } else {
+      fb.classList.add("err");
+      fb.textContent = `⚠ ${data.error || "Failed to add trader"}`;
+    }
     return;
   }
 
@@ -540,7 +654,7 @@ function connectLiveWS() {
     if (state.mode !== "live") return;
     try {
       const msg = JSON.parse(evt.data);
-      ingestEvent(msg.type, msg.data, false);
+      ingestEvent(msg.type, msg.data !== undefined ? msg.data : msg, false);
     } catch (_) {}
   };
 
@@ -633,6 +747,7 @@ function switchMode(newMode) {
   $("btnModeReplay").classList.toggle("active", newMode === "replay");
   $("liveConsoleView").classList.toggle("hidden", newMode !== "live");
   $("replayConsoleView").classList.toggle("hidden", newMode !== "replay");
+  if ($("btnAddTrader")) $("btnAddTrader").classList.toggle("hidden", newMode !== "live");
 
   if (newMode === "replay") {
     if (state.ws) {
@@ -651,6 +766,46 @@ function switchMode(newMode) {
     resetVisualState();
     connectLiveWS();
   }
+}
+
+// ---------------- Add Live AI Trader Modal ----------------
+
+function nextCustomTraderName() {
+  const existing = new Set(Array.from(state.desks.values()).map((d) => d.agent_id));
+  let idx = 1;
+  while (existing.has(`Custom-AI-${idx}`)) idx += 1;
+  return `Custom-AI-${idx}`;
+}
+
+function applyTraderPreset(styleKey, resetName = false) {
+  const p = TRADER_STYLE_PRESETS[styleKey] || TRADER_STYLE_PRESETS.balanced;
+  document.querySelectorAll("[data-style-preset]").forEach((b) => {
+    b.classList.toggle("active", b.dataset.stylePreset === styleKey);
+    b.classList.toggle("chip-mm", b.dataset.stylePreset === styleKey);
+  });
+  if (resetName) $("trName").value = nextCustomTraderName();
+  $("trCapital").value = String(p.capital);
+  $("trLeverage").value = String(p.leverage);
+  $("trTier").value = p.tier;
+  $("trStyle").value = p.style;
+  $("trBio").value = getLang() === "zh" ? p.bioZh : p.bioEn;
+  $("trAllowSquare").checked = p.allowSquare;
+}
+
+function resetAddTraderForm() {
+  $("trName").value = nextCustomTraderName();
+  $("trProvider").value = "demo";
+  $("trModel").value = PROVIDER_DEFAULT_MODELS.demo;
+  $("trApiKey").value = "";
+  $("trBaseUrl").value = "";
+  applyTraderPreset("balanced", false);
+  const fb = $("addTraderFeedback");
+  if (fb) fb.classList.add("hidden");
+}
+
+function openAddTraderModal() {
+  resetAddTraderForm();
+  $("addTraderModal").classList.remove("hidden");
 }
 
 // ---------------- Autopsy Modal ----------------
@@ -830,6 +985,71 @@ function bindEvents() {
     replayCtrl.pause();
     replayCtrl.seekRatio(Number(e.target.value) / 1000);
   };
+
+  // Add Live AI Trader Modal wiring
+  if ($("btnAddTrader")) {
+    $("btnAddTrader").onclick = () => {
+      if (state.mode !== "live") return;
+      openAddTraderModal();
+    };
+  }
+  if ($("btnCloseAddTrader")) {
+    $("btnCloseAddTrader").onclick = () => $("addTraderModal").classList.add("hidden");
+  }
+  if ($("btnCancelAddTrader")) {
+    $("btnCancelAddTrader").onclick = () => $("addTraderModal").classList.add("hidden");
+  }
+  if ($("btnResetTraderForm")) {
+    $("btnResetTraderForm").onclick = () => resetAddTraderForm();
+  }
+  document.querySelectorAll("[data-style-preset]").forEach((btn) => {
+    btn.onclick = () => applyTraderPreset(btn.dataset.stylePreset, false);
+  });
+  if ($("trStyle")) {
+    $("trStyle").onchange = (e) => {
+      const p = TRADER_STYLE_PRESETS[e.target.value];
+      if (p) {
+        $("trBio").value = getLang() === "zh" ? p.bioZh : p.bioEn;
+        document.querySelectorAll("[data-style-preset]").forEach((b) => {
+          const hit = b.dataset.stylePreset === e.target.value;
+          b.classList.toggle("active", hit);
+          b.classList.toggle("chip-mm", hit);
+        });
+      }
+    };
+  }
+  if ($("trProvider")) {
+    $("trProvider").onchange = (e) => {
+      const prov = e.target.value;
+      $("trModel").value = PROVIDER_DEFAULT_MODELS[prov] || "demo-v1";
+    };
+  }
+  if ($("addTraderForm")) {
+    $("addTraderForm").onsubmit = (e) => {
+      e.preventDefault();
+      if (state.mode !== "live" || !state.ws || state.ws.readyState !== WebSocket.OPEN) {
+        const fb = $("addTraderFeedback");
+        fb.classList.remove("hidden", "ok");
+        fb.classList.add("err");
+        fb.textContent = t("msgLiveOnly");
+        return;
+      }
+      sendGodCmd({
+        cmd: "add_ai_trader",
+        agent_id: $("trName").value.trim(),
+        initial_balance_usd: Number($("trCapital").value) || 500000,
+        max_leverage: Number($("trLeverage").value) || 5,
+        tier: Number($("trTier").value) || 2,
+        strategy_style: $("trStyle").value || "balanced",
+        model_provider: $("trProvider").value || "demo",
+        model_name: $("trModel").value.trim(),
+        api_key: $("trApiKey").value.trim(),
+        base_url: $("trBaseUrl").value.trim(),
+        personality_bio: $("trBio").value.trim(),
+        allow_square_posts: $("trAllowSquare").checked,
+      });
+    };
+  }
 
   // Autopsy Modal
   $("btnAutopsy").onclick = () => {
