@@ -41,6 +41,9 @@ target_include_directories(swanpit_core INTERFACE
   ${CMAKE_CURRENT_SOURCE_DIR}/engine/include
 )
 target_link_libraries(swanpit_core INTERFACE Threads::Threads swanpit_warnings)
+if(UNIX AND NOT APPLE)
+  target_link_libraries(swanpit_core INTERFACE rt)
+endif()
 
 # Process 1: swanpit-exchange standalone daemon
 add_executable(swanpit-exchange

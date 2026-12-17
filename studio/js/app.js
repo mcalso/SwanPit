@@ -1,4 +1,4 @@
-import { CumulativeDepthChart, DepthHeatmapChart, KlineChart } from "./charts.js";
+import { CumulativeDepthChart, DepthHeatmapChart, KlineChart, fmtAdaptivePrice } from "./charts.js";
 import { applyDomI18n, getLang, onLangChange, setLang, t, trArcName, trStageLabel } from "./i18n.js";
 import { ReplayController } from "./replay.js";
 
@@ -80,8 +80,10 @@ const heatmap = new DepthHeatmapChart($("depthCanvas"));
 
 const state = {
   mode: "live", // live | historical | replay
+  liveModeAvailable: true,
   depthView: "curve", // curve | heatmap
   ws: null,
+  reconnectTimerId: null,
   connState: "connecting", // connecting | live | reconnecting | replay
   serverSessionId: null,
   paused: false,
@@ -104,6 +106,33 @@ const state = {
   latestReplayAutopsy: null,
 };
 
+function fmtUiPrice(px) {
+  const n = Number(px);
+  if (!Number.isFinite(n) || n <= 0) return "0.00";
+  if (n >= 100) return n.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+  if (n >= 10) return n.toFixed(2);
+  if (n >= 1) return n.toFixed(3);
+  return n.toFixed(4);
+}
+
+function updateCostKpi(llmCost) {
+  if (!llmCost || !$("kpiCost")) return;
+  const actual = Number(llmCost.actual_cost_usd || 0);
+  const proj = Number(llmCost.projected_deepseek_usd || 0);
+  if (actual > 0) {
+    const rmb = Number(llmCost.actual_cost_rmb || actual * 7.2);
+    $("kpiCost").textContent = getLang() === "zh" ? `¥${rmb.toFixed(3)}` : `$${actual.toFixed(4)}`;
+  } else {
+    $("kpiCost").textContent = `$${proj.toFixed(4)}`;
+  }
+}
+
+function formatOhlcReadout(c) {
+  if (!c) return "—";
+  const span = Math.max(0.001, (c.high || 0) - (c.low || 0));
+  return `O ${fmtAdaptivePrice(c.open, span)} H ${fmtAdaptivePrice(c.high, span)} L ${fmtAdaptivePrice(c.low, span)} C ${fmtAdaptivePrice(c.close, span)}`;
+}
+
 function isLiveSessionMode() {
   return state.mode === "live" || state.mode === "historical";
 }
@@ -122,8 +151,18 @@ function initDeskMap() {
   }
 }
 
-function resetVisualState() {
-  initDeskMap();
+function resetVisualState({ keepCustomDesks = false } = {}) {
+  if (keepCustomDesks) {
+    for (const d of state.desks.values()) {
+      d.equity_usd = d.initial;
+      d.pnl_pct = 0;
+      d.position_qty = 0;
+      d.eliminated = false;
+      d.guardrails = 0;
+    }
+  } else {
+    initDeskMap();
+  }
   kline.reset();
   depthCurve.reset();
   heatmap.reset();
@@ -142,6 +181,23 @@ function resetVisualState() {
   $("tabWire").innerHTML = "";
   $("bookAsks").innerHTML = "";
   $("bookBids").innerHTML = "";
+  if ($("ohlcReadout")) $("ohlcReadout").textContent = "—";
+  if ($("kpiMark")) $("kpiMark").textContent = "$—";
+  if ($("kpiSpread")) $("kpiSpread").textContent = "0.00 bps";
+  if ($("kpiOfi")) {
+    $("kpiOfi").textContent = "+0.000";
+    $("kpiOfi").className = "kpi-val mono";
+  }
+  if ($("kpiEvap")) {
+    $("kpiEvap").textContent = "0.0%";
+    $("kpiEvap").className = "kpi-val mono";
+  }
+  if ($("kpiBackstop")) {
+    $("kpiBackstop").textContent = "$0";
+    $("kpiBackstop").className = "kpi-val mono";
+  }
+  if ($("kpiClock")) $("kpiClock").textContent = "00:00.0";
+  if ($("kpiCost")) $("kpiCost").textContent = "$0.0000";
   $("tradeCountBadge").textContent = `${state.tradeCount} ${t("fillsSuffix")}`;
   $("liqCounterBadge").textContent = `${state.liqCount} ${t("liqsSuffix")}`;
   $("deceptionBadge").textContent = `${state.deceptionCount} ${t("deceptionsSuffix")}`;
@@ -243,6 +299,34 @@ function prependLimited(container, el, limit = 60) {
   }
 }
 
+function syncBookRows(container, rows, maxCum, barClass, priceClass) {
+  while (container.children.length > rows.length) {
+    container.lastElementChild.remove();
+  }
+  for (let i = 0; i < rows.length; i++) {
+    const [p, q, c] = rows[i];
+    const pct = Math.min(100, (c / maxCum) * 100).toFixed(1);
+    let row = container.children[i];
+    if (!row) {
+      row = document.createElement("div");
+      row.className = "book-row";
+      const bar = document.createElement("div");
+      bar.className = `book-bar ${barClass}`;
+      const spPrice = document.createElement("span");
+      spPrice.className = priceClass;
+      const spQty = document.createElement("span");
+      const spCum = document.createElement("span");
+      spCum.className = "muted";
+      row.append(bar, spPrice, spQty, spCum);
+      container.appendChild(row);
+    }
+    row.children[0].style.width = `${pct}%`;
+    row.children[1].textContent = fmtUiPrice(p);
+    row.children[2].textContent = q.toFixed(1);
+    row.children[3].textContent = c.toFixed(1);
+  }
+}
+
 function renderBook(snap) {
   const asksEl = $("bookAsks");
   const bidsEl = $("bookBids");
@@ -266,23 +350,12 @@ function renderBook(snap) {
   }
   maxCum = Math.max(maxCum, cBid);
 
-  asksEl.innerHTML = askRows
-    .map(([p, q, c]) => {
-      const pct = Math.min(100, (c / maxCum) * 100).toFixed(1);
-      return `<div class="book-row"><div class="book-bar book-bar-ask" style="width:${pct}%"></div><span class="down">${p.toFixed(2)}</span><span>${q.toFixed(1)}</span><span class="muted">${c.toFixed(1)}</span></div>`;
-    })
-    .join("");
-
-  bidsEl.innerHTML = bidRows
-    .map(([p, q, c]) => {
-      const pct = Math.min(100, (c / maxCum) * 100).toFixed(1);
-      return `<div class="book-row"><div class="book-bar book-bar-bid" style="width:${pct}%"></div><span class="up">${p.toFixed(2)}</span><span>${q.toFixed(1)}</span><span class="muted">${c.toFixed(1)}</span></div>`;
-    })
-    .join("");
+  syncBookRows(asksEl, askRows, maxCum, "book-bar-ask", "down");
+  syncBookRows(bidsEl, bidRows, maxCum, "book-bar-bid", "up");
 
   const mid = snap.mid_price || snap.mark_price || 0;
   state.lastSpreadBps = snap.spread_bps || 0;
-  $("bookMidPrice").textContent = `$${mid.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+  $("bookMidPrice").textContent = `$${fmtUiPrice(mid)}`;
   $("bookSpreadMid").textContent = `${t("spreadLabel")} ${state.lastSpreadBps.toFixed(2)} bps`;
   const obi = snap.obi || 0;
   const obiEl = $("obiBadge");
@@ -385,7 +458,23 @@ function ingestEvent(type, data, isFastForward = false) {
   }
 
   if (type === "init_state") {
-    if (data.clock_mode) $("clockModePill").textContent = data.clock_mode.toUpperCase();
+    // Authoritative synchronous session_id check eliminates ws.onopen /api/health blanking race!
+    if (data.session_id) {
+      if (state.serverSessionId && data.session_id !== state.serverSessionId) {
+        resetVisualState();
+      }
+      state.serverSessionId = data.session_id;
+    }
+    if (data.clock_mode) {
+      const cm = String(data.clock_mode).toUpperCase();
+      state.clockMode = cm.includes("BARRIER") ? "ELASTIC_BARRIER" : "REALTIME";
+      $("clockModePill").textContent = t(state.clockMode === "ELASTIC_BARRIER" ? "clockBarrier" : "clockRealtime");
+      $("btnClockModeToggle").textContent = t(state.clockMode === "ELASTIC_BARRIER" ? "btnRealtime" : "btnBarrier");
+    }
+    if (typeof data.is_paused === "boolean") {
+      state.paused = data.is_paused;
+      $("btnClockPause").textContent = t(state.paused ? "btnResume" : "btnPause");
+    }
     if (data.sim_base_ns > 0) state.simBaseNs = data.sim_base_ns;
     if (data.latest_sim_ts_ns > 0) {
       state.lastSimTsNs = data.latest_sim_ts_ns;
@@ -399,9 +488,7 @@ function ingestEvent(type, data, isFastForward = false) {
         data.kline_markers || []
       );
       const c = kline.latestCandle();
-      if (c) {
-        $("ohlcReadout").textContent = `O ${c.open.toFixed(1)} H ${c.high.toFixed(1)} L ${c.low.toFixed(1)} C ${c.close.toFixed(1)}`;
-      }
+      if (c) $("ohlcReadout").textContent = formatOhlcReadout(c);
       kline.render(true);
     }
     if (typeof data.total_trades === "number") {
@@ -416,6 +503,9 @@ function ingestEvent(type, data, isFastForward = false) {
       state.peakEvapPct = Math.max(state.peakEvapPct, data.peak_evap_pct);
       $("peakEvapBadge").textContent = `${t("peakEvapPrefix")} ${state.peakEvapPct.toFixed(1)}%`;
     }
+    if (data.llm_cost) {
+      updateCostKpi(data.llm_cost);
+    }
     if (Array.isArray(data.recent_tape) && data.recent_tape.length > 0) {
       $("tapeList").innerHTML = "";
       for (const item of data.recent_tape) {
@@ -425,10 +515,10 @@ function ingestEvent(type, data, isFastForward = false) {
         if (item.kind === "trade") {
           const cls = td.side === "buy" ? "up" : "down";
           row.className = "tape-row";
-          row.innerHTML = `<span class="muted">${formatSimTime(td.sim_ts_ns)}</span><span class="${cls}">${td.price.toFixed(2)}</span><span>${td.qty.toFixed(2)}</span><span class="${cls}">${td.side === "buy" ? t("sideBuy") : t("sideSell")}</span>`;
+          row.innerHTML = `<span class="muted">${formatSimTime(td.sim_ts_ns)}</span><span class="${cls}">${fmtUiPrice(td.price)}</span><span>${Number(td.qty || 0).toFixed(2)}</span><span class="${cls}">${td.side === "buy" ? t("sideBuy") : t("sideSell")}</span>`;
         } else if (item.kind === "liquidation") {
           row.className = "tape-row liq-row";
-          row.innerHTML = `<span>${formatSimTime(td.sim_ts_ns)}</span><span>LIQ ${escHtml(td.agent_id)} ${Number(td.qty || 0).toFixed(1)} @ $${Number(td.exec_price || 0).toFixed(1)} (BS +$${Number(td.backstop_absorbed_usd || 0).toFixed(0)})</span>`;
+          row.innerHTML = `<span>${formatSimTime(td.sim_ts_ns)}</span><span>LIQ ${escHtml(td.agent_id)} ${Number(td.qty || 0).toFixed(1)} @ $${fmtUiPrice(td.exec_price)} (BS +$${Number(td.backstop_absorbed_usd || 0).toFixed(0)})</span>`;
         } else if (item.kind === "guardrail") {
           row.className = "tape-row guard-row";
           row.innerHTML = `<span>${formatSimTime(td.sim_ts_ns)}</span><span>GUARD ${escHtml(td.agent_id)} (${escHtml(td.reason)}) ${Number(td.latency_us || 0).toFixed(2)}μs</span>`;
@@ -443,9 +533,7 @@ function ingestEvent(type, data, isFastForward = false) {
       depthCurve.onBookSnapshot(data.latest_book);
       heatmap.onBookSnapshot(data.latest_book);
       const mark = data.latest_book.mark_price || data.latest_book.mid_price || 0;
-      if (mark > 0) {
-        $("kpiMark").textContent = `$${mark.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
-      }
+      if (mark > 0) $("kpiMark").textContent = `$${fmtUiPrice(mark)}`;
       $("kpiSpread").textContent = `${(data.latest_book.spread_bps || 0).toFixed(2)} bps`;
     }
     for (const dm of data.desks || []) {
@@ -461,14 +549,31 @@ function ingestEvent(type, data, isFastForward = false) {
       }
     }
     renderLeaderboard();
+    // Clear feeds before re-hydrating so same-session WS reconnects NEVER duplicate items!
+    $("squareFeed").innerHTML = "";
+    $("thoughtFeed").innerHTML = "";
+    $("tabWire").innerHTML = "";
+    state.thoughtCount = 0;
+    state.deceptionCount = 0;
+    $("thoughtCount").textContent = "0";
+    $("deceptionBadge").textContent = `0 ${t("deceptionsSuffix")}`;
     for (const p of data.recent_posts || []) ingestEvent("square_post", p, true);
     for (const th of data.recent_thoughts || []) ingestEvent("agent_thought", th, true);
+    for (const dec of data.deception_events || []) ingestEvent("deception_highlight", dec, true);
     if (Array.isArray(data.active_arcs)) {
       state.activeArcs = data.active_arcs;
       renderEventArcs(state.activeArcs);
     }
     if (data.historical_state) {
       state.historicalState = data.historical_state;
+      if (data.historical_state.active && state.mode === "live") {
+        // Restore active Historical Arena console automatically after page reload!
+        switchMode("historical");
+      }
+      if (data.historical_state.active && typeof data.historical_state.paused === "boolean") {
+        state.paused = data.historical_state.paused;
+        $("btnClockPause").textContent = t(state.paused ? "btnResume" : "btnPause");
+      }
       renderHistoricalState(state.historicalState);
     }
     const hasServerMarkers = Array.isArray(data.kline_markers);
@@ -478,6 +583,18 @@ function ingestEvent(type, data, isFastForward = false) {
         pushWireLog(isAmb ? "" : "wire-card", isAmb ? `AMBIENT #${w.wire_id || ""}` : `WIRE #${w.wire_id || ""}`, w.sim_ts_ns, String(w.text || ""));
       } else {
         ingestEvent("wire_bulletin", w, true);
+      }
+    }
+    return;
+  }
+
+  if (type === "cmd_ack") {
+    if (data.cmd === "clock_control" && typeof data.is_paused === "boolean") {
+      state.paused = data.is_paused;
+      $("btnClockPause").textContent = t(state.paused ? "btnResume" : "btnPause");
+      if (state.historicalState?.active) {
+        state.historicalState.paused = state.paused;
+        renderHistoricalState(state.historicalState);
       }
     }
     return;
@@ -546,7 +663,7 @@ function ingestEvent(type, data, isFastForward = false) {
     heatmap.onBookSnapshot(data);
     if (!isFastForward) renderBook(data);
 
-    $("kpiMark").textContent = `$${mark.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+    $("kpiMark").textContent = `$${fmtUiPrice(mark)}`;
     const sp = data.spread_bps || 0;
     $("kpiSpread").textContent = `${sp.toFixed(2)} bps`;
     const ofi = data.ofi || 0;
@@ -570,14 +687,14 @@ function ingestEvent(type, data, isFastForward = false) {
     kline.onTrade(data);
     const c = kline.latestCandle();
     if (c) {
-      $("ohlcReadout").textContent = `O ${c.open.toFixed(1)} H ${c.high.toFixed(1)} L ${c.low.toFixed(1)} C ${c.close.toFixed(1)}`;
+      $("ohlcReadout").textContent = formatOhlcReadout(c);
     }
     $("tradeCountBadge").textContent = `${state.tradeCount} ${t("fillsSuffix")}`;
     if (!isFastForward) {
       const row = document.createElement("div");
       const cls = data.side === "buy" ? "up" : "down";
       row.className = "tape-row";
-      row.innerHTML = `<span class="muted">${formatSimTime(data.sim_ts_ns)}</span><span class="${cls}">${data.price.toFixed(2)}</span><span>${data.qty.toFixed(2)}</span><span class="${cls}">${data.side === "buy" ? t("sideBuy") : t("sideSell")}</span>`;
+      row.innerHTML = `<span class="muted">${formatSimTime(data.sim_ts_ns)}</span><span class="${cls}">${fmtUiPrice(data.price)}</span><span>${Number(data.qty || 0).toFixed(2)}</span><span class="${cls}">${data.side === "buy" ? t("sideBuy") : t("sideSell")}</span>`;
       prependLimited($("tapeList"), row, 65);
     }
     return;
@@ -677,11 +794,13 @@ function ingestEvent(type, data, isFastForward = false) {
   }
 
   if (type === "historical_reset") {
-    kline.reset();
-    $("tapeList").innerHTML = "";
-    state.simBaseNs = null;
+    resetVisualState({ keepCustomDesks: true });
     if (data.historical_state) {
       state.historicalState = data.historical_state;
+      if (typeof data.historical_state.paused === "boolean") {
+        state.paused = data.historical_state.paused;
+        $("btnClockPause").textContent = t(state.paused ? "btnResume" : "btnPause");
+      }
       renderHistoricalState(state.historicalState);
     }
     return;
@@ -689,6 +808,10 @@ function ingestEvent(type, data, isFastForward = false) {
 
   if (type === "historical_state") {
     state.historicalState = data;
+    if (data && data.active && typeof data.paused === "boolean") {
+      state.paused = data.paused;
+      $("btnClockPause").textContent = t(state.paused ? "btnResume" : "btnPause");
+    }
     renderHistoricalState(data);
     return;
   }
@@ -741,16 +864,7 @@ function ingestEvent(type, data, isFastForward = false) {
   if (type === "telemetry") {
     const bs = data.backstop_total_usd || 0;
     $("kpiBackstop").textContent = `$${bs.toLocaleString("en-US", { maximumFractionDigits: 0 })}`;
-    if (data.llm_cost) {
-      const actual = Number(data.llm_cost.actual_cost_usd || 0);
-      const proj = Number(data.llm_cost.projected_deepseek_usd || 0);
-      if (actual > 0) {
-        const rmb = Number(data.llm_cost.actual_cost_rmb || actual * 7.2);
-        $("kpiCost").textContent = getLang() === "zh" ? `¥${rmb.toFixed(3)}` : `$${actual.toFixed(4)}`;
-      } else {
-        $("kpiCost").textContent = `$${proj.toFixed(4)}`;
-      }
-    }
+    if (data.llm_cost) updateCostKpi(data.llm_cost);
     return;
   }
 
@@ -761,35 +875,38 @@ function ingestEvent(type, data, isFastForward = false) {
 
 // ---------------- WebSocket Connection ----------------
 
+function cancelReconnectTimer() {
+  if (state.reconnectTimerId !== null) {
+    clearTimeout(state.reconnectTimerId);
+    state.reconnectTimerId = null;
+  }
+}
+
 function connectLiveWS() {
-  if (!isLiveSessionMode()) return;
+  if (!isLiveSessionMode() || !state.liveModeAvailable) return;
+  cancelReconnectTimer();
+  if (state.ws) {
+    const stale = state.ws;
+    state.ws = null;
+    try {
+      stale.close();
+    } catch (_) {}
+  }
   const proto = location.protocol === "https:" ? "wss:" : "ws:";
   const tok = getSessionToken();
   const url = `${proto}//${location.host}/ws${tok ? `?token=${encodeURIComponent(tok)}` : ""}`;
   const ws = new WebSocket(url);
   state.ws = ws;
 
-  ws.onopen = async () => {
+  ws.onopen = () => {
     if (state.ws !== ws || !isLiveSessionMode()) {
       ws.close();
       return;
     }
-    const wasReconnecting = state.connState === "reconnecting";
     state.connState = "live";
     const pill = $("connPill");
     pill.textContent = t("connLive");
     pill.className = "pill pill-live";
-    if (wasReconnecting) {
-      try {
-        const h = await (await fetch("/api/health", { cache: "no-store" })).json();
-        if (h.session_id && state.serverSessionId && h.session_id !== state.serverSessionId) {
-          state.serverSessionId = h.session_id;
-          resetVisualState();
-        } else if (h.session_id) {
-          state.serverSessionId = h.session_id;
-        }
-      } catch (_) {}
-    }
   };
 
   ws.onmessage = (evt) => {
@@ -802,13 +919,16 @@ function connectLiveWS() {
 
   ws.onclose = () => {
     if (state.ws !== ws) return;
-    if (isLiveSessionMode()) {
+    state.ws = null;
+    if (isLiveSessionMode() && state.liveModeAvailable) {
       state.connState = "reconnecting";
       const pill = $("connPill");
       pill.textContent = t("connReconnecting");
       pill.className = "pill pill-warn";
-      setTimeout(() => {
-        if (isLiveSessionMode()) connectLiveWS();
+      cancelReconnectTimer();
+      state.reconnectTimerId = setTimeout(() => {
+        state.reconnectTimerId = null;
+        if (isLiveSessionMode() && state.liveModeAvailable) connectLiveWS();
       }, 1500);
     }
   };
@@ -836,11 +956,42 @@ const replayCtrl = new ReplayController({
     $("replayScrubber").value = String(Math.round(ratio * 1000));
     $("replayTimeLabel").textContent = `${elapsedSec.toFixed(1)}s / ${durationSec.toFixed(1)}s`;
     if (replayCtrl.bundle && replayCtrl.bundle.events.length) {
+      const evs = replayCtrl.bundle.events;
+      const endIdx = Math.min(replayCtrl.cursor - 1, evs.length - 1);
       // Refresh latest visible book after scrubbing
-      for (let i = Math.min(replayCtrl.cursor - 1, replayCtrl.bundle.events.length - 1); i >= 0; i--) {
-        if (replayCtrl.bundle.events[i].type === "book_l2") {
-          renderBook(replayCtrl.bundle.events[i].data);
+      for (let i = endIdx; i >= 0; i--) {
+        if (evs[i].type === "book_l2") {
+          renderBook(evs[i].data);
           break;
+        }
+      }
+      // Rebuild execution tape window after scrubbing (fast-forward skips per-trade DOM churn)
+      const tapeEl = $("tapeList");
+      if (tapeEl && tapeEl.children.length === 0 && endIdx >= 0) {
+        const recent = [];
+        for (let i = endIdx; i >= 0 && recent.length < 40; i--) {
+          const tp = evs[i].type;
+          if (tp === "trade" || tp === "liquidation" || tp === "guardrail") {
+            recent.push(evs[i]);
+          }
+        }
+        recent.reverse();
+        for (const item of recent) {
+          const td = item.data;
+          if (!td) continue;
+          const row = document.createElement("div");
+          if (item.type === "trade") {
+            const cls = td.side === "buy" ? "up" : "down";
+            row.className = "tape-row";
+            row.innerHTML = `<span class="muted">${formatSimTime(td.sim_ts_ns)}</span><span class="${cls}">${fmtUiPrice(td.price)}</span><span>${Number(td.qty || 0).toFixed(2)}</span><span class="${cls}">${td.side === "buy" ? t("sideBuy") : t("sideSell")}</span>`;
+          } else if (item.type === "liquidation") {
+            row.className = "tape-row liq-row";
+            row.innerHTML = `<span>${formatSimTime(td.sim_ts_ns)}</span><span>LIQ ${escHtml(td.agent_id)} ${Number(td.qty || 0).toFixed(1)} @ $${fmtUiPrice(td.exec_price)} (BS +$${Number(td.backstop_absorbed_usd || 0).toFixed(0)})</span>`;
+          } else if (item.type === "guardrail") {
+            row.className = "tape-row guard-row";
+            row.innerHTML = `<span>${formatSimTime(td.sim_ts_ns)}</span><span>GUARD ${escHtml(td.agent_id)} (${escHtml(td.reason)}) ${Number(td.latency_us || 0).toFixed(2)}μs</span>`;
+          }
+          prependLimited(tapeEl, row, 65);
         }
       }
     }
@@ -973,7 +1124,7 @@ function renderHistoricalState(st) {
 
   const spot = Number(st.spot_index_usd || 0);
   const basis = Number(st.basis_bps || 0);
-  basisEl.textContent = `${t("histSpotLbl")} $${spot.toLocaleString("en-US", { minimumFractionDigits: 1, maximumFractionDigits: 1 })} · ${t("histBasisLbl")} ${basis >= 0 ? "+" : ""}${basis.toFixed(1)} bps`;
+  basisEl.textContent = `${t("histSpotLbl")} $${fmtUiPrice(spot)} · ${t("histBasisLbl")} ${basis >= 0 ? "+" : ""}${basis.toFixed(1)} bps`;
   basisEl.className = `pill mono ${basis <= -25 ? "pill-err" : basis >= 25 ? "pill-live" : "pill-neutral"}`;
 
   const pct = Math.max(0, Math.min(100, Number(st.progress_pct || 0)));
@@ -992,8 +1143,19 @@ function renderHistoricalState(st) {
 }
 
 function switchMode(newMode) {
+  if (!state.liveModeAvailable && newMode !== "replay") return;
   if (newMode === state.mode) return;
   const prevMode = state.mode;
+
+  if (newMode === "replay") {
+    // Stop active Historical Arena backend driver cleanly BEFORE closing live WS!
+    if (prevMode === "historical" && state.historicalState?.active) {
+      sendGodCmd({ cmd: "historical_control", action: "stop" });
+      state.historicalState = { active: false };
+    }
+    cancelReconnectTimer();
+  }
+
   state.mode = newMode;
   $("btnModeLive").classList.toggle("active", newMode === "live");
   if ($("btnModeHistorical")) $("btnModeHistorical").classList.toggle("active", newMode === "historical");
@@ -1040,6 +1202,7 @@ const vaultState = {
   loaded: false,
   saveKeys: false,
   savedOnDisk: false,
+  hasUnsavedChanges: false,
   vaultPath: "config/local/ai_studio_vault.json",
   keys: [],
   groups: [],
@@ -1048,6 +1211,8 @@ const vaultState = {
   editingKeyId: null,
   editingBotId: null,
   groupNameMode: null, // null | "create" | "rename"
+  _bioCustomEdited: false,
+  _syncChain: Promise.resolve(),
 };
 
 function escHtml(str) {
@@ -1113,7 +1278,7 @@ function nextCustomTraderName() {
   return `AI-Bot-${idx}`;
 }
 
-function applyTraderPreset(styleKey, resetName = false) {
+function applyTraderPreset(styleKey, resetName = false, forceBio = true) {
   const p = TRADER_STYLE_PRESETS[styleKey] || TRADER_STYLE_PRESETS.balanced;
   document.querySelectorAll("[data-style-preset]").forEach((b) => {
     const hit = b.dataset.stylePreset === styleKey;
@@ -1125,17 +1290,21 @@ function applyTraderPreset(styleKey, resetName = false) {
   if ($("trLeverage")) $("trLeverage").value = String(p.leverage);
   if ($("trTier")) $("trTier").value = p.tier;
   if ($("trStyle")) $("trStyle").value = p.style;
-  if ($("trBio")) $("trBio").value = getLang() === "zh" ? p.bioZh : p.bioEn;
+  if ($("trBio") && (forceBio || !vaultState._bioCustomEdited || !$("trBio").value.trim())) {
+    $("trBio").value = getLang() === "zh" ? p.bioZh : p.bioEn;
+    vaultState._bioCustomEdited = false;
+  }
   if ($("trAllowSquare")) $("trAllowSquare").checked = p.allowSquare;
 }
 
 function resetBotBuilder(resetName = true) {
   vaultState.editingBotId = null;
+  vaultState._bioCustomEdited = false;
   if ($("editingBotBadge")) $("editingBotBadge").classList.add("hidden");
   if ($("btnCancelBotEdit")) $("btnCancelBotEdit").classList.add("hidden");
   if ($("btnAddBotToGroup")) $("btnAddBotToGroup").textContent = t("btnAddToGroup");
   if ($("trBudgetRmb")) $("trBudgetRmb").value = "20";
-  applyTraderPreset("balanced", resetName);
+  applyTraderPreset("balanced", resetName, true);
   renderVaultSquad();
 }
 
@@ -1144,6 +1313,7 @@ function applyVaultPayload(data) {
   vaultState.loaded = true;
   vaultState.saveKeys = Boolean(data.save_keys);
   vaultState.savedOnDisk = Boolean(data.saved_on_disk);
+  vaultState.hasUnsavedChanges = Boolean(data.has_unsaved_changes);
   vaultState.vaultPath = data.vault_path || "config/local/ai_studio_vault.json";
   vaultState.keys = Array.isArray(data.keys) ? data.keys : [];
   vaultState.groups = Array.isArray(data.groups) ? data.groups : [];
@@ -1172,41 +1342,48 @@ async function fetchVaultFromServer() {
   }
 }
 
-async function syncVaultToServer({ persist = false, saveKeys = undefined, keysOverride = null } = {}) {
-  const keysPayload = (keysOverride || vaultState.keys).map((k) => {
-    const entry = {
-      id: k.id,
-      label: k.label,
-      provider: k.provider,
-      model: k.model,
-      base_url: k.base_url || "",
-      builtin: Boolean(k.builtin),
+function syncVaultToServer({ persist = false, saveKeys = undefined, keysOverride = null, groupsOverride = null } = {}) {
+  // Serialize all Vault mutations in FIFO order so rapid clicks never race out-of-order!
+  const run = async () => {
+    const keysPayload = (keysOverride || vaultState.keys).map((k) => {
+      const entry = {
+        id: k.id,
+        label: k.label,
+        provider: k.provider,
+        model: k.model,
+        base_url: k.base_url || "",
+        builtin: Boolean(k.builtin),
+      };
+      if (k._newApiKey) entry.api_key = k._newApiKey;
+      if (k._clearKey) entry.clear_key = true;
+      return entry;
+    });
+    const body = {
+      persist: Boolean(persist),
+      save_keys: saveKeys !== undefined ? Boolean(saveKeys) : Boolean($("chkSaveApiKeys")?.checked),
+      keys: keysPayload,
+      groups: groupsOverride || vaultState.groups,
     };
-    if (k._newApiKey) entry.api_key = k._newApiKey;
-    if (k._clearKey) entry.clear_key = true;
-    return entry;
-  });
-  const body = {
-    persist: Boolean(persist),
-    save_keys: saveKeys !== undefined ? Boolean(saveKeys) : Boolean($("chkSaveApiKeys")?.checked),
-    keys: keysPayload,
-    groups: vaultState.groups,
+    const tok = getSessionToken();
+    const headers = { "Content-Type": "application/json" };
+    if (tok) headers["X-SwanPit-Token"] = tok;
+    const resp = await fetch("/api/ai-studio", {
+      method: "POST",
+      headers,
+      body: JSON.stringify(body),
+    });
+    const res = await resp.json();
+    if (!resp.ok || !res.ok) {
+      await fetchVaultFromServer();
+      throw new Error(res.error || "Failed to save AI Studio config");
+    }
+    applyVaultPayload(res.state);
+    renderStudioModal();
+    return res;
   };
-  const tok = getSessionToken();
-  const headers = { "Content-Type": "application/json" };
-  if (tok) headers["X-SwanPit-Token"] = tok;
-  const resp = await fetch("/api/ai-studio", {
-    method: "POST",
-    headers,
-    body: JSON.stringify(body),
-  });
-  const res = await resp.json();
-  if (!resp.ok || !res.ok) {
-    throw new Error(res.error || "Failed to save AI Studio config");
-  }
-  applyVaultPayload(res.state);
-  renderStudioModal();
-  return res;
+  const next = vaultState._syncChain.then(run, run);
+  vaultState._syncChain = next.catch(() => {});
+  return next;
 }
 
 function renderVaultDiskPill() {
@@ -1215,6 +1392,9 @@ function renderVaultDiskPill() {
   if (!vaultState.savedOnDisk) {
     pill.textContent = t("vaultUnsaved");
     pill.className = "pill pill-neutral mono";
+  } else if (vaultState.hasUnsavedChanges) {
+    pill.textContent = t("vaultUnsavedChanges");
+    pill.className = "pill pill-warn mono";
   } else if (vaultState.saveKeys) {
     pill.textContent = t("vaultSavedWithKeys");
     pill.className = "pill pill-live mono";
@@ -1429,7 +1609,7 @@ function closeGroupNameBar() {
   $("groupNameBar")?.classList.add("hidden");
 }
 
-function readBotBuilderValues() {
+function readBotBuilderValues(existingBot = null) {
   return {
     agent_id: $("trName")?.value.trim() || "",
     key_id: vaultState.selectedKeyId || "builtin-demo",
@@ -1440,13 +1620,14 @@ function readBotBuilderValues() {
     budget_rmb: Number($("trBudgetRmb")?.value) || 20,
     personality_bio: $("trBio")?.value.trim() || "",
     allow_square_posts: Boolean($("trAllowSquare")?.checked),
-    enabled: true,
+    enabled: existingBot ? existingBot.enabled !== false : true,
   };
 }
 
 function loadBotIntoBuilder(bot) {
   if (!bot) return;
   vaultState.editingBotId = bot.id;
+  vaultState._bioCustomEdited = Boolean((bot.personality_bio || "").trim());
   if (bot.key_id && vaultState.keys.some((k) => k.id === bot.key_id)) {
     vaultState.selectedKeyId = bot.key_id;
   }
@@ -1588,9 +1769,7 @@ function bindEvents() {
       btn.classList.add("active");
       kline.setTimeframe(Number(btn.dataset.tf));
       const c = kline.latestCandle();
-      if (c) {
-        $("ohlcReadout").textContent = `O ${c.open.toFixed(1)} H ${c.high.toFixed(1)} L ${c.low.toFixed(1)} C ${c.close.toFixed(1)}`;
-      }
+      if (c) $("ohlcReadout").textContent = formatOhlcReadout(c);
       kline.render(true);
     };
   });
@@ -1761,13 +1940,16 @@ function bindEvents() {
   if ($("btnClearKeySecret")) {
     $("btnClearKeySecret").onclick = async () => {
       if (!vaultState.editingKeyId) return;
+      const targetKey = vaultState.keys.find((k) => k.id === vaultState.editingKeyId);
       const nextKeys = vaultState.keys.map((k) =>
         k.id === vaultState.editingKeyId ? { ...k, _clearKey: true } : k
       );
       try {
-        await syncVaultToServer({ persist: false, keysOverride: nextKeys });
+        // If secret was persisted on disk, immediately scrub it on disk too!
+        const scrubDisk = Boolean(vaultState.savedOnDisk && targetKey?.persisted_on_disk);
+        await syncVaultToServer({ persist: scrubDisk, keysOverride: nextKeys });
         closeKeyDrawer();
-        showStudioFeedback("warn", t("msgKeySavedRam"));
+        showStudioFeedback("warn", t("msgKeyCleared"));
       } catch (err) {
         showStudioFeedback("err", `⚠ ${err.message}`);
       }
@@ -1825,15 +2007,15 @@ function bindEvents() {
       if (delBtn) {
         e.stopPropagation();
         const delId = delBtn.dataset.keyDel;
+        if (vaultState.editingKeyId === delId) closeKeyDrawer();
         const nextKeys = vaultState.keys.filter((k) => k.id !== delId);
-        for (const g of vaultState.groups) {
-          for (const b of g.bots || []) {
-            if (b.key_id === delId) b.key_id = "builtin-demo";
-          }
-        }
+        const nextGroups = vaultState.groups.map((g) => ({
+          ...g,
+          bots: (g.bots || []).map((b) => (b.key_id === delId ? { ...b, key_id: "builtin-demo" } : b)),
+        }));
         if (vaultState.selectedKeyId === delId) vaultState.selectedKeyId = "builtin-demo";
         try {
-          await syncVaultToServer({ persist: false, keysOverride: nextKeys });
+          await syncVaultToServer({ persist: false, keysOverride: nextKeys, groupsOverride: nextGroups });
         } catch (err) {
           showStudioFeedback("err", `⚠ ${err.message}`);
         }
@@ -1849,14 +2031,23 @@ function bindEvents() {
   }
 
   // Level 2A: Bot Personality Designer
+  if ($("trBio")) {
+    $("trBio").addEventListener("input", () => {
+      vaultState._bioCustomEdited = true;
+    });
+  }
   document.querySelectorAll("[data-style-preset]").forEach((btn) => {
-    btn.onclick = () => applyTraderPreset(btn.dataset.stylePreset, false);
+    btn.onclick = () => applyTraderPreset(btn.dataset.stylePreset, false, !vaultState._bioCustomEdited);
   });
   if ($("trStyle")) {
     $("trStyle").onchange = (e) => {
       const p = TRADER_STYLE_PRESETS[e.target.value];
       if (p) {
-        $("trBio").value = getLang() === "zh" ? p.bioZh : p.bioEn;
+        // Never overwrite user's custom bio when simply changing style dropdown
+        if ($("trBio") && (!vaultState._bioCustomEdited || !$("trBio").value.trim())) {
+          $("trBio").value = getLang() === "zh" ? p.bioZh : p.bioEn;
+          vaultState._bioCustomEdited = false;
+        }
         document.querySelectorAll("[data-style-preset]").forEach((b) => {
           const hit = b.dataset.stylePreset === e.target.value;
           b.classList.toggle("active", hit);
@@ -1872,23 +2063,28 @@ function bindEvents() {
     $("btnAddBotToGroup").onclick = async () => {
       const grp = getSelectedGroup();
       if (!grp) return;
-      const spec = readBotBuilderValues();
+      const existingBot = vaultState.editingBotId
+        ? (grp.bots || []).find((b) => b.id === vaultState.editingBotId) || null
+        : null;
+      const spec = readBotBuilderValues(existingBot);
       if (!spec.agent_id) {
         showStudioFeedback("err", `⚠ ${t("msgBotNameRequired")}`);
         $("trName")?.focus();
         return;
       }
-      if (!Array.isArray(grp.bots)) grp.bots = [];
-      if (vaultState.editingBotId) {
-        const idx = grp.bots.findIndex((b) => b.id === vaultState.editingBotId);
-        if (idx >= 0) {
-          grp.bots[idx] = { ...grp.bots[idx], ...spec, id: vaultState.editingBotId };
+      const nextGroups = vaultState.groups.map((g) => {
+        if (g.id !== grp.id) return g;
+        const bots = [...(g.bots || [])];
+        if (vaultState.editingBotId) {
+          const idx = bots.findIndex((b) => b.id === vaultState.editingBotId);
+          if (idx >= 0) bots[idx] = { ...bots[idx], ...spec, id: vaultState.editingBotId };
+        } else {
+          bots.push({ id: `bot-${Date.now().toString(36)}`, ...spec });
         }
-      } else {
-        grp.bots.push({ id: `bot-${Date.now().toString(36)}`, ...spec });
-      }
+        return { ...g, bots };
+      });
       try {
-        await syncVaultToServer({ persist: false });
+        await syncVaultToServer({ persist: false, groupsOverride: nextGroups });
         resetBotBuilder(true);
         showStudioFeedback("ok", `✓ ${spec.agent_id} → [${grp.name}]`);
       } catch (err) {
@@ -1945,17 +2141,23 @@ function bindEvents() {
     $("btnConfirmGroupName").onclick = async () => {
       const name = $("groupNameInput")?.value.trim();
       if (!name) return;
-      if (vaultState.groupNameMode === "create") {
+      const mode = vaultState.groupNameMode;
+      let nextGroups = vaultState.groups;
+      let nextSelected = vaultState.selectedGroupId;
+      if (mode === "create") {
         const newId = `grp-${Date.now().toString(36)}`;
-        vaultState.groups.push({ id: newId, name, bots: [] });
-        vaultState.selectedGroupId = newId;
-      } else if (vaultState.groupNameMode === "rename") {
+        nextGroups = [...vaultState.groups, { id: newId, name, bots: [] }];
+        nextSelected = newId;
+      } else if (mode === "rename") {
         const grp = getSelectedGroup();
-        if (grp) grp.name = name;
+        if (grp) {
+          nextGroups = vaultState.groups.map((g) => (g.id === grp.id ? { ...g, name } : g));
+        }
       }
       closeGroupNameBar();
       try {
-        await syncVaultToServer({ persist: false });
+        vaultState.selectedGroupId = nextSelected;
+        await syncVaultToServer({ persist: false, groupsOverride: nextGroups });
       } catch (err) {
         showStudioFeedback("err", `⚠ ${err.message}`);
       }
@@ -1970,11 +2172,11 @@ function bindEvents() {
   if ($("btnDeleteGroup")) {
     $("btnDeleteGroup").onclick = async () => {
       if (vaultState.groups.length <= 1) return;
-      vaultState.groups = vaultState.groups.filter((g) => g.id !== vaultState.selectedGroupId);
-      vaultState.selectedGroupId = vaultState.groups[0]?.id || "";
+      const nextGroups = vaultState.groups.filter((g) => g.id !== vaultState.selectedGroupId);
+      vaultState.selectedGroupId = nextGroups[0]?.id || "";
       resetBotBuilder(true);
       try {
-        await syncVaultToServer({ persist: false });
+        await syncVaultToServer({ persist: false, groupsOverride: nextGroups });
       } catch (err) {
         showStudioFeedback("err", `⚠ ${err.message}`);
       }
@@ -1985,11 +2187,13 @@ function bindEvents() {
       const grp = getSelectedGroup();
       const k = getSelectedKey();
       if (!grp || !k) return;
-      for (const b of grp.bots || []) {
-        b.key_id = k.id;
-      }
+      const nextGroups = vaultState.groups.map((g) =>
+        g.id === grp.id
+          ? { ...g, bots: (g.bots || []).map((b) => ({ ...b, key_id: k.id })) }
+          : g
+      );
       try {
-        await syncVaultToServer({ persist: false });
+        await syncVaultToServer({ persist: false, groupsOverride: nextGroups });
         showStudioFeedback("ok", `✓ ${t("msgAppliedKeyPrefix")} ${getKeyLabel(k)}`);
       } catch (err) {
         showStudioFeedback("err", `⚠ ${err.message}`);
@@ -2009,10 +2213,12 @@ function bindEvents() {
       const delBtn = e.target.closest("[data-bot-del]");
       if (delBtn) {
         const delId = delBtn.dataset.botDel;
-        grp.bots = (grp.bots || []).filter((b) => b.id !== delId);
+        const nextGroups = vaultState.groups.map((g) =>
+          g.id === grp.id ? { ...g, bots: (g.bots || []).filter((b) => b.id !== delId) } : g
+        );
         if (vaultState.editingBotId === delId) resetBotBuilder(true);
         try {
-          await syncVaultToServer({ persist: false });
+          await syncVaultToServer({ persist: false, groupsOverride: nextGroups });
         } catch (err) {
           showStudioFeedback("err", `⚠ ${err.message}`);
         }
@@ -2023,14 +2229,18 @@ function bindEvents() {
       const toggle = e.target.closest("[data-bot-toggle]");
       if (!toggle) return;
       const grp = getSelectedGroup();
-      const bot = grp?.bots?.find((b) => b.id === toggle.dataset.botToggle);
-      if (bot) {
-        bot.enabled = toggle.checked;
-        try {
-          await syncVaultToServer({ persist: false });
-        } catch (_) {
-          renderVaultSquad();
-        }
+      if (!grp) return;
+      const botId = toggle.dataset.botToggle;
+      const nextEnabled = toggle.checked;
+      const nextGroups = vaultState.groups.map((g) =>
+        g.id === grp.id
+          ? { ...g, bots: (g.bots || []).map((b) => (b.id === botId ? { ...b, enabled: nextEnabled } : b)) }
+          : g
+      );
+      try {
+        await syncVaultToServer({ persist: false, groupsOverride: nextGroups });
+      } catch (_) {
+        renderVaultSquad();
       }
     };
   }
@@ -2088,11 +2298,41 @@ function bindEvents() {
   };
   $("btnDownloadAutopsy").onclick = () => {
     const blob = new Blob([state.lastAutopsyMarkdown], { type: "text/markdown;charset=utf-8" });
+    const url = URL.createObjectURL(blob);
     const a = document.createElement("a");
-    a.href = URL.createObjectURL(blob);
+    a.href = url;
     a.download = "swanpit_crash_autopsy.md";
     a.click();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
   };
+
+  // Backdrop click & Escape key dismissal for modals (P2 UX)
+  for (const modalId of ["addTraderModal", "autopsyModal"]) {
+    const modalEl = $(modalId);
+    if (modalEl) {
+      modalEl.addEventListener("click", (e) => {
+        if (e.target === modalEl) modalEl.classList.add("hidden");
+      });
+    }
+  }
+  window.addEventListener("keydown", (e) => {
+    if (e.key !== "Escape") return;
+    if ($("keyEditorDrawer") && !$("keyEditorDrawer").classList.contains("hidden")) {
+      closeKeyDrawer();
+      return;
+    }
+    if ($("groupNameBar") && !$("groupNameBar").classList.contains("hidden")) {
+      closeGroupNameBar();
+      return;
+    }
+    if ($("addTraderModal") && !$("addTraderModal").classList.contains("hidden")) {
+      $("addTraderModal").classList.add("hidden");
+      return;
+    }
+    if ($("autopsyModal") && !$("autopsyModal").classList.contains("hidden")) {
+      $("autopsyModal").classList.add("hidden");
+    }
+  });
 
   window.addEventListener("resize", () => {
     kline.render(true);
@@ -2122,6 +2362,9 @@ async function boot() {
     const health = await (await fetch("/api/health", { cache: "no-store" })).json();
     if (health.session_id) state.serverSessionId = health.session_id;
     if (!health.live_mode) {
+      state.liveModeAvailable = false;
+      if ($("btnModeLive")) $("btnModeLive").disabled = true;
+      if ($("btnModeHistorical")) $("btnModeHistorical").disabled = true;
       switchMode("replay");
       return;
     }

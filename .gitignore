@@ -34,6 +34,7 @@ config/bots.local.json
 # Runtime IPC & large local replay files
 *.sock
 *.swanreplay
+*.swancog.jsonl
 !replays/samples/*.swanreplay
 !replays/samples/*.swancog.jsonl
 logs/

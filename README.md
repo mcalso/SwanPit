@@ -53,14 +53,15 @@ Measured on Apple Silicon (`arm64`, Apple Clang 17 `-O3 -mcpu=native`, verified 
    - **Anonymized Cold Wires + Ambient Noise**: God-console shocks strip meta tags and mix indistinguishably with routine neutral financial bulletins.
    - **Private `thought` vs Public `social_post` Split**: Enables authentic **two-faced deception** (e.g., `Whale-Predator` privately dumping into retail bids while publicly posting bullish reassurance).
    - **Information Channel Tiering**: Tier 1 desks (`News-Arb`, `MM-Chief`, `Whale-Predator`, `Contrarian-Fund`) receive direct wires (`0–600ms`); Tier 2 (`Panic-KOL`) receives delayed wires (`2.2s`) and amplifies floor panic; Tier 3 (`Degen-15x`) has **zero direct wire** and must infer crashes from order-book evaporation and Market Square chat.
-4. **Endogenous Market Microstructure**: Zero scripted price manipulation. K-line candles emerge strictly from real matched `TradeEvent`s driven by toxicity-aware market makers, sentiment-modulated **Hawkes self-exciting retail flow**, mean-reversion, and momentum chasers, backed by an $O(\log N)$ indexed liquidation heap and Infinite Backstop Pool.
-5. **Three-Mode Virtual Clock & Bit-for-Bit `.swanreplay`**:
-   - `REALTIME_THEATRE`: Realistic cognitive latency vs microsecond HFT adverse selection.
-   - `ELASTIC_BARRIER` (Bullet Time): Pauses `sim_ts_ns` while woken LLMs think, then releases orders deterministically by `virtual_delay_ns` for fair model-vs-model benchmarking (DeepSeek vs Gemini vs Claude vs Ollama).
-   - `DETERMINISTIC_REPLAY`: Bit-for-bit reproducible binary WAL replay via CLI (`--replay`) or SwanPit Studio's visual timeline scrubber.
-6. **Dual Hardware Profiles & Zero-Key Demo**:
-   - `--eco --profile theatre` (default): `<5%` CPU, `~30 MB` exchange RAM — runs silently on any 8 GB laptop with zero GPU.
-   - `--busy-spin --profile bench`: `1,048,576` pre-allocated order slab (64 MB) for extreme low-latency benchmarking.
+4. **Endogenous Microstructure + Historical Black Swan Arena (Scheme B)**:
+   - **Live Theatre**: Zero scripted price manipulation — K-line candles emerge strictly from matched `TradeEvent`s driven by toxicity-aware market makers, sentiment-modulated **Hawkes self-exciting retail flow**, mean-reversion, and momentum chasers, backed by exact $O(\log N)$ indexed liquidation heaps and an Infinite Backstop Pool.
+   - **Historical Black Swan Arena (Scheme B)**: Replay 5 archived real-market 5-minute crises (`2020-03-12`, `2022 LUNA`, `2022 FTX`, `2023 SVB/USDC`, `2025-10-11`) normalized to a blind `$10,000` opening price with Truman-anonymized wires, adaptive crisis slow-mo, forkable parallel universes (`0%` anchor), full cross-scenario session resets, and Crash Autopsy identity reveals.
+5. **Per-Account Isolated Broker API (`/v1/*`) & Visual 2-Level AI Squad Studio**:
+   - Both built-in desks and external AI/MCP bots authenticate through per-account Bearer tokens (`/v1/*`) enforcing anti-spoof account binding, physical Tier 3 wire blocking (`403`), Tier 2 wire delay, and MM RBAC.
+   - Configure API Keys (`DeepSeek`, `OpenAI`, `Gemini`, `Claude`, `Ollama`, or free `Demo`) and multi-bot AI squads visually in Studio, with optional git-ignored local disk persistence (`config/local/ai_studio_vault.json`, `0600`) and independent per-bot budget caps (default `¥20 RMB` / `~$2.78 USD` per bot).
+6. **Three-Mode Virtual Clock, Bilingual Studio UI & Dual Hardware Profiles**:
+   - `REALTIME_THEATRE`, `ELASTIC_BARRIER` (Bullet Time fair model benchmarking), and bit-for-bit `DETERMINISTIC_REPLAY` with interactive TradingView-style zoom/pan K-Lines, Cumulative Depth Curve + Heatmap, multi-stage concurrent Black Swan event arcs, and live EN / 中文 switching.
+   - `--eco --profile theatre` (default): `<5%` CPU, `~30 MB` exchange RAM on any 8 GB laptop; `--busy-spin --profile bench`: `1,048,576` pre-allocated order slab (64 MB) for low-latency benchmarking.
 
 ---
 
@@ -68,21 +69,22 @@ Measured on Apple Silicon (`arm64`, Apple Clang 17 `-O3 -mcpu=native`, verified 
 
 ```text
 ┌─────────────────────────────────────────────────────────────────────────┐
-│ Process 4: SwanPit Studio (Browser / HiDPI Canvas / HTTP + WebSocket)   │
-│  Endogenous K-Line · L2 Liquidity Heatmap · Order Book · Truman Split   │
-│  PnL Survival Leaderboard · God Console · .swanreplay Timeline Player   │
+│ Process 4: SwanPit Studio (Browser / HiDPI Canvas 2D / EN & 中文 UI)    │
+│  Zoom/Pan K-Line · Depth Curve & Heatmap · Order Book · Truman Split    │
+│  Live Multi-Stage Arcs · Historical Arena · Visual AI Squad Vault       │
 └────────────────────────────────────▲────────────────────────────────────┘
-                                     │ HTTP + WS (25Hz throttled, :8765)
+                                     │ Auth-Hardened HTTP + WS (:8765)
 ┌────────────────────────────────────┴────────────────────────────────────┐
-│ Process 3: swanpit-swarm (Zero-Dep Python asyncio Cognitive Runtime)    │
-│  Event & Elastic-Barrier Scheduler · Market Square Contagion Bus        │
-│  Multi-LLM Router (DeepSeek/Gemini/Claude/Ollama/--demo) · Cost Cap     │
-│  MM Multi-Round Evolution (Markout + 80% SLA) · Crash Autopsy Reporter  │
+│ Process 3: swanpit-swarm (Zero-Dep Python asyncio Runtime & Broker API) │
+│  Per-Account Broker (/v1/*) · Event & Elastic-Barrier Scheduler         │
+│  Historical Arena Runner (Scheme B) · Local 0600 AI Studio Vault        │
+│  Multi-LLM Router (DeepSeek/OpenAI/Gemini/Claude/Ollama/--demo)         │
+│  Market Square Contagion Bus · MM Evolution (SLA) · Crash Autopsy       │
 └──────────────┬─────────────────────────────────────────▲────────────────┘
                │ UDS / TCP Binary POD (proto/wire.hpp)   │ POSIX SHM Ring
 ┌──────────────┼─────────────────────────────────────────┼────────────────┐
 │ Process 2: swanpit-bots (C++20 Fast Algorithmic Muscle)│                │
-│  Avellaneda-Stoikov MM (Toxicity Pull + SLA) · Hawkes Flow · MeanRev    │
+│  Avellaneda-Stoikov MM (Toxicity Pull + SLA) · Hawkes Flow · Scheme B   │
 └──────────────┬─────────────────────────────────────────▲────────────────┘
                │ UDS Binary Orders                       │ Zero-Copy SHM
 ┌──────────────▼─────────────────────────────────────────┴────────────────┐
@@ -104,7 +106,7 @@ cd SwanPit
 ./scripts/run_demo.sh
 ```
 
-Open **`http://127.0.0.1:8765`** in your browser. Click any Black Swan preset (`Custodian Halt`, `Stablecoin Depeg`, `Bridge Exploit`), fire anonymous Human Whale dumps (`DUMP 80` / `NUKE 180`), watch L2 liquidity evaporate on the heatmap, inspect private vs public AI deception, and open the **Crash Autopsy Report**.
+Open **`http://127.0.0.1:8765`** in your browser. Launch concurrent multi-stage Black Swan arcs (`Custodian Halt`, `Stablecoin Depeg`, `Bridge Exploit`), fire anonymous Human Whale orders (`DUMP 200` / `NUKE 500` / `PUMP 200`), switch to **HISTORICAL** to put your AI squad through real archived crises (312 / LUNA / FTX / USDC / 2025-10-11), add custom LLM traders via **+ ADD AI**, and open the **Crash Autopsy Report**.
 
 ### 2. Watch Pre-Recorded Flash Crash Immediately (Offline `.swanreplay` Player)
 
@@ -114,10 +116,12 @@ Open **`http://127.0.0.1:8765`** in your browser. Click any Black Swan preset (`
 
 Opens SwanPit Studio directly with `replays/samples/flash_crash_001.swanreplay` loaded (`206` fills, `100%` peak liquidity evaporation, `10` sub-10μs guardrail saves, `3` cascading liquidations, `$4,951` Backstop absorption, and Whale-Predator two-faced deception) — scrub freely across the timeline!
 
-### 3. Run With Live LLMs (DeepSeek / Gemini / Claude / Local Ollama)
+### 3. Run With Live LLMs (DeepSeek / OpenAI / Gemini / Claude / Local Ollama)
+
+You can either add API Keys & AI squads visually inside Studio (**`+ ADD AI`**) or launch from CLI (independent per-bot hard budget cap defaults to `¥20 RMB` / `~$2.78 USD` per bot; typical 2-min DeepSeek crash costs `< $0.005`):
 
 ```bash
-# DeepSeek (typical 2-min crash cost: < $0.005, hard-capped at $0.05)
+# DeepSeek
 export DEEPSEEK_API_KEY="sk-..."
 ./scripts/run_demo.sh --provider deepseek --clock barrier
 
@@ -137,7 +141,7 @@ export GEMINI_API_KEY="..."
 # Build all C++20 release binaries (exchange, bots, tests, benchmarks)
 make -j4
 
-# Run Phase 1 C++20 test suite (14 tests incl. global operator new Zero-Alloc check)
+# Run C++20 test suite (24 tests incl. Zero-Alloc, margin/liq defenses, SHM & bot tests)
 make test
 
 # Run full C++20 suite under AddressSanitizer + UndefinedBehaviorSanitizer
@@ -146,7 +150,7 @@ make test-asan
 # Run C++20 performance benchmark suite
 make bench
 
-# Run Phase 2 & 3 Python unit + multi-process IPC + WS + replay + crash-isolation tests
+# Run Python security, Broker /v1/*, Historical Arena, multi-process IPC, WS & replay tests (30 tests)
 make test-phase2
 
 # Verify bit-for-bit deterministic CLI replay
@@ -159,29 +163,33 @@ make test-phase2
 
 ```text
 SwanPit/
-├── ARCHITECTURE.md            # Full v0.4 system architecture specification
-├── SDK.md                     # Community bot integration guide (C++/Python/Rust/Go)
+├── ARCHITECTURE.md            # System architecture specification
+├── SDK.md                     # Community bot integration guide (C++/Python/Rust/Go & Broker /v1/*)
 ├── CMakeLists.txt / Makefile  # Zero-warning C++20 build configs
 ├── proto/wire.hpp             # Frozen 16B WireHeader & binary POD protocol
 ├── engine/                    # Process 1: swanpit-exchange (C++20)
 │   ├── include/swanpit/       # types, spsc_ring, order_pool, order_book, risk_engine, telemetry, journal, sequencer, ipc_gateway
 │   ├── src/main.cpp           # Standalone daemon & --replay CLI
-│   ├── tests/test_main.cpp    # 14 unit & integration tests (incl. Zero-Alloc & Flash Crash Cascade)
+│   ├── tests/test_main.cpp    # 24 unit, adversarial risk, SHM & bot tests
 │   └── benchmarks/            # Throughput & latency benchmark suite
-├── bots_cpp/                  # Process 2: swanpit-bots (Avellaneda-Stoikov MM, Hawkes, MeanRev, Momentum)
-├── swarm/                     # Process 3: swanpit-swarm (zero-dep Python asyncio runtime + HTTP/WS server)
+├── bots_cpp/                  # Process 2: swanpit-bots (Avellaneda-Stoikov MM, Hawkes, Scheme B Arb, Momentum)
+├── swarm/                     # Process 3: swanpit-swarm (zero-dep Python asyncio runtime + Broker + WS server)
 │   ├── client/                # Binary wire codec & UDS/TCP/SHM client
-│   ├── personas/              # 6 tiered Truman-isolated trading desks
-│   ├── isolation.py           # EpistemicAuditor, NewsWireFormatter, AmbientNoiseFeed
-│   ├── llm_router.py          # Multi-LLM router + CostTracker + --demo cognitive engine
+│   ├── personas/              # 6 tiered Truman-isolated desks + custom persona builder
+│   ├── broker.py              # Per-account Bearer API_KEY isolated Broker gateway (/v1/*)
+│   ├── historical.py          # Scheme B Historical Black Swan Arena driver & full session reset
+│   ├── vault.py               # Git-ignored 0600 local API Key & AI Squad Vault
+│   ├── isolation.py           # Fixed-point word-boundary EpistemicAuditor & NewsWireFormatter
+│   ├── llm_router.py          # Multi-LLM router + calibrated atomic CostTracker + --demo engine
 │   ├── social_bus.py          # Market Square sentiment contagion bus
 │   ├── scheduler.py           # Event-driven & ELASTIC_BARRIER wakeup coordinator
 │   ├── evolution.py           # Multi-round MM autonomous evolution (Markout + 80% SLA)
 │   ├── replay_reader.py       # Binary .swanreplay + .swancog.jsonl timeline loader
-│   ├── ws_server.py           # Unified HTTP + RFC 6455 WebSocket gateway
-│   └── tests/                 # Phase 2 & 3 unit, IPC, replay, and crash-isolation tests
-├── studio/                    # Process 4: SwanPit Studio dark Bloomberg-style HTML5 Canvas UI
-├── scripts/                   # run_demo.sh, generate_sample_replay.py, generate_bench_chart.py
+│   ├── ws_server.py           # Origin/Token-hardened HTTP + RFC 6455 WebSocket gateway
+│   └── tests/                 # 30 security, IPC, Broker, Historical Arena & replay tests
+├── studio/                    # Process 4: SwanPit Studio bilingual (EN/ZH) HTML5 Canvas 2D terminal
+├── scenarios/                 # 5 archived real 5m historical Black Swan crises (312/LUNA/FTX/USDC/2025-10-11)
+├── scripts/                   # run_demo.sh, fetch_historical_scenarios.py, generate_sample_replay.py
 ├── docs/benchmarks.svg        # Measured performance visualization
 └── replays/samples/           # Out-of-the-box pre-recorded flash crash replay
 ```

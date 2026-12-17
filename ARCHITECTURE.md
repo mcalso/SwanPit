@@ -26,50 +26,51 @@
 
 ```text
 ┌───────────────────────────────────────────────────────────────────────────┐
-│ Process 4: SwanPit Studio (Browser / Canvas / WebGL / WebSocket Client)   │
-│  • 实时 K 线 + 成交带 + L2/L3 盘口深度热力图 + 点差/OBI/累计爆仓仪表盘      │
-│  • AI 交易员市场广场 & 内心独白流 + PnL/存活天梯                           │
-│  • 上帝控制台（黑天鹅新闻注入 / 人类巨鲸下单 / 时间轴录像回放）             │
+│ Process 4: SwanPit Studio (Browser / HiDPI HTML5 Canvas 2D / EN & 中文)   │
+│  • 交互式 K 线 + 成交带 + L2 累计深度曲线/热力图 + 点差/OBI/爆仓仪表盘      │
+│  • 楚门双视角（市场广场 vs 私密独白）+ PnL/存活天梯 + 二级可视化 AI 战队窗  │
+│  • 三模式切换：实时黑天鹅多阶段剧本 / 历史黑天鹅大考(方案B) / 录像时间轴回放 │
 └─────────────────────────────────────▲─────────────────────────────────────┘
-                                      │ WebSocket (20–30Hz 节流快照 + 事件流)
+                                      │ 同源鉴权 HTTP + WS (25Hz 节流, :8765)
 ┌─────────────────────────────────────┴─────────────────────────────────────┐
-│ Process 3: swanpit-swarm (Python asyncio Cognitive Runtime & WS Gateway)  │
-│  • Event-Driven Wakeup Scheduler（盘口剧变/急跌/强平/谣言触发，非盲目轮询） │
-│  • Market Square & Social Contagion Bus（公共发言广场 + 情绪传染衰减）     │
-│  • Multi-LLM Router（DeepSeek / Gemini / Claude / Ollama + 离线 Demo 模式）│
-│  • Action Validator + WebSocket Broadcaster + Crash Autopsy Reporter      │
+│ Process 3: swanpit-swarm (Python asyncio Runtime + Broker /v1/* + Vault)  │
+│  • Per-Account Broker API Gateway (/v1/* Bearer 鉴权隔离，零上帝视角权限)   │
+│  • Event & Elastic-Barrier Scheduler + Historical Arena Runner (方案 B)    │
+│  • Multi-LLM Router (DeepSeek/OpenAI/Gemini/Claude/Ollama/--demo) + 预算锁 │
+│  • Two-Level AI Studio Vault (config/local/ai_studio_vault.json, 0600)    │
+│  • Market Square 情绪传染总线 + Crash Autopsy 复盘报告 + 认知侧车落盘      │
 └───────────────┬─────────────────────────────────────────▲─────────────────┘
                 │ Unix Domain Socket (Binary POD Orders)  │ SHM RingBuffer / UDS
                 │                                         │ (Market Data & Fills)
 ┌───────────────┼─────────────────────────────────────────┼─────────────────┐
 │ Process 2: swanpit-bots (C++20 Fast Algorithmic Clients)│                 │
-│  • Toxicity-Aware Market Makers（Avellaneda-Stoikov + 毒性/波动率撤单）    │
-│  • Momentum / Stop-Loss Chasers + Stochastic Noise Flow                   │
+│  • Avellaneda-Stoikov MM (防交叉 PostOnly / 毒性撤单 / SLA / 低价深度缩放) │
+│  • Hawkes 自激散户流 + Scheme B 套利/均值回归 + 动量追击 (全时钟暂停/复位同步)│
 └───────────────┬─────────────────────────────────────────▲─────────────────┘
-                │ SHM SPSC RingBuffer / Unix Domain Socket│
+                │ UDS / TCP Binary Orders                 │ Zero-Copy POSIX SHM (0600)
 ┌───────────────▼─────────────────────────────────────────┴─────────────────┐
 │ Process 1: swanpit-exchange (C++20 Standalone Perpetual Exchange Daemon)  │
 │  ┌─────────────────────────────────────────────────────────────────────┐  │
-│  │ Hot-Path Sequencer Thread (Pinned Core, Lock-Free, Zero-Alloc)      │  │
-│  │  1. Ingress Sequencer (assigns monotonic seq_no & sim_ts_ns)        │  │
-│  │  2. Pre-Trade Risk & Margin Check                                   │  │
-│  │  3. L3 Price-Time Priority Matching Engine                          │  │
-│  │  4. Mark Price Updater + O(log N) Liquidation Trigger Cascade Loop  │  │
+│  │ Hot-Path Sequencer Thread (Single-Writer, Lock-Free, Zero-Alloc)    │  │
+│  │  1. Ingress Sequencer (monotonic seq_no, sim_ts_ns, ElasticBarrier) │  │
+│  │  2. Pre-Trade Risk, Checked Notional & ReduceOnly Cap Enforcement   │  │
+│  │  3. L3 Price-Time Priority Book (Dynamic Window Re-Anchor + STP)    │  │
+│  │  4. Mark Price + Chained Guardrails + Exact O(log N) Liq Cascade    │  │
 │  └───────────────┬─────────────────────────────────────┬───────────────┘  │
 │                  │ SPSC RingBuffer                     │ SPSC RingBuffer  │
 │  ┌───────────────▼────────────────┐   ┌────────────────▼───────────────┐  │
 │  │ Gateway I/O Thread (epoll/kqueue)│  │ Async Journal Thread (WAL)    │  │
-│  │ • UDS Binary Order/Admin Server │  │ • Append-only .swanreplay file │  │
-│  │ • SHM Market Data Broadcast     │  │ • Zero blocking on hot path    │  │
+│  │ • UDS/TCP Binary Frame Server   │  │ • Append-only .swanreplay file │  │
+│  │ • Atomic Seqlock SHM Broadcast  │  │ • Zero blocking on hot path    │  │
 │  └────────────────────────────────┘   └────────────────────────────────┘  │
 └───────────────────────────────────────────────────────────────────────────┘
 ```
 
 ### 线程与进程职责边界
 - **`swanpit-exchange` 内部仅 3 类线程**：
-  1. **Sequencer / Matching Thread（热路径唯一写者）**：从无锁队列拉取命令 → 校验保证金 → 撮合 → 更新仓位与标记价 → 检查并级联触发强平 → 向广播队列与日志队列推事件。**全程零系统调用、零互斥锁、零堆分配**。
-  2. **Gateway I/O Thread（网络/IPC 边界）**：负责 `kqueue`（macOS）/ `epoll`（Linux）多路复用管理 Unix Domain Socket 连接、二进制帧校验、将指令写入 Ingress SPSC/MPSC 队列，并将 Egress 事件写入 Shared Memory 广播环与 UDS 订阅连接。
-  3. **Journal Writer Thread（异步落盘）**：批量消费二进制事件队列，顺序写入 `.swanreplay` 录像文件（支持 Zstd 块压缩）。
+  1. **Sequencer / Matching Thread（热路径唯一写者）**：从无锁队列拉取命令 → 校验保证金与名义金额溢出 → 撮合 → 更新仓位与标记价 → 检查并级联触发条件哨兵与强平 → 向广播队列与日志队列推事件。**全程零系统调用、零互斥锁、零堆分配**。
+  2. **Gateway I/O Thread（网络/IPC 边界）**：负责 `kqueue`（macOS）/ `epoll`（Linux）多路复用管理 Unix Domain Socket / 回环 TCP 连接、二进制帧与 `rx_buf` 上限校验、将指令写入 Ingress SPSC 队列，并将 Egress 事件写入原子 Seqlock Shared Memory 广播环与 UDS 订阅连接。
+  3. **Journal Writer Thread（异步落盘）**：批量消费二进制事件队列，顺序写入未压缩定长帧 `.swanreplay` 录像文件（支持 100% bit-for-bit 确定性回放）。
 
 ---
 
@@ -128,9 +129,10 @@ struct alignas(64) OrderNode {
 
 ---
 
-## 4. 永续合约机制、费率与连环强平引擎
+## 4. 永续合约机制、费率、连环强平与历史大考双模价格体系
 
-为保持核心精简、专注微观流动性演化，**主动做减法：不引入外部现货指数与资金费率（Funding Rate）**，价格完全由本盘口供需内生形成。
+- **实时剧场模式（Live Theatre）**：零外部预言机与资金费率，价格 100% 由本盘口真实供需内生形成；
+- **历史黑天鹅大考模式（Historical Arena · 方案 B）**：加载本地归档的真实 5 分钟历史危机 K 线（`scenarios/crisis_*.json`，起始价统一归一化至 `$10,000` 并经楚门盲测脱敏），通过 `SetExternalIndexReq (0x0112)` 向 `bots_cpp` 做市商与套利者注入外部现货锚定参考价，同时保留完全内生的永续撮合、AI 踩踏引发的真实基差插针、连环强平，以及随时一键断开锚定分叉出平行宇宙（Fork Universe）与切场全量 Session Reset。
 
 ### 4.1 账户、仓位与 Maker/Taker 费率（Cross-Margin）
 每个 `AccountId` 维护：
@@ -220,7 +222,8 @@ struct WireHeader {
   - `0x0106 UpdateMMParamsReq`（**做市控制面热更新**：供 AI 做市主管实时切换 `bots_cpp` 做市引擎档位与参数：`regime_mode`, `spread_mult`, `gamma`, `depth_scale`, `toxicity_threshold`）
   - `0x0107 UpdateCrowdSentimentReq`（`swanpit-swarm` 周期性将广场综合情绪 `square_sentiment` 同步给 `bots_cpp` 调制 Hawkes 背景散户流偏斜）
   - `0x0110 InjectShockReq`（上帝视角注入黑天鹅新闻：`shock_id, headline_utf8`——**严禁携带上帝元标签下发给交易员**）
-  - `0x0111 ClockControlReq`（暂停、恢复、倍速调节、切换弹性子弹时间、重置模拟）
+  - `0x0111 ClockControlReq`（暂停、恢复、倍速调节、切换弹性子弹时间、全量重置模拟）
+  - `0x0112 SetExternalIndexReq`（历史黑天鹅大考方案 B 外部现货锚定价与权重配置）
 - **Exchange → Client（0x02xx）**：
   - `0x0201 OrderAck` / `0x0202 OrderReject`
   - `0x0203 TradeEvent`（`seq_no, sim_ts_ns, trade_id, price, qty, maker_acct, taker_acct, aggressor_side`）
@@ -229,6 +232,7 @@ struct WireHeader {
   - `0x0206 AccountStateEvent`（持仓、已实现/未实现 PnL、强平价更新）
   - `0x0207 ShockBroadcast`（仅携带标准化财经电报正文与 `sim_ts_ns`，与日常噪音新闻同源同格式广播）
   - `0x0208 GuardrailTriggeredEvent`（C++ 条件哨兵在 `< 10μs` 内完成砍仓/撤单后，异步回传给对应 AI 大脑复盘）
+  - `0x0209 TelemetryEvent` / `0x020A MMParamsBroadcast` / `0x020B CrowdSentimentBroadcast` / `0x020C ClockStateEvent` / `0x020D ExternalIndexBroadcast`
 
 ---
 
@@ -339,35 +343,45 @@ struct WireHeader {
 
 ---
 
-## 9. 仓库目录规划（`/Users/darryl/code/SwanPit`）
+## 9. 仓库目录规划
 
 ```text
 SwanPit/
 ├── ARCHITECTURE.md            # 本架构设计文档（唯一真源）
-├── CMakeLists.txt             # 顶层 C++20 构建配置（Release / Benchmark / Sanitizer）
+├── SDK.md                     # 社区 Bot 接入指南（C++/Python/Rust/Go & Broker /v1/* REST API）
+├── CMakeLists.txt / Makefile  # 零警告 C++20 构建配置
 ├── proto/
-│   └── wire.hpp               # 冻结的二进制 IPC 帧头与消息 POD 定义（单头文件）
+│   └── wire.hpp               # 冻结的 16B 二进制 IPC 帧头与消息 POD 定义（单头文件）
 ├── engine/                    # Process 1: swanpit-exchange (C++20)
 │   ├── include/swanpit/
 │   │   ├── types.hpp          # 定点数、强类型 ID、常量
+│   │   ├── spsc_ring.hpp      # 无锁 SPSC 与原子 Seqlock POSIX SHM 广播环
 │   │   ├── order_pool.hpp     # 预分配无锁/零堆分配内存池
-│   │   ├── order_book.hpp     # L3 Price-Time Priority 订单簿
-│   │   ├── risk_engine.hpp    # 永续保证金、MarkPrice、O(log N) 强平堆
-│   │   ├── sequencer.hpp      # 单写者热路径核心循环
-│   │   ├── journal.hpp        # Append-Only .swanreplay 异步写入与回放器
-│   │   └── ipc_gateway.hpp    # Unix Socket + POSIX SHM 广播网关
+│   │   ├── order_book.hpp     # L3 Price-Time Priority 订单簿（动态重锚定窗口 + STP）
+│   │   ├── risk_engine.hpp    # 永续保证金、精确强平价、O(log N) 强平堆与 ReduceOnly
+│   │   ├── sequencer.hpp      # 单写者热路径核心循环与级联条件哨兵
+│   │   ├── journal.hpp        # Append-Only .swanreplay 异步写入与确定性回放器
+│   │   └── ipc_gateway.hpp    # Unix Socket / TCP + POSIX SHM 广播网关
 │   ├── src/
-│   ├── tests/                 # Catch2 / GoogleTest 单元测试与确定性回归测试
+│   ├── tests/                 # 24 项 C++20 核心、风控对抗、SHM 与机器人单测
 │   └── benchmarks/            # 吞吐量与 p50/p99/p999 延迟压测套件
-├── bots_cpp/                  # Process 2: swanpit-bots (C++20 高频做市商/噪音流)
-├── swarm/                     # Process 3: swanpit-swarm (Python asyncio + LLM + WS)
-│   ├── client/                # 二进制 UDS/SHM 客户端封装
-│   ├── personas/              # 交易员角色配置与模型路由
-│   ├── scheduler.py           # 事件驱动唤醒调度器
-│   ├── social_bus.py          # 市场广场情绪传染图
-│   └── ws_server.py           # 面向 Studio 前端与上帝控制台的 WS 网关
-├── studio/                    # Process 4: 暗黑彭博风实时剧场 & 回放前端
-└── replays/                   # 精选预录闪崩案例（.swanreplay，开箱即看）
+├── bots_cpp/                  # Process 2: swanpit-bots (C++20 高频做市商/Hawkes/Scheme B 套利流)
+├── swarm/                     # Process 3: swanpit-swarm (零依赖 Python asyncio 运行时 + Broker/WS 网关)
+│   ├── client/                # 二进制 UDS/TCP/SHM 客户端封装
+│   ├── personas/              # 6 大层级化楚门交易台与自定义 AI 人设构造器
+│   ├── broker.py              # 账户级 API_KEY 硬隔离 Broker 网关（/v1/*）与薄脚手架
+│   ├── historical.py          # 历史黑天鹅大考驱动（方案 B + 自适应慢放 + 全量切场复位）
+│   ├── vault.py               # 本地 gitignored 二级 AI Studio 密钥与战队组持久化（0600）
+│   ├── isolation.py           # 词边界+定点数收敛认知隔离防火墙与冷电报匿名化
+│   ├── llm_router.py          # 多模型路由 + 原子并发预算锁 + 零 Key 离线 Demo 引擎
+│   ├── scheduler.py           # 事件驱动与弹性屏障唤醒调度器
+│   ├── social_bus.py          # 市场广场情绪传染总线
+│   ├── ws_server.py           # 同源 Origin + Token 鉴权 HTTP/WS 网关（防 CSWSH/CSRF/OOM）
+│   └── tests/                 # 30+ 项安全、IPC、Broker、历史大考与回放自动化回归测试
+├── studio/                    # Process 4: 暗黑彭博风双语（中/英）实时剧场、历史大考与回放前端
+├── scenarios/                 # 5 场真实 5 分钟历史黑天鹅归档（312 / LUNA / FTX / USDC / 2025-10-11）
+├── scripts/                   # run_demo.sh, fetch_historical_scenarios.py, generate_sample_replay.py
+└── replays/samples/           # 精选预录闪崩案例（.swanreplay + .swancog.jsonl，开箱即看）
 ```
 
 ---
@@ -375,9 +389,9 @@ SwanPit/
 ## 10. 分阶段实施路线图与验收标准
 
 ### Phase 0：架构冻结与工程脚手架（已完成）
-- [x] 确定项目命名 `SwanPit`、独立仓库路径 `/Users/darryl/code/SwanPit`
-- [x] 完成 `ARCHITECTURE.md`（v0.4 Final 封版：涵盖 C++20 零堆分配 L3 撮合、轻量化永续强平+无限保险基金、STP、费率与 MM SLA、Markout、内生 K 线与资金缩放、楚门 4 层隔离、微秒条件哨兵、三模式时钟与 `--eco/--busy-spin` 硬件档位）
-- [x] 冻结 `proto/wire.hpp` 与 `CMakeLists.txt` / `Makefile`，完成 Phase 1 交付与验收
+- [x] 确定项目命名 `SwanPit`，冻结 `proto/wire.hpp`、`CMakeLists.txt` 与 `Makefile`
+- [x] 完成 `ARCHITECTURE.md`（涵盖 C++20 零堆分配 L3 撮合、永续强平+无限保险基金、STP、费率与 MM SLA、Markout、内生 K 线与方案 B 历史大考、楚门 4 层隔离、微秒条件哨兵、Broker `/v1/*` 网关、三模式时钟与 `--eco/--busy-spin` 硬件档位）
+- [x] 冻结 `proto/wire.hpp` 与 `CMakeLists.txt` / `Makefile`，完成全栈交付与验收
 
 ### Phase 1：C++20 交易所核心 + 参数化做市商 + 条件哨兵 + 压测（已完成）
 - **交付物**：`swanpit-exchange` 独立二进制（含 `--eco / --busy-spin` 双档位、STP、Maker/Taker 费率、无限保险基金强平兜底、`Standing Guardrails` 微秒哨兵、`1s/5s/15s` Markout 遥测与三模式时钟骨架）+ `bots_cpp` 参数化做市商（含 Uptime SLA 统计与 `UpdateMMParamsReq` 热切档位）+ Hawkes 自激噪音流与均值回归背景流 + 完整单测 + Benchmark。

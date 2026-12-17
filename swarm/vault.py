@@ -161,6 +161,7 @@ class AIStudioVault:
         self.vault_path = os.path.abspath(vault_path or DEFAULT_VAULT_PATH)
         self.save_keys: bool = False
         self.saved_on_disk: bool = False
+        self.has_unsaved_changes: bool = False
         self._keys: list[dict[str, Any]] = [_default_builtin_key()]
         self._groups: list[dict[str, Any]] = _default_starter_groups()
         self._persisted_key_ids: set[str] = set()
@@ -191,6 +192,7 @@ class AIStudioVault:
             self._keys = self._normalize_keys(raw.get("keys"), existing_map={})
             self._groups = self._normalize_groups(raw.get("groups"))
             self.saved_on_disk = True
+            self.has_unsaved_changes = False
             self._persisted_key_ids = {
                 k["id"] for k in self._keys if not k.get("builtin") and bool(k.get("api_key"))
             }
@@ -345,6 +347,7 @@ class AIStudioVault:
             "version": 1,
             "save_keys": self.save_keys,
             "saved_on_disk": self.saved_on_disk,
+            "has_unsaved_changes": self.has_unsaved_changes,
             "vault_path": self._rel_display_path(),
             "keys": pub_keys,
             "groups": copy.deepcopy(self._groups),
@@ -374,6 +377,8 @@ class AIStudioVault:
 
         if persist:
             self._write_disk()
+        else:
+            self.has_unsaved_changes = True
         return self.public_state()
 
     def _write_disk(self) -> None:
@@ -420,6 +425,7 @@ class AIStudioVault:
             raise
 
         self.saved_on_disk = True
+        self.has_unsaved_changes = False
         self._persisted_key_ids = persisted_ids
 
     def get_group(self, group_id: str) -> Optional[dict[str, Any]]:

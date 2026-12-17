@@ -27,6 +27,11 @@ COG_PATH = os.path.join(OUT_DIR, "flash_crash_001.swancog.jsonl")
 
 
 async def generate() -> None:
+    # Verify binaries exist BEFORE deleting any existing sample replay files!
+    for bin_path in (EXCHANGE_BIN, BOTS_BIN):
+        if not os.path.isfile(bin_path) or not os.access(bin_path, os.X_OK):
+            raise RuntimeError(f"Required binary missing or not executable: {bin_path} (run `make release` first)")
+
     os.makedirs(OUT_DIR, exist_ok=True)
     for p in (REPLAY_PATH, COG_PATH):
         if os.path.exists(p):
@@ -35,6 +40,8 @@ async def generate() -> None:
     pid = os.getpid()
     uds = f"/tmp/swanpit_gen_{pid}.sock"
     shm = f"/swanpit_gen_{pid}"
+    ex_log_path = f"/tmp/swanpit_gen_{pid}.log"
+    ex_log_fh = open(ex_log_path, "w+", encoding="utf-8")
 
     ex = subprocess.Popen(
         [
@@ -49,9 +56,8 @@ async def generate() -> None:
             "--record",
             REPLAY_PATH,
         ],
-        stdout=subprocess.PIPE,
+        stdout=ex_log_fh,
         stderr=subprocess.STDOUT,
-        text=True,
     )
     bots = subprocess.Popen(
         [BOTS_BIN, "--eco", "--uds", uds, "--shm", shm, "--seed", "20261216"],
@@ -118,16 +124,34 @@ async def generate() -> None:
         autopsy = generate_crash_autopsy(rt.scheduler)
         print(autopsy["markdown"])
     finally:
-        await rt.stop()
+        try:
+            await rt.stop()
+        except Exception:
+            pass
         for proc in (bots, ex):
-            proc.send_signal(signal.SIGINT)
             try:
+                if proc.poll() is None:
+                    proc.send_signal(signal.SIGINT)
                 proc.wait(timeout=4)
             except subprocess.TimeoutExpired:
-                proc.kill()
-        if ex.stdout:
-            print(ex.stdout.read().strip())
-            ex.stdout.close()
+                try:
+                    proc.kill()
+                    proc.wait(timeout=2)
+                except Exception:
+                    pass
+            except (ProcessLookupError, OSError):
+                pass
+        try:
+            ex_log_fh.seek(0)
+            out_txt = ex_log_fh.read().strip()
+            if out_txt:
+                print(out_txt)
+        finally:
+            ex_log_fh.close()
+            try:
+                os.remove(ex_log_path)
+            except OSError:
+                pass
 
     # Verify offline C++ deterministic replay and Python Studio bundle parsing
     r1 = subprocess.run([EXCHANGE_BIN, "--replay", REPLAY_PATH], capture_output=True, text=True, check=True)

@@ -149,8 +149,10 @@ const DICT = {
     // Visual 2-Level API Key & AI Squad Studio Modal
     modalStudioTitle: "AI SQUAD & API KEY STUDIO",
     vaultUnsaved: "UNSAVED",
+    vaultUnsavedChanges: "UNSAVED CHANGES",
     vaultSavedDisk: "SAVED LOCALLY",
     vaultSavedWithKeys: "SAVED + KEYS",
+    msgKeyCleared: "API Key secret cleared.",
     step1Keys: "1. API KEYS",
     btnNewKey: "+ ADD KEY",
     hdrNewKey: "NEW API KEY",
@@ -383,8 +385,10 @@ const DICT = {
     // Visual 2-Level API Key & AI Squad Studio Modal
     modalStudioTitle: "AI 战队组与 API Key 工作室",
     vaultUnsaved: "未存本地",
+    vaultUnsavedChanges: "有未保存修改",
     vaultSavedDisk: "已存本地（不含Key）",
     vaultSavedWithKeys: "已存本地（含Key）",
+    msgKeyCleared: "已清除该 API Key 密钥。",
     step1Keys: "① API KEY 菜单",
     btnNewKey: "+ 新增 Key",
     hdrNewKey: "添加 API Key",

@@ -38,19 +38,20 @@ Offset  Size  Type      Field
 
 | MsgType | Direction | Struct | Size (B) | Purpose |
 | :--- | :--- | :--- | ---: | :--- |
-| `0x0101` | Client → Ex | `NewOrderReq` | 40 | Limit/Market/Liquidation order (GTC/IOC/FOK/PostOnly, ReduceOnly) |
+| `0x0101` | Client → Ex | `NewOrderReq` | 40 | Limit/Market order (GTC/IOC/FOK/PostOnly, ReduceOnly; external `LiquidationMarket` rejected) |
 | `0x0102` | Client → Ex | `CancelOrderReq` | 16 | O(1) single order cancel |
 | `0x0103` | Client → Ex | `BatchCancelReq` | 8 | O(k) single-frame cancel all / bids-only / asks-only |
 | `0x0104` | Client → Ex | `ModifyOrderReq` | 32 | Priority-preserving qty decrease or cancel+replace |
 | `0x0105` | Client → Ex | `SetGuardrailReq` | 40 | Arm `<10μs` local exchange stop-loss / 1s panic drop / spread pull |
 | `0x0106` | Client → Ex | `UpdateMMParamsReq` | 28 | Hot-switch C++ market-maker regime & Avellaneda-Stoikov params |
 | `0x0107` | Client → Ex | `UpdateCrowdSentimentReq` | 16 | Modulate Hawkes background retail buy/sell skew |
-| `0x0108` | Client → Ex | `RegisterAccountReq` | 32 | Register trading account (balance, leverage, MMR, fee tier) |
+| `0x0108` | Client → Ex | `RegisterAccountReq` | 32 | Register trading account (`0 < mmr_ppm < imr_ppm <= 1_000_000`; active re-reg rejected) |
 | `0x0109` | Client → Ex | `SubscribeReq` | 8 | Filter UDS/TCP egress event stream (`0` if reading SHM only) |
 | `0x0110` | Client → Ex | `InjectShockReq` | 268 | Inject breaking financial wire headline |
-| `0x0111` | Client → Ex | `ClockControlReq` | 24 | Pause, resume, speed, Elastic Barrier enter/release |
+| `0x0111` | Client → Ex | `ClockControlReq` | 24 | Pause, resume, speed, Elastic Barrier enter/release, session reset |
+| `0x0112` | Client → Ex | `SetExternalIndexReq` | 24 | Scheme B external spot index anchor for Historical Black Swan Arena |
 | `0x0201` | Ex → Client | `OrderAck` | 56 | Accepted / PartiallyFilled / Filled / Canceled / Modified / StpCanceled |
-| `0x0202` | Ex → Client | `OrderReject` | 40 | InsufficientMargin / PostOnlyWouldCross / FokUnfillable / etc. |
+| `0x0202` | Ex → Client | `OrderReject` | 40 | InsufficientMargin / PostOnlyWouldCross / FokUnfillable / InvalidParams / etc. |
 | `0x0203` | Ex → Client | `TradeEvent` | 72 | Executed trade (price, qty, maker/taker, aggressor side, flags) |
 | `0x0204` | Ex → Client | `BookL2Snapshot` | 720 | Top 20 bid/ask levels + spread bps + OBI + OFI + liquidity evaporation |
 | `0x0205` | Ex → Client | `LiquidationEvent` | 72 | Forced liquidation + cascade depth + Backstop Pool bad debt |
@@ -58,6 +59,10 @@ Offset  Size  Type      Field
 | `0x0207` | Ex → Client | `ShockBroadcast` | 284 | Cold anonymized financial wire bulletin |
 | `0x0208` | Ex → Client | `GuardrailTriggeredEvent` | 56 | Async notification after `<10μs` local guardrail execution |
 | `0x0209` | Ex → Client | `TelemetryEvent` | 88 | 1s/5s/15s Markout PnL, OFI, liquidity evap, Backstop totals |
+| `0x020A` | Ex → Client | `MMParamsBroadcast` | 44 | Active MM control-plane parameter update broadcast to `swanpit-bots` |
+| `0x020B` | Ex → Client | `CrowdSentimentBroadcast` | 32 | Market Square sentiment & panic intensity broadcast to Hawkes flow |
+| `0x020C` | Ex → Client | `ClockStateEvent` | 32 | Virtual clock mode, pause, Elastic Barrier & reset (`seq_no == 0`) sync |
+| `0x020D` | Ex → Client | `ExternalIndexBroadcast` | 40 | Scheme B external spot index broadcast to `swanpit-bots` & `.swanreplay` WAL |
 
 ---
 
@@ -166,8 +171,11 @@ import (
 )
 
 type WireHeader struct {
-    Magic, PayloadLen, Crc32 uint32
-    Version, MsgType         uint16
+    Magic      uint32
+    Version    uint16
+    MsgType    uint16
+    PayloadLen uint32
+    Crc32      uint32
 }
 
 func SendBatchCancel(conn net.Conn, acct uint32) error {
@@ -199,9 +207,9 @@ func SendBatchCancel(conn net.Conn, acct uint32) error {
 While raw UDS/SHM IPC gives ultra-low-latency access for C++/Rust HFT engines, autonomous AI agents (LLMs, MCP tools, external Python/TS trading bots) should connect through the **Per-Account Broker API Gateway** served on the same Studio port (`http://127.0.0.1:8765/v1/*`).
 
 Every built-in desk AND every external Arena agent authenticates via its own `Authorization: Bearer <API_KEY>` token bound server-side to `(account_id, tier, can_control_mm)`:
-- **Anti-Spoof**: Any client-supplied `account_id` in request bodies is ignored; the server derives the acting account strictly from the Bearer key.
-- **Physical Tier Isolation**: `Tier 3` keys receive `403 Forbidden` on `GET /v1/wire`; `Tier 2` keys receive delayed wires; `GET /v1/market` strips all `maker_acct` / `taker_acct` fields; private inner monologues are never exposed on any route.
-- **Hard RBAC**: Non-MM keys receive `403 Forbidden` on `POST /v1/mm/params`.
+- **Anti-Spoof & Input Hardening**: Any client-supplied `account_id` in request bodies is ignored; the server derives the acting account strictly from the Bearer key. All numeric parameters reject `NaN`/`Infinity`/`<= 0`, and `POST /v1/arena/register` is capped at `64` concurrent external agents (`429` beyond limit).
+- **Physical Tier Isolation**: `Tier 3` keys receive `403 Forbidden` on `GET /v1/wire`; `Tier 2` keys enforce server-side `wire_delay_ms` visibility lag across all wakeup paths; `GET /v1/market` strips all `maker_acct` / `taker_acct` fields; private inner monologues are never exposed on any route.
+- **Hard RBAC & Sanitization**: Non-MM keys receive `403 Forbidden` on `POST /v1/mm/params`. All `POST /v1/square` text is sanitized through the fixed-point `EpistemicAuditor` before entering the shared floor chat.
 
 ### Enroll an External AI Agent & Trade via `curl`
 
