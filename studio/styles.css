@@ -591,6 +591,63 @@ html, body {
 }
 .mini-label { font-family: var(--mono); font-size: 9.5px; }
 
+/* Historical Black Swan Arena Console */
+.hist-bar {
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  gap: 7px;
+  padding: 8px 10px;
+  height: 100%;
+}
+.hist-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.hist-group {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+.hist-select {
+  min-width: 210px;
+  max-width: 275px;
+}
+.hist-check {
+  font-size: 10px !important;
+  gap: 4px !important;
+  white-space: nowrap;
+}
+.hist-progress-wrap {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 9.5px;
+}
+.hist-progress-track {
+  width: 74px;
+  height: 5px;
+  background: var(--bg-0);
+  border: 1px solid var(--border-hi);
+  border-radius: 3px;
+  overflow: hidden;
+}
+.hist-progress-fill {
+  height: 100%;
+  width: 0%;
+  background: var(--cyan);
+  transition: width 0.2s linear;
+}
+.hist-telemetry-row {
+  padding-top: 4px;
+  border-top: 1px solid rgba(30, 42, 59, 0.7);
+}
+
 /* Replay Bar */
 .replay-bar {
   display: flex;

@@ -98,6 +98,8 @@ class SwarmScheduler:
         self.peak_liq_evap_pct: float = 0.0
         self.peak_spread_bps: float = 0.0
         self.manual_mm_override_until_ns: int = 0
+        self.price_move_threshold: float = 0.0085
+        self.suppress_ambient_noise: bool = False
         self.ongoing_crises_provider: Optional[Callable[[], list[WireBulletin]]] = None
 
         # Hard Per-Account API_KEY Broker Gateway + thin per-agent scaffolds
@@ -391,7 +393,7 @@ class SwarmScheduler:
                 continue
 
             move_pct = abs(snap.mark_price - st.last_mark_at_wakeup) / float(st.last_mark_at_wakeup)
-            if move_pct >= 0.0085:  # >= 0.85% meaningful price move (avoids calm noise hyperventilation)
+            if move_pct >= self.price_move_threshold:
                 to_wake.append(p.agent_id)
                 reason_map[p.agent_id] = f"PRICE_MOVE_PCT:{move_pct * 100:.2f}%"
                 continue
@@ -671,7 +673,7 @@ class SwarmScheduler:
     async def _ambient_noise_loop(self) -> None:
         while self._running:
             await asyncio.sleep(self.ambient_noise_interval_s)
-            if not self.client.is_connected:
+            if not self.client.is_connected or self.suppress_ambient_noise:
                 continue
             self._noise_shock_id += 1
             headline = self._noise_feed.next_headline()

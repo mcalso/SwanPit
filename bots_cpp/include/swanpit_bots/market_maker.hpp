@@ -97,6 +97,26 @@ public:
     is_eliminated_ = (ev.is_eliminated != 0);
   }
 
+  void on_external_index(const SetExternalIndexReq& req) noexcept {
+    const PriceTick prev_idx = ext_index_price_;
+    ext_index_price_ = (req.index_price > 0) ? req.index_price : 0;
+    ext_anchor_weight_ = std::clamp(
+        static_cast<double>(req.anchor_weight_ppm) / static_cast<double>(kRateScale),
+        0.0,
+        1.0);
+    ext_vol_bps_ = std::clamp(static_cast<double>(req.volatility_bps), 0.0, 200.0);
+    if (ext_index_price_ > 0 && prev_idx > 0) {
+      const double move_bps =
+          std::abs(static_cast<double>(ext_index_price_ - prev_idx)) /
+          static_cast<double>(prev_idx) * 10'000.0;
+      if (move_bps >= 6.0) {
+        force_refresh_ = true;
+      }
+    } else if (ext_index_price_ != prev_idx) {
+      force_refresh_ = true;
+    }
+  }
+
   void set_position_qty(QtyLot pos) noexcept { position_qty_ = pos; }
 
   void on_trade(const TradeEvent& ev) noexcept {
@@ -120,18 +140,30 @@ public:
                         OnNewOrderFn&& on_new_order) {
     if (is_eliminated_) return;
 
-    // Anchor fair mid to executed trade truth (last_trade_price) rather than MM's own
-    // un-traded skewed mid_price (prevents self-referential exponential quote-drift runaway!).
-    const PriceTick ref_mid = snap.last_trade_price > 0
-                                  ? snap.last_trade_price
-                                  : (snap.mark_price > 0 ? snap.mark_price : snap.mid_price);
+    // Anchor fair mid to executed trade truth (last_trade_price) in pure endogenous mode,
+    // or blend with external historical Spot Index Price in Scheme B Historical Arena!
+    const PriceTick local_ref = snap.last_trade_price > 0
+                                    ? snap.last_trade_price
+                                    : (snap.mark_price > 0 ? snap.mark_price : snap.mid_price);
+    PriceTick ref_mid = local_ref;
+    if (ext_index_price_ > 0) {
+      if (local_ref > 0) {
+        ref_mid = std::max<PriceTick>(
+            1,
+            static_cast<PriceTick>(std::llround(
+                ext_anchor_weight_ * static_cast<double>(ext_index_price_) +
+                (1.0 - ext_anchor_weight_) * static_cast<double>(local_ref))));
+      } else {
+        ref_mid = ext_index_price_;
+      }
+    }
     if (ref_mid <= 0) return;
 
     update_volatility(ref_mid);
 
     // Assess real-time toxicity from OFI and realized volatility
     const int32_t ofi = snap.ofi_ppm;
-    const double vol_bps = std::sqrt(ewma_var_bps2_);
+    const double vol_bps = std::max(std::sqrt(ewma_var_bps2_), ext_vol_bps_ * 0.45);
     const int32_t pull_thresh = std::max<int32_t>(cfg_.toxicity_threshold_ppm, 850'000);
     const bool extreme_vol = (vol_bps >= cfg_.vol_pull_threshold_bps);
     const bool elevated_vol = (vol_bps >= cfg_.vol_widen_threshold_bps);
@@ -342,6 +374,9 @@ private:
   bool is_eliminated_ = false;
   bool force_refresh_ = true;
   PriceTick last_price_ = 0;
+  PriceTick ext_index_price_ = 0;
+  double ext_anchor_weight_ = 0.0;
+  double ext_vol_bps_ = 0.0;
   double ewma_var_bps2_ = 9.0; // Initial 3 bps std
   SimTimeNs last_quote_ts_ns_ = 0;
   ClientOrderId next_coid_ = 100'000;

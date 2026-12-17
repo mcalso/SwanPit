@@ -20,6 +20,7 @@ import urllib.parse
 from typing import Any, Awaitable, Callable, Optional
 
 from .broker import AgentBrokerGateway, BrokerError
+from .historical import DEFAULT_SCENARIOS_DIR, list_scenarios
 from .replay_reader import list_replay_files, load_replay_bundle, resolve_replay_path
 from .vault import AIStudioVault
 
@@ -289,6 +290,12 @@ class SwanPitWSServer:
         if path == "/api/replays":
             replays = list_replay_files(self.replays_dir)
             body = json.dumps({"replays": replays}, ensure_ascii=False).encode("utf-8")
+            await self._send_http(writer, "200 OK", "application/json; charset=utf-8", body)
+            return
+
+        if path == "/api/scenarios":
+            scenarios = list_scenarios(DEFAULT_SCENARIOS_DIR)
+            body = json.dumps({"scenarios": scenarios}, ensure_ascii=False).encode("utf-8")
             await self._send_http(writer, "200 OK", "application/json; charset=utf-8", body)
             return
 

@@ -48,6 +48,7 @@ enum class MsgType : uint16_t {
   SubscribeReq = 0x0109,
   InjectShockReq = 0x0110,
   ClockControlReq = 0x0111,
+  SetExternalIndexReq = 0x0112,
 
   // Exchange -> Client (0x02xx)
   OrderAck = 0x0201,
@@ -62,6 +63,7 @@ enum class MsgType : uint16_t {
   MMParamsBroadcast = 0x020A,
   CrowdSentimentBroadcast = 0x020B,
   ClockStateEvent = 0x020C,
+  ExternalIndexBroadcast = 0x020D,
 };
 
 enum class Side : uint8_t {
@@ -273,6 +275,16 @@ struct ClockControlReq {
   uint64_t step_ns;         // Used by StepSimNs
 };
 
+// External Spot Index Anchor (Scheme B Historical Black Swan Arena)
+// index_price == 0 disables external anchoring (pure endogenous mode).
+struct SetExternalIndexReq {
+  PriceTick index_price;     // External spot index price tick (0 = disabled)
+  int32_t anchor_weight_ppm; // 0..1,000,000 weight toward external spot index in MM quoting
+  int32_t volatility_bps;    // Optional bar realized volatility hint in bps
+  uint8_t mode_flags;        // bit0: active, bit1: suppress random micro-wave drift
+  uint8_t reserved[7];
+};
+
 // ---------------- Exchange -> Client (0x02xx) ----------------
 
 struct OrderAck {
@@ -430,10 +442,18 @@ struct ClockStateEvent {
   uint64_t active_barrier_id;
 };
 
+struct ExternalIndexBroadcast {
+  SeqNo seq_no;
+  SimTimeNs sim_ts_ns;
+  SetExternalIndexReq index;
+};
+
 #pragma pack(pop)
 
 // Compile-time invariants
 static_assert(sizeof(WireHeader) == 16, "WireHeader must be exactly 16 bytes");
+static_assert(sizeof(SetExternalIndexReq) == 24, "SetExternalIndexReq must be 24 bytes");
+static_assert(sizeof(ExternalIndexBroadcast) == 40, "ExternalIndexBroadcast must be 40 bytes");
 static_assert(std::is_trivially_copyable_v<WireHeader>);
 static_assert(std::is_trivially_copyable_v<NewOrderReq>);
 static_assert(std::is_trivially_copyable_v<CancelOrderReq>);

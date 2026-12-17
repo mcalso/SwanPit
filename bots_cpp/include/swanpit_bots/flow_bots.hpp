@@ -67,6 +67,13 @@ public:
     excitation_r_ = std::min(20.0, excitation_r_ + 0.5);
   }
 
+  void on_external_index(const SetExternalIndexReq& req) noexcept {
+    suppress_micro_wave_ = (req.index_price > 0) && ((req.mode_flags & 0x02U) != 0);
+    if (suppress_micro_wave_) {
+      micro_wave_ = 0.0;
+    }
+  }
+
   // Advances Hawkes intensity over dt and emits 0 or 1 market taker order.
   template <typename OnNewOrderFn>
   bool step(SimTimeNs sim_ts_ns, const BookL2Snapshot& snap, OnNewOrderFn&& on_new_order) noexcept {
@@ -92,10 +99,14 @@ public:
     // Self-excite on own arrival
     excitation_r_ = std::min(25.0, excitation_r_ + 1.0);
 
-    // Mean-reverting Ornstein-Uhlenbeck micro-wave (short-lived symmetric ripples, never 20s one-way dumps)
-    micro_wave_ *= std::exp(-0.65 * dt_sec);
-    if (rng_.uniform01() < std::min(0.40, dt_sec * 1.2)) {
-      micro_wave_ = std::clamp(micro_wave_ + (rng_.uniform01() * 2.0 - 1.0) * 0.14, -0.14, 0.14);
+    // Mean-reverting Ornstein-Uhlenbeck micro-wave (suppressed during Historical Arena so background noise doesn't fight spot index)
+    if (!suppress_micro_wave_) {
+      micro_wave_ *= std::exp(-0.65 * dt_sec);
+      if (rng_.uniform01() < std::min(0.40, dt_sec * 1.2)) {
+        micro_wave_ = std::clamp(micro_wave_ + (rng_.uniform01() * 2.0 - 1.0) * 0.14, -0.14, 0.14);
+      }
+    } else {
+      micro_wave_ = 0.0;
     }
 
     // Sentiment skews buy probability from 0.50 (neutral) to 0.15 (-1.0) or 0.85 (+1.0)
@@ -145,6 +156,7 @@ private:
   double panic_intensity_ = 0.0;
   double excitation_r_ = 0.0;
   double micro_wave_ = 0.0;
+  bool suppress_micro_wave_ = false;
   SimTimeNs last_ts_ns_ = 0;
   ClientOrderId next_coid_ = 200'000;
 };
@@ -167,9 +179,48 @@ class MeanReversionBot {
 public:
   explicit MeanReversionBot(const MeanReversionConfig& cfg = MeanReversionConfig{}) : cfg_(cfg) {}
 
+  void on_external_index(const SetExternalIndexReq& req) noexcept {
+    ext_index_price_ = (req.index_price > 0) ? req.index_price : 0;
+    ext_anchor_weight_ = std::clamp(
+        static_cast<double>(req.anchor_weight_ppm) / static_cast<double>(kRateScale),
+        0.0,
+        1.0);
+  }
+
   template <typename OnNewOrderFn>
   bool step(SimTimeNs sim_ts_ns, const BookL2Snapshot& snap, OnNewOrderFn&& on_new_order) noexcept {
     if (snap.mid_price <= 0 || snap.best_bid <= 0 || snap.best_ask <= 0) return false;
+
+    // Scheme B Cross-Venue Arbitrageur: when external historical Spot Index is active,
+    // trade across local perp spread whenever local last/mid diverges from spot index,
+    // printing genuine L3 executions while still letting AI whales punch temporary basis wicks!
+    if (ext_index_price_ > 0 && ext_anchor_weight_ > 0.05) {
+      const uint64_t arb_cd = 90'000'000ULL; // 90ms cross-venue arbitrage cadence
+      if (last_fire_ts_ > 0 && sim_ts_ns < last_fire_ts_ + arb_cd) return false;
+      const double local_px = static_cast<double>(
+          snap.last_trade_price > 0 ? snap.last_trade_price : snap.mid_price);
+      const double target_px = static_cast<double>(ext_index_price_);
+      const double basis_bps = (local_px - target_px) / target_px * 10'000.0;
+      const double trigger_bps = std::max(3.0, 12.0 * (1.0 - ext_anchor_weight_ * 0.7));
+      if (std::abs(basis_bps) < trigger_bps) return false;
+
+      last_fire_ts_ = sim_ts_ns;
+      // Scale clip proportionally to basis & anchor strength (bounded so AI whales can still widen basis!)
+      const double scale = std::clamp((std::abs(basis_bps) / 15.0) * ext_anchor_weight_, 0.35, 3.5);
+      const QtyLot clip = std::max<QtyLot>(
+          kQtyScale, static_cast<QtyLot>(std::llround(static_cast<double>(cfg_.order_qty) * scale)));
+      NewOrderReq ord{};
+      ord.client_order_id = ++next_coid_;
+      ord.account_id = cfg_.account_id;
+      ord.side = (basis_bps > 0.0) ? Side::Sell : Side::Buy;
+      ord.order_type = OrderType::Market;
+      ord.tif = TimeInForce::IOC;
+      ord.price = 0;
+      ord.qty = clip;
+      on_new_order(ord);
+      return true;
+    }
+
     if (anchor_px_ <= 0.0) {
       anchor_px_ = static_cast<double>(snap.mid_price);
       return false;
@@ -204,6 +255,8 @@ public:
 private:
   MeanReversionConfig cfg_{};
   double anchor_px_ = 0.0;
+  PriceTick ext_index_price_ = 0;
+  double ext_anchor_weight_ = 0.0;
   SimTimeNs last_fire_ts_ = 0;
   ClientOrderId next_coid_ = 300'000;
 };

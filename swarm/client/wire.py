@@ -32,6 +32,7 @@ class MsgType(IntEnum):
     SubscribeReq = 0x0109
     InjectShockReq = 0x0110
     ClockControlReq = 0x0111
+    SetExternalIndexReq = 0x0112
 
     # Exchange -> Client (0x02xx)
     OrderAck = 0x0201
@@ -46,6 +47,7 @@ class MsgType(IntEnum):
     MMParamsBroadcast = 0x020A
     CrowdSentimentBroadcast = 0x020B
     ClockStateEvent = 0x020C
+    ExternalIndexBroadcast = 0x020D
 
 
 class Side(IntEnum):
@@ -166,6 +168,7 @@ _REGISTER_ACCT_STRUCT = struct.Struct("<IIqiiiB3x")
 _SUBSCRIBE_STRUCT = struct.Struct("<II")
 _INJECT_SHOCK_STRUCT = struct.Struct(f"<QHH{MAX_HEADLINE_BYTES}s")
 _CLOCK_CTRL_STRUCT = struct.Struct("<BB2xiQQ")
+_SET_EXT_INDEX_STRUCT = struct.Struct("<qiiB7x")
 
 _ORDER_ACK_STRUCT = struct.Struct("<QQQQIB3xqq")
 _ORDER_REJECT_STRUCT = struct.Struct("<QQQQIB3x")
@@ -184,6 +187,7 @@ _TELEMETRY_EV_STRUCT = struct.Struct("<QQIIqqqiiiiqQQ")
 _MM_PARAMS_BC_STRUCT = struct.Struct("<QQ" + _UPDATE_MM_STRUCT.format[1:])
 _SENTIMENT_BC_STRUCT = struct.Struct("<QQ" + _UPDATE_SENTIMENT_STRUCT.format[1:])
 _CLOCK_STATE_STRUCT = struct.Struct("<QQBBBBiQ")
+_EXT_INDEX_BC_STRUCT = struct.Struct("<QQ" + _SET_EXT_INDEX_STRUCT.format[1:])
 
 
 # ---------------- Client -> Exchange POD dataclasses ----------------
@@ -366,6 +370,29 @@ class ClockControlReq:
             self.barrier_id,
             self.step_ns,
         )
+
+
+@dataclass(slots=True)
+class SetExternalIndexReq:
+    index_price: int = 0
+    anchor_weight_ppm: int = 850_000
+    volatility_bps: int = 0
+    mode_flags: int = 0x03
+
+    def pack(self) -> bytes:
+        return _SET_EXT_INDEX_STRUCT.pack(
+            self.index_price,
+            self.anchor_weight_ppm,
+            self.volatility_bps,
+            self.mode_flags,
+        )
+
+
+@dataclass(slots=True)
+class ExternalIndexBroadcast:
+    seq_no: int
+    sim_ts_ns: int
+    index: SetExternalIndexReq
 
 
 # ---------------- Exchange -> Client POD dataclasses ----------------
@@ -623,6 +650,10 @@ def decode_event(msg_type: MsgType, payload: bytes | memoryview) -> Any:
         seq, ts, mode, paused, barrier, _res, speed, bid = _CLOCK_STATE_STRUCT.unpack_from(payload)
         return ClockStateEvent(seq, ts, ClockMode(mode), bool(paused), bool(barrier), speed, bid)
 
+    if msg_type == MsgType.ExternalIndexBroadcast:
+        seq, ts, idx_px, weight, vol, flags = _EXT_INDEX_BC_STRUCT.unpack_from(payload)
+        return ExternalIndexBroadcast(seq, ts, SetExternalIndexReq(idx_px, weight, vol, flags))
+
     return None
 
 
@@ -640,6 +671,8 @@ STRUCT_SIZES = {
     "SubscribeReq": _SUBSCRIBE_STRUCT.size,
     "InjectShockReq": _INJECT_SHOCK_STRUCT.size,
     "ClockControlReq": _CLOCK_CTRL_STRUCT.size,
+    "SetExternalIndexReq": _SET_EXT_INDEX_STRUCT.size,
+    "ExternalIndexBroadcast": _EXT_INDEX_BC_STRUCT.size,
     "OrderAck": _ORDER_ACK_STRUCT.size,
     "OrderReject": _ORDER_REJECT_STRUCT.size,
     "TradeEvent": _TRADE_EVENT_STRUCT.size,

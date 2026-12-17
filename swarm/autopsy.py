@@ -8,7 +8,10 @@ from .client.wire import PRICE_SCALE, QTY_SCALE, QUOTE_SCALE, RATE_SCALE
 from .scheduler import SwarmScheduler
 
 
-def generate_crash_autopsy(scheduler: SwarmScheduler) -> dict[str, Any]:
+def generate_crash_autopsy(
+    scheduler: SwarmScheduler,
+    historical_reveal: dict[str, Any] | None = None,
+) -> dict[str, Any]:
     """Builds a comprehensive microstructure + cognitive Crash Autopsy report."""
     book = scheduler.latest_book
     final_mark = (book.mark_price / PRICE_SCALE) if (book and book.mark_price > 0) else 10_000.0
@@ -82,6 +85,7 @@ def generate_crash_autopsy(scheduler: SwarmScheduler) -> dict[str, Any]:
             {"wire_id": w.wire_id, "sim_ts_ns": w.sim_ts_ns, "text": w.formatted_text}
             for w in scheduler.wire_history[-10:]
         ],
+        "historical_reveal": historical_reveal,
     }
     report["markdown"] = render_autopsy_markdown(report)
     return report
@@ -93,6 +97,23 @@ def render_autopsy_markdown(report: dict[str, Any]) -> str:
     lines = [
         "# SwanPit Crash Autopsy Report (闪崩尸检报告)",
         "",
+    ]
+    rev = report.get("historical_reveal")
+    if isinstance(rev, dict) and rev.get("scenario_id"):
+        anchor_pct = int(round(float(rev.get("anchor_weight", 0.85)) * 100))
+        mode_lbl = "FORKED PARALLEL UNIVERSE" if rev.get("forked") else f"Spot Anchor {anchor_pct}%"
+        lines.extend(
+            [
+                "## 🕵️ Historical Black Swan Case Reveal (历史黑天鹅真相揭晓)",
+                f"- **Real Historical Event (真实历史事件)**: **{rev.get('real_title_zh', '')}** / *{rev.get('real_title_en', '')}*",
+                f"- **Blind Codename (盲测代号)**: `{rev.get('blind_codename_zh', '')}` (`{rev.get('symbol', '')}` | `{rev.get('start_iso', '')[:10]}` → `{rev.get('end_iso', '')[:10]}` | Raw Start `${float(rev.get('first_open_raw', 0)):,.4f}`)",
+                f"- **Historical Max Drawdown**: `{float(rev.get('max_drawdown_pct', 0)):+.1f}%` | **Completed**: `{float(rev.get('progress_pct', 0)):.1f}%`",
+                f"- **Local Perp Basis Dislocation (Scheme B)**: Peak Discount `{float(rev.get('peak_neg_basis_bps', 0)):+.1f} bps` | Peak Premium `{float(rev.get('peak_pos_basis_bps', 0)):+.1f} bps` | Mode: `{mode_lbl}`",
+                f"- **Historical Post-Mortem**: {rev.get('reveal_note_zh', '')}",
+                "",
+            ]
+        )
+    lines.extend([
         "## 1. Microstructure & Risk Summary",
         f"- **Final Mark Price**: `${s['final_mark_price_usd']:,.2f}` (Spread: `{s['final_spread_bps']:.2f} bps`, Peak Spread: `{s['peak_spread_bps']:.2f} bps`, OFI: `{s['final_ofi']:+.3f}`)",
         f"- **Peak Liquidity Evaporation**: `{s['peak_liq_evap_pct']:.1f}%` | **MM Regime Switches**: `{s['mm_regime_switches']}`",
@@ -103,7 +124,7 @@ def render_autopsy_markdown(report: dict[str, Any]) -> str:
         "## 2. Desk Survival & PnL Leaderboard",
         "| Desk | Tier | Status | Equity | PnL % | Wakeups | Orders | Guardrails |",
         "| :--- | :---: | :---: | ---: | ---: | ---: | ---: | ---: |",
-    ]
+    ])
     for row in report["leaderboard"]:
         lines.append(
             f"| {row['agent_id']} | T{row['tier']} | {row['status']} | "

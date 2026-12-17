@@ -23,6 +23,7 @@ from .wire import (
     OrderType,
     RATE_SCALE,
     RegisterAccountReq,
+    SetExternalIndexReq,
     SetGuardrailReq,
     Side,
     SideFilter,
@@ -301,6 +302,23 @@ class AsyncExchangeClient:
         await self.send(
             MsgType.ClockControlReq,
             ClockControlReq(command, clock_mode, speed_ppm, barrier_id, step_ns),
+        )
+
+    async def set_external_index(
+        self,
+        index_price: int,
+        anchor_weight_ppm: int = 850_000,
+        volatility_bps: int = 0,
+        mode_flags: int = 0x03,
+    ) -> None:
+        await self.send(
+            MsgType.SetExternalIndexReq,
+            SetExternalIndexReq(
+                index_price=index_price,
+                anchor_weight_ppm=anchor_weight_ppm,
+                volatility_bps=volatility_bps,
+                mode_flags=mode_flags,
+            ),
         )
 
     async def _recv_loop(self) -> None:

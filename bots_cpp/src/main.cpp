@@ -210,6 +210,16 @@ int main(int argc, char** argv) {
             hawkes.on_sentiment_update(sb.sentiment);
           }
           break;
+        case MsgType::ExternalIndexBroadcast:
+          if (ev.payload_len == sizeof(ExternalIndexBroadcast)) {
+            ExternalIndexBroadcast eb{};
+            std::memcpy(&eb, ev.payload, sizeof(eb));
+            mm1.on_external_index(eb.index);
+            mm2.on_external_index(eb.index);
+            hawkes.on_external_index(eb.index);
+            mean_rev.on_external_index(eb.index);
+          }
+          break;
         default:
           break;
       }

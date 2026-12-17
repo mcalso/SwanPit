@@ -75,7 +75,7 @@ const depthCurve = new CumulativeDepthChart($("depthCanvas"));
 const heatmap = new DepthHeatmapChart($("depthCanvas"));
 
 const state = {
-  mode: "live", // live | replay
+  mode: "live", // live | historical | replay
   depthView: "curve", // curve | heatmap
   ws: null,
   connState: "connecting", // connecting | live | reconnecting | replay
@@ -85,6 +85,8 @@ const state = {
   replayPlaying: false,
   lastSpreadBps: 0,
   activeArcs: [],
+  scenarios: [],
+  historicalState: null,
   simBaseNs: null,
   lastSimTsNs: 0,
   tradeCount: 0,
@@ -97,6 +99,10 @@ const state = {
   lastAutopsyMarkdown: "",
   latestReplayAutopsy: null,
 };
+
+function isLiveSessionMode() {
+  return state.mode === "live" || state.mode === "historical";
+}
 
 function initDeskMap() {
   state.desks.clear();
@@ -208,6 +214,8 @@ function refreshDynamicI18n() {
   updateSentimentBar(state.crowdSentiment);
   renderLeaderboard();
   renderEventArcs(state.activeArcs);
+  if (typeof renderScenarioSelector === "function") renderScenarioSelector();
+  if (typeof renderHistoricalState === "function") renderHistoricalState(state.historicalState);
   if (typeof renderStudioModal === "function" && $("addTraderModal") && !$("addTraderModal").classList.contains("hidden")) {
     renderStudioModal();
   }
@@ -359,7 +367,7 @@ function ingestEvent(type, data, isFastForward = false) {
   // Auto-reset entire Studio UI when swanpit-exchange restarts (sim_ts_ns jumps backwards)
   if (
     !isFastForward &&
-    state.mode === "live" &&
+    isLiveSessionMode() &&
     data.sim_ts_ns &&
     state.lastSimTsNs > 0 &&
     data.sim_ts_ns + 5e9 < state.lastSimTsNs
@@ -453,6 +461,10 @@ function ingestEvent(type, data, isFastForward = false) {
     if (Array.isArray(data.active_arcs)) {
       state.activeArcs = data.active_arcs;
       renderEventArcs(state.activeArcs);
+    }
+    if (data.historical_state) {
+      state.historicalState = data.historical_state;
+      renderHistoricalState(state.historicalState);
     }
     const hasServerMarkers = Array.isArray(data.kline_markers);
     for (const w of data.recent_wires || []) {
@@ -659,6 +671,23 @@ function ingestEvent(type, data, isFastForward = false) {
     return;
   }
 
+  if (type === "historical_reset") {
+    kline.reset();
+    $("tapeList").innerHTML = "";
+    state.simBaseNs = null;
+    if (data.historical_state) {
+      state.historicalState = data.historical_state;
+      renderHistoricalState(state.historicalState);
+    }
+    return;
+  }
+
+  if (type === "historical_state") {
+    state.historicalState = data;
+    renderHistoricalState(data);
+    return;
+  }
+
   if (type === "mm_control") {
     pushWireLog(
       "mm-card",
@@ -728,14 +757,14 @@ function ingestEvent(type, data, isFastForward = false) {
 // ---------------- WebSocket Connection ----------------
 
 function connectLiveWS() {
-  if (state.mode !== "live") return;
+  if (!isLiveSessionMode()) return;
   const proto = location.protocol === "https:" ? "wss:" : "ws:";
   const url = `${proto}//${location.host}/ws`;
   const ws = new WebSocket(url);
   state.ws = ws;
 
   ws.onopen = async () => {
-    if (state.ws !== ws || state.mode !== "live") {
+    if (state.ws !== ws || !isLiveSessionMode()) {
       ws.close();
       return;
     }
@@ -758,7 +787,7 @@ function connectLiveWS() {
   };
 
   ws.onmessage = (evt) => {
-    if (state.ws !== ws || state.mode !== "live") return;
+    if (state.ws !== ws || !isLiveSessionMode()) return;
     try {
       const msg = JSON.parse(evt.data);
       ingestEvent(msg.type, msg.data !== undefined ? msg.data : msg, false);
@@ -767,13 +796,13 @@ function connectLiveWS() {
 
   ws.onclose = () => {
     if (state.ws !== ws) return;
-    if (state.mode === "live") {
+    if (isLiveSessionMode()) {
       state.connState = "reconnecting";
       const pill = $("connPill");
       pill.textContent = t("connReconnecting");
       pill.className = "pill pill-warn";
       setTimeout(() => {
-        if (state.mode === "live") connectLiveWS();
+        if (isLiveSessionMode()) connectLiveWS();
       }, 1500);
     }
   };
@@ -862,14 +891,110 @@ async function loadSelectedReplay(autoPlay = false) {
   if (autoPlay && state.mode === "replay") replayCtrl.play();
 }
 
+// ---------------- Historical Black Swan Arena (Scheme B) ----------------
+
+async function fetchScenarios() {
+  try {
+    const resp = await fetch("/api/scenarios", { cache: "no-store" });
+    if (!resp.ok) return;
+    const data = await resp.json();
+    state.scenarios = Array.isArray(data.scenarios) ? data.scenarios : [];
+    renderScenarioSelector();
+  } catch (_) {}
+}
+
+function renderScenarioSelector() {
+  const sel = $("selScenario");
+  if (!sel) return;
+  const prevVal = sel.value;
+  const isZh = getLang() === "zh";
+  const blind = Boolean($("chkHistBlind")?.checked);
+  if (!state.scenarios.length) {
+    sel.innerHTML = `<option value="">(no scenarios archived)</option>`;
+    return;
+  }
+  sel.innerHTML = state.scenarios
+    .map((sc) => {
+      const title = blind
+        ? (isZh ? sc.blind_codename_zh : sc.blind_codename_en)
+        : (isZh ? sc.real_title_zh : sc.real_title_en);
+      const days = sc.stats?.duration_days ?? "";
+      const dd = sc.stats?.max_drawdown_pct ?? 0;
+      const meta = blind ? `${days}d` : `${days}d · ${Number(dd).toFixed(0)}%`;
+      return `<option value="${escHtml(sc.id)}">${escHtml(title)} (${meta})</option>`;
+    })
+    .join("");
+  if (prevVal && state.scenarios.some((s) => s.id === prevVal)) {
+    sel.value = prevVal;
+  }
+}
+
+function renderHistoricalState(st) {
+  const clockEl = $("histClockPill");
+  const phaseEl = $("histPhasePill");
+  const basisEl = $("histBasisPill");
+  const fillEl = $("histProgressFill");
+  const pctEl = $("histProgressTxt");
+  const pauseBtn = $("btnHistPause");
+  const stopBtn = $("btnHistStop");
+  if (!clockEl || !phaseEl || !basisEl) return;
+
+  if (!st || !st.active) {
+    clockEl.textContent = "Day 1 · 00:00 UTC";
+    phaseEl.textContent = t("histReady");
+    phaseEl.className = "pill pill-neutral mono";
+    basisEl.textContent = `${t("histSpotLbl")} — · ${t("histBasisLbl")} +0.0 bps`;
+    basisEl.className = "pill pill-neutral mono";
+    if (fillEl) fillEl.style.width = "0%";
+    if (pctEl) pctEl.textContent = "0%";
+    pauseBtn?.classList.add("hidden");
+    stopBtn?.classList.add("hidden");
+    return;
+  }
+
+  clockEl.textContent = st.hist_clock || "Day 1 · 00:00 UTC";
+  const phaseMap = {
+    pre_event: ["histPhasePre", "pill-neutral"],
+    peak: ["histPhasePeak", "pill-err"],
+    aftermath: ["histPhaseAfter", "pill-live"],
+    forked: ["histPhaseForked", "pill-warn"],
+    completed: ["histPhaseDone", "pill-live"],
+  };
+  const [pKey, pCls] = phaseMap[st.phase] || ["histReady", "pill-neutral"];
+  phaseEl.textContent = t(pKey);
+  phaseEl.className = `pill ${pCls} mono`;
+
+  const spot = Number(st.spot_index_usd || 0);
+  const basis = Number(st.basis_bps || 0);
+  basisEl.textContent = `${t("histSpotLbl")} $${spot.toLocaleString("en-US", { minimumFractionDigits: 1, maximumFractionDigits: 1 })} · ${t("histBasisLbl")} ${basis >= 0 ? "+" : ""}${basis.toFixed(1)} bps`;
+  basisEl.className = `pill mono ${basis <= -25 ? "pill-err" : basis >= 25 ? "pill-live" : "pill-neutral"}`;
+
+  const pct = Math.max(0, Math.min(100, Number(st.progress_pct || 0)));
+  if (fillEl) fillEl.style.width = `${pct.toFixed(1)}%`;
+  if (pctEl) pctEl.textContent = `${pct.toFixed(0)}%`;
+
+  if (pauseBtn) {
+    pauseBtn.classList.remove("hidden");
+    pauseBtn.textContent = t(st.paused ? "btnResume" : "btnPause");
+  }
+  stopBtn?.classList.remove("hidden");
+
+  if ($("selScenario") && st.scenario_id) {
+    $("selScenario").value = st.scenario_id;
+  }
+}
+
 function switchMode(newMode) {
   if (newMode === state.mode) return;
+  const prevMode = state.mode;
   state.mode = newMode;
   $("btnModeLive").classList.toggle("active", newMode === "live");
+  if ($("btnModeHistorical")) $("btnModeHistorical").classList.toggle("active", newMode === "historical");
   $("btnModeReplay").classList.toggle("active", newMode === "replay");
   $("liveConsoleView").classList.toggle("hidden", newMode !== "live");
+  if ($("historicalConsoleView")) $("historicalConsoleView").classList.toggle("hidden", newMode !== "historical");
   $("replayConsoleView").classList.toggle("hidden", newMode !== "replay");
-  if ($("btnAddTrader")) $("btnAddTrader").classList.toggle("hidden", newMode !== "live");
+  if ($("btnAddTrader")) $("btnAddTrader").classList.toggle("hidden", !isLiveSessionMode());
 
   if (newMode === "replay") {
     if (state.ws) {
@@ -883,7 +1008,17 @@ function switchMode(newMode) {
     $("clockModePill").textContent = t("clockDeterministic");
     resetVisualState();
     populateReplaySelector(true);
-  } else {
+    return;
+  }
+
+  // Switching between live <-> historical keeps the live WS alive!
+  if (newMode === "historical") {
+    fetchScenarios();
+  } else if (prevMode === "historical" && state.historicalState?.active) {
+    sendGodCmd({ cmd: "historical_control", action: "stop" });
+  }
+
+  if (prevMode === "replay" || !state.ws || state.ws.readyState !== WebSocket.OPEN) {
     state.connState = "connecting";
     replayCtrl.cancelPendingLoad();
     replayCtrl.pause();
@@ -1355,7 +1490,87 @@ function bindEvents() {
   onLangChange(() => refreshDynamicI18n());
 
   $("btnModeLive").onclick = () => switchMode("live");
+  if ($("btnModeHistorical")) $("btnModeHistorical").onclick = () => switchMode("historical");
   $("btnModeReplay").onclick = () => switchMode("replay");
+
+  // Historical Black Swan Arena Controls (Scheme B)
+  if ($("chkHistBlind")) {
+    $("chkHistBlind").onchange = () => {
+      renderScenarioSelector();
+      if (state.historicalState?.active) {
+        sendGodCmd({ cmd: "historical_control", action: "blind_mode", value: $("chkHistBlind").checked });
+      }
+    };
+  }
+  if ($("btnHistStart")) {
+    $("btnHistStart").onclick = () => {
+      const sid = $("selScenario")?.value;
+      if (!sid) return;
+      sendGodCmd({
+        cmd: "start_historical",
+        scenario_id: sid,
+        start_offset: $("selHistStart")?.value || "pre_shock",
+        speed: Number($("selHistSpeed")?.value) || 2.5,
+        anchor_weight: Number($("selHistAnchor")?.value ?? 0.85),
+        blind_mode: Boolean($("chkHistBlind")?.checked),
+        auto_slowmo: Boolean($("chkHistSlowmo")?.checked),
+      });
+    };
+  }
+  if ($("btnHistPause")) {
+    $("btnHistPause").onclick = () => {
+      const isPaused = Boolean(state.historicalState?.paused);
+      sendGodCmd({ cmd: "historical_control", action: isPaused ? "resume" : "pause" });
+    };
+  }
+  if ($("btnHistStop")) {
+    $("btnHistStop").onclick = () => sendGodCmd({ cmd: "historical_control", action: "stop" });
+  }
+  if ($("selHistSpeed")) {
+    $("selHistSpeed").onchange = (e) => {
+      if (state.historicalState?.active) {
+        sendGodCmd({ cmd: "historical_control", action: "speed", value: Number(e.target.value) });
+      }
+    };
+  }
+  if ($("selHistAnchor")) {
+    $("selHistAnchor").onchange = (e) => {
+      if (state.historicalState?.active) {
+        sendGodCmd({ cmd: "historical_control", action: "anchor", value: Number(e.target.value) });
+      }
+    };
+  }
+  if ($("chkHistSlowmo")) {
+    $("chkHistSlowmo").onchange = (e) => {
+      if (state.historicalState?.active) {
+        sendGodCmd({ cmd: "historical_control", action: "auto_slowmo", value: e.target.checked });
+      }
+    };
+  }
+  document.querySelectorAll("[data-hist-jump]").forEach((btn) => {
+    btn.onclick = () => {
+      if (state.historicalState?.active) {
+        sendGodCmd({ cmd: "historical_control", action: "jump", value: btn.dataset.histJump });
+      } else {
+        if ($("selHistStart")) $("selHistStart").value = btn.dataset.histJump;
+        $("btnHistStart")?.click();
+      }
+    };
+  });
+  if ($("btnHistFork")) {
+    $("btnHistFork").onclick = () => {
+      if ($("selHistAnchor")) $("selHistAnchor").value = "0.0";
+      if (state.historicalState?.active) {
+        sendGodCmd({ cmd: "historical_control", action: "detach_fork" });
+      }
+    };
+  }
+  if ($("btnHistWhaleDump")) {
+    $("btnHistWhaleDump").onclick = () => sendGodCmd({ cmd: "human_whale_order", side: "sell", qty: 200 });
+  }
+  if ($("btnHistWhalePump")) {
+    $("btnHistWhalePump").onclick = () => sendGodCmd({ cmd: "human_whale_order", side: "buy", qty: 200 });
+  }
 
   document.querySelectorAll(".tf-btn[data-tf]").forEach((btn) => {
     btn.onclick = () => {
@@ -1512,7 +1727,7 @@ function bindEvents() {
   // Visual 2-Level API Key & AI Squad Studio Modal wiring
   if ($("btnAddTrader")) {
     $("btnAddTrader").onclick = () => {
-      if (state.mode !== "live") return;
+      if (!isLiveSessionMode()) return;
       openAddTraderModal();
     };
   }
@@ -1673,7 +1888,7 @@ function bindEvents() {
   }
   if ($("btnLaunchSingleBot")) {
     $("btnLaunchSingleBot").onclick = () => {
-      if (state.mode !== "live" || !state.ws || state.ws.readyState !== WebSocket.OPEN) {
+      if (!isLiveSessionMode() || !state.ws || state.ws.readyState !== WebSocket.OPEN) {
         showStudioFeedback("err", t("msgLiveOnly"));
         return;
       }
@@ -1827,7 +2042,7 @@ function bindEvents() {
   }
   if ($("btnLaunchGroup")) {
     $("btnLaunchGroup").onclick = () => {
-      if (state.mode !== "live" || !state.ws || state.ws.readyState !== WebSocket.OPEN) {
+      if (!isLiveSessionMode() || !state.ws || state.ws.readyState !== WebSocket.OPEN) {
         showStudioFeedback("err", t("msgLiveOnly"));
         return;
       }
@@ -1845,7 +2060,7 @@ function bindEvents() {
 
   // Autopsy Modal
   $("btnAutopsy").onclick = () => {
-    if (state.mode === "live" && state.ws && state.ws.readyState === WebSocket.OPEN) {
+    if (isLiveSessionMode() && state.ws && state.ws.readyState === WebSocket.OPEN) {
       sendGodCmd({ cmd: "get_autopsy" });
     } else if (state.latestReplayAutopsy && state.latestReplayAutopsy.markdown) {
       showAutopsyModal(state.latestReplayAutopsy.markdown);
@@ -1904,6 +2119,7 @@ async function boot() {
 
   connectLiveWS();
   populateReplaySelector(false);
+  fetchScenarios();
 }
 
 boot();

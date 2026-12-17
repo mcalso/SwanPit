@@ -15,6 +15,7 @@
         <div class="brand-mark">SWAN<span>PIT</span></div>
         <div class="mode-switch" role="tablist">
           <button id="btnModeLive" class="mode-btn active" data-mode="live" data-i18n="modeLive">LIVE THEATRE</button>
+          <button id="btnModeHistorical" class="mode-btn" data-mode="historical" data-i18n="modeHistorical">HISTORICAL</button>
           <button id="btnModeReplay" class="mode-btn" data-mode="replay" data-i18n="modeReplay">REPLAY PLAYER</button>
         </div>
         <span id="connPill" class="pill pill-warn" data-i18n="connConnecting">CONNECTING</span>
@@ -179,6 +180,65 @@
                 <button class="chip chip-mm chip-amber" data-mm="DEFENSIVE_WIDEN" data-i18n="mmWiden">WIDEN</button>
                 <button class="chip chip-mm chip-red" data-mm="PULL_ALL_BIDS" data-i18n="mmPullBids">PULL BIDS</button>
                 <button class="chip chip-mm chip-red" data-mm="PULL_ALL" data-i18n="mmPullAll">PULL ALL</button>
+              </div>
+            </div>
+          </div>
+
+          <div id="historicalConsoleView" class="hist-bar hidden">
+            <div class="hist-row">
+              <div class="hist-group">
+                <span class="block-title" data-i18n="hdrHistArena">HISTORICAL BLACK SWAN ARENA</span>
+                <select id="selScenario" class="mini-select hist-select"></select>
+                <select id="selHistStart" class="mini-select" data-i18n-title="histStartTip" title="Choose entry point in the historical timeline">
+                  <option value="pre_shock" selected data-i18n="histStartPreShock">2h Pre-Shock</option>
+                  <option value="full" data-i18n="histStartFull">2d Before (Full)</option>
+                  <option value="peak" data-i18n="histStartPeak">Crisis Peak</option>
+                </select>
+                <select id="selHistAnchor" class="mini-select" data-i18n-title="histAnchorTip" title="Scheme B: External Spot Index anchor weight for arbitrage MM">
+                  <option value="0.90" data-i18n="anchorStrong">Anchor 90% (Strict)</option>
+                  <option value="0.85" selected data-i18n="anchorBalanced">Anchor 85% (Scheme B)</option>
+                  <option value="0.55" data-i18n="anchorLoose">Anchor 55% (Deep Wicks)</option>
+                  <option value="0.0" data-i18n="anchorFork">0% Fork Universe</option>
+                </select>
+                <label class="check-row hist-check" data-i18n-title="histBlindTip" title="Hide real historical event name in UI until Crash Autopsy reveal (AI agents are ALWAYS blind)">
+                  <input id="chkHistBlind" type="checkbox" checked />
+                  <span data-i18n="lblHistBlind">Blind Test</span>
+                </label>
+              </div>
+              <div class="hist-group">
+                <button id="btnHistStart" class="btn btn-green-outline btn-xs" data-i18n="btnHistStart">▶ START EXAM</button>
+                <button id="btnHistPause" class="btn btn-ghost btn-xs hidden" data-i18n="btnPause">PAUSE</button>
+                <button id="btnHistStop" class="btn btn-red-outline btn-xs hidden" data-i18n="btnHistStop">STOP</button>
+              </div>
+            </div>
+
+            <div class="hist-row hist-telemetry-row">
+              <div class="hist-group">
+                <span id="histClockPill" class="pill pill-neutral mono">Day 1 · 00:00 UTC</span>
+                <span id="histPhasePill" class="pill pill-neutral mono" data-i18n="histReady">READY</span>
+                <span id="histBasisPill" class="pill pill-neutral mono">SPOT — · BASIS +0.0 bps</span>
+                <div class="hist-progress-wrap" title="Historical timeline progress">
+                  <div class="hist-progress-track"><div id="histProgressFill" class="hist-progress-fill"></div></div>
+                  <span id="histProgressTxt" class="mono muted">0%</span>
+                </div>
+              </div>
+              <div class="hist-group">
+                <select id="selHistSpeed" class="mini-select">
+                  <option value="1">1x</option>
+                  <option value="2.5" selected>2.5x</option>
+                  <option value="5">5x</option>
+                  <option value="10">10x</option>
+                </select>
+                <label class="check-row hist-check">
+                  <input id="chkHistSlowmo" type="checkbox" checked />
+                  <span data-i18n="lblAutoSlowmo">Auto Slow-Mo</span>
+                </label>
+                <button class="chip" data-hist-jump="full" data-i18n="jmpFull">-2D</button>
+                <button class="chip" data-hist-jump="pre_shock" data-i18n="jmpPreShock">PRE</button>
+                <button class="chip chip-red" data-hist-jump="peak" data-i18n="jmpPeak">PEAK</button>
+                <button class="chip chip-amber" id="btnHistFork" data-i18n="btnHistFork">FORK</button>
+                <button class="chip chip-red" id="btnHistWhaleDump" data-i18n="btnDump80">DUMP 200</button>
+                <button class="chip chip-green" id="btnHistWhalePump" data-i18n="btnPump80">PUMP 200</button>
               </div>
             </div>
           </div>

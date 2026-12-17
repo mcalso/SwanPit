@@ -1,0 +1,436 @@
+"""Historical Black Swan Arena Runner (Scheme B: External Spot Index Anchor + Endogenous Perp).
+
+Loads archived offline real-market 5m OHLCV scenarios from `scenarios/*.json` and drives
+`swanpit-exchange` & `swanpit-bots` via `SetExternalIndexReq` while firing chronologically
+aligned Truman-anonymized historical wires.
+
+Design highlights:
+  - Anti-memorization Truman blindness: normalized $10,000 base price, relative Day/Hour clock,
+    and anonymized historical headlines (zero real dates/coin names/person names in AI prompts).
+  - Adaptive Crisis Slow-Mo: glides briskly over calm pre/post-event days and automatically slows
+    down during peak crash windows so AI desks have room to debate, trade, and battle.
+  - Real Endogenous Basis Tracking: continuously records perp-vs-spot basis blowout caused by
+    AI panic dumps, Human Whale orders, and MM bid-pulls for the Crash Autopsy reveal!
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+from typing import Any, Awaitable, Callable, Optional
+
+from .client.ipc_client import AsyncExchangeClient
+from .client.wire import PRICE_SCALE, RATE_SCALE
+
+_REPO_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+DEFAULT_SCENARIOS_DIR = os.path.join(_REPO_ROOT, "scenarios")
+
+
+def list_scenarios(scenarios_dir: str = DEFAULT_SCENARIOS_DIR) -> list[dict[str, Any]]:
+    """Lists all archived historical Black Swan scenarios with summary metadata."""
+    if not os.path.isdir(scenarios_dir):
+        return []
+    out: list[dict[str, Any]] = []
+    for fname in sorted(os.listdir(scenarios_dir)):
+        if not fname.endswith(".json"):
+            continue
+        fpath = os.path.join(scenarios_dir, fname)
+        if not os.path.isfile(fpath):
+            continue
+        try:
+            with open(fpath, "r", encoding="utf-8") as fh:
+                doc = json.load(fh)
+            if not isinstance(doc, dict) or not doc.get("id") or not doc.get("bars"):
+                continue
+            out.append(
+                {
+                    "id": doc["id"],
+                    "symbol": doc.get("symbol", ""),
+                    "interval_min": int(doc.get("interval_min", 5)),
+                    "start_iso": doc.get("start_iso", ""),
+                    "end_iso": doc.get("end_iso", ""),
+                    "first_open_raw": float(doc.get("first_open_raw", 10_000.0)),
+                    "blind_codename_zh": doc.get("blind_codename_zh", doc["id"]),
+                    "blind_codename_en": doc.get("blind_codename_en", doc["id"]),
+                    "real_title_zh": doc.get("real_title_zh", doc["id"]),
+                    "real_title_en": doc.get("real_title_en", doc["id"]),
+                    "archetype_zh": doc.get("archetype_zh", ""),
+                    "archetype_en": doc.get("archetype_en", ""),
+                    "reveal_note_zh": doc.get("reveal_note_zh", ""),
+                    "reveal_note_en": doc.get("reveal_note_en", ""),
+                    "stats": doc.get("stats", {}),
+                    "key_indices": doc.get("key_indices", {}),
+                    "wire_count": len(doc.get("wires") or []),
+                }
+            )
+        except Exception:
+            continue
+    return out
+
+
+def load_scenario_bundle(
+    scenario_id: str, scenarios_dir: str = DEFAULT_SCENARIOS_DIR
+) -> Optional[dict[str, Any]]:
+    """Loads a full archived historical scenario bundle safely by ID."""
+    clean_id = os.path.basename(str(scenario_id or "").strip())
+    if not clean_id or ".." in clean_id or "/" in clean_id:
+        return None
+    path = os.path.join(scenarios_dir, f"{clean_id}.json")
+    if not os.path.isfile(path):
+        return None
+    with open(path, "r", encoding="utf-8") as fh:
+        doc = json.load(fh)
+    return doc if isinstance(doc, dict) else None
+
+
+def format_relative_hist_clock(rel_min: float) -> str:
+    """Formats relative elapsed minutes into a Truman-clean clock ('Day 2 · 14:55 UTC')."""
+    total_m = max(0, int(round(rel_min)))
+    day = (total_m // 1440) + 1
+    rem = total_m % 1440
+    hh = rem // 60
+    mm = rem % 60
+    return f"Day {day} · {hh:02d}:{mm:02d} UTC"
+
+
+class HistoricalScenarioRunner:
+    """Drives Scheme B historical scenarios against the live C++20 exchange."""
+
+    def __init__(
+        self,
+        client: AsyncExchangeClient,
+        *,
+        scenarios_dir: str = DEFAULT_SCENARIOS_DIR,
+        get_local_perp_price: Optional[Callable[[], float]] = None,
+        on_state_broadcast: Optional[Callable[[dict[str, Any]], Awaitable[None]]] = None,
+        on_wire_inject: Optional[Callable[[str], Awaitable[None]]] = None,
+        on_mode_change: Optional[Callable[[bool], None]] = None,
+    ) -> None:
+        self.client = client
+        self.scenarios_dir = scenarios_dir
+        self._get_local_perp_price = get_local_perp_price
+        self._on_state_broadcast = on_state_broadcast
+        self._on_wire_inject = on_wire_inject
+        self._on_mode_change = on_mode_change
+
+        self.active: bool = False
+        self.bundle: Optional[dict[str, Any]] = None
+        self.blind_mode: bool = True
+        self.bar_idx: int = 0
+        self.paused: bool = False
+        self.speed: float = 2.5          # 5m bars per wall-clock second (calm pace)
+        self.auto_slowmo: bool = True    # slows smoothly during peak crisis window
+        self.anchor_weight: float = 0.85 # Scheme B MM external spot anchor weight
+        self.forked: bool = False        # True when user cuts anchor -> parallel universe!
+        self.finished: bool = False
+
+        self.spot_index_usd: float = 10_000.0
+        self.peak_neg_basis_bps: float = 0.0
+        self.peak_pos_basis_bps: float = 0.0
+        self._fired_wire_indices: set[int] = set()
+        self._task: Optional[asyncio.Task[None]] = None
+
+    def public_state(self) -> dict[str, Any]:
+        if not self.active or self.bundle is None:
+            return {
+                "active": False,
+                "scenario_id": "",
+                "blind_mode": self.blind_mode,
+            }
+        bars = self.bundle.get("bars") or []
+        total = len(bars)
+        idx = max(0, min(self.bar_idx, max(0, total - 1)))
+        cur_bar = bars[idx] if bars else [0.0, 10_000.0, 10_000.0, 10_000.0, 10_000.0, 0.0]
+        rel_min = float(cur_bar[0])
+        local_px = self._get_local_perp_price() if self._get_local_perp_price else self.spot_index_usd
+        spot_px = self.spot_index_usd if self.spot_index_usd > 0 else float(cur_bar[4])
+        basis_bps = ((local_px - spot_px) / spot_px * 10_000.0) if (spot_px > 0 and local_px > 0) else 0.0
+        if basis_bps < self.peak_neg_basis_bps:
+            self.peak_neg_basis_bps = basis_bps
+        if basis_bps > self.peak_pos_basis_bps:
+            self.peak_pos_basis_bps = basis_bps
+
+        keys = self.bundle.get("key_indices") or {}
+        pk_start = int(keys.get("peak_start", 0))
+        pk_end = int(keys.get("peak_end", total))
+        if self.forked:
+            phase = "forked"
+        elif self.finished:
+            phase = "completed"
+        elif pk_start <= idx <= pk_end:
+            phase = "peak"
+        elif idx < pk_start:
+            phase = "pre_event"
+        else:
+            phase = "aftermath"
+
+        revealed = (not self.blind_mode) or self.finished
+        return {
+            "active": True,
+            "scenario_id": self.bundle["id"],
+            "blind_mode": self.blind_mode,
+            "revealed": revealed,
+            "blind_codename_zh": self.bundle.get("blind_codename_zh", ""),
+            "blind_codename_en": self.bundle.get("blind_codename_en", ""),
+            "real_title_zh": self.bundle.get("real_title_zh", "") if revealed else "",
+            "real_title_en": self.bundle.get("real_title_en", "") if revealed else "",
+            "archetype_zh": self.bundle.get("archetype_zh", ""),
+            "archetype_en": self.bundle.get("archetype_en", ""),
+            "bar_idx": idx,
+            "total_bars": total,
+            "progress_pct": round((idx / max(1, total - 1)) * 100.0, 1),
+            "rel_min": rel_min,
+            "hist_clock": format_relative_hist_clock(rel_min),
+            "spot_index_usd": round(spot_px, 2),
+            "local_perp_usd": round(local_px, 2),
+            "basis_bps": round(basis_bps, 2),
+            "peak_neg_basis_bps": round(self.peak_neg_basis_bps, 2),
+            "peak_pos_basis_bps": round(self.peak_pos_basis_bps, 2),
+            "phase": phase,
+            "paused": self.paused,
+            "speed": round(self.speed, 2),
+            "auto_slowmo": self.auto_slowmo,
+            "anchor_weight": round(self.anchor_weight, 2),
+            "forked": self.forked,
+            "finished": self.finished,
+            "key_indices": keys,
+        }
+
+    def autopsy_reveal_summary(self) -> Optional[dict[str, Any]]:
+        """Full reveal block for Crash Autopsy (always reveals real historical event identity!)."""
+        if not self.active or self.bundle is None:
+            return None
+        stats = self.bundle.get("stats") or {}
+        return {
+            "scenario_id": self.bundle["id"],
+            "symbol": self.bundle.get("symbol", ""),
+            "start_iso": self.bundle.get("start_iso", ""),
+            "end_iso": self.bundle.get("end_iso", ""),
+            "first_open_raw": self.bundle.get("first_open_raw", 10_000.0),
+            "blind_codename_zh": self.bundle.get("blind_codename_zh", ""),
+            "blind_codename_en": self.bundle.get("blind_codename_en", ""),
+            "real_title_zh": self.bundle.get("real_title_zh", ""),
+            "real_title_en": self.bundle.get("real_title_en", ""),
+            "reveal_note_zh": self.bundle.get("reveal_note_zh", ""),
+            "reveal_note_en": self.bundle.get("reveal_note_en", ""),
+            "max_drawdown_pct": stats.get("max_drawdown_pct", 0.0),
+            "progress_pct": round((self.bar_idx / max(1, len(self.bundle.get("bars") or []) - 1)) * 100.0, 1),
+            "anchor_weight": round(self.anchor_weight, 2),
+            "forked": self.forked,
+            "peak_neg_basis_bps": round(self.peak_neg_basis_bps, 2),
+            "peak_pos_basis_bps": round(self.peak_pos_basis_bps, 2),
+        }
+
+    async def start(
+        self,
+        scenario_id: str,
+        *,
+        start_offset_key: str = "pre_shock",
+        speed: float = 2.5,
+        anchor_weight: float = 0.85,
+        blind_mode: bool = True,
+        auto_slowmo: bool = True,
+    ) -> dict[str, Any]:
+        bundle = load_scenario_bundle(scenario_id, self.scenarios_dir)
+        if bundle is None:
+            raise ValueError(f"Unknown historical scenario: {scenario_id}")
+        bars = bundle.get("bars") or []
+        if not bars:
+            raise ValueError(f"Scenario '{scenario_id}' contains no bars")
+
+        await self._cancel_task()
+
+        self.bundle = bundle
+        self.active = True
+        self.blind_mode = bool(blind_mode)
+        self.speed = max(0.5, min(12.0, float(speed)))
+        self.anchor_weight = max(0.0, min(0.95, float(anchor_weight)))
+        self.auto_slowmo = bool(auto_slowmo)
+        self.forked = self.anchor_weight <= 0.001
+        self.paused = False
+        self.finished = False
+        self.peak_neg_basis_bps = 0.0
+        self.peak_pos_basis_bps = 0.0
+        self._fired_wire_indices.clear()
+
+        keys = bundle.get("key_indices") or {}
+        if start_offset_key == "full":
+            start_idx = 0
+        elif start_offset_key == "peak":
+            start_idx = int(keys.get("peak_start", 0))
+        else:
+            start_idx = int(keys.get("pre_shock", 0))
+        self.bar_idx = max(0, min(start_idx, len(bars) - 1))
+
+        # Mark wires strictly BEFORE start_idx as already passed so jumping doesn't replay old wires
+        for w_i, w in enumerate(bundle.get("wires") or []):
+            if int(w.get("bar_idx", 0)) < self.bar_idx:
+                self._fired_wire_indices.add(w_i)
+
+        self.spot_index_usd = float(bars[self.bar_idx][1])
+        if self._on_mode_change:
+            self._on_mode_change(True)
+
+        await self._push_index_tick(self.spot_index_usd, vol_bps=8)
+        self._task = asyncio.create_task(self._driver_loop())
+        state = self.public_state()
+        if self._on_state_broadcast:
+            await self._on_state_broadcast(state)
+        return state
+
+    async def stop(self) -> dict[str, Any]:
+        await self._cancel_task()
+        was_active = self.active
+        self.active = False
+        self.paused = False
+        self.forked = False
+        self.finished = False
+        self.bundle = None
+        if self._on_mode_change:
+            self._on_mode_change(False)
+        if was_active and self.client.is_connected:
+            try:
+                await self.client.set_external_index(0, 0, 0, 0)
+            except OSError:
+                pass
+        state = self.public_state()
+        if self._on_state_broadcast:
+            await self._on_state_broadcast(state)
+        return state
+
+    async def control(self, action: str, value: Any = None) -> dict[str, Any]:
+        act = str(action or "").strip().lower()
+        if act == "stop":
+            return await self.stop()
+        if not self.active or self.bundle is None:
+            return self.public_state()
+
+        if act == "pause":
+            self.paused = True
+        elif act == "resume":
+            self.paused = False
+        elif act == "speed":
+            self.speed = max(0.5, min(12.0, float(value or 2.5)))
+        elif act == "auto_slowmo":
+            self.auto_slowmo = bool(value)
+        elif act == "blind_mode":
+            self.blind_mode = bool(value)
+        elif act == "anchor":
+            self.anchor_weight = max(0.0, min(0.95, float(value)))
+            self.forked = self.anchor_weight <= 0.001
+            if self.forked:
+                await self.client.set_external_index(0, 0, 0, 0)
+            else:
+                await self._push_index_tick(self.spot_index_usd, vol_bps=12)
+        elif act == "detach_fork":
+            self.anchor_weight = 0.0
+            self.forked = True
+            await self.client.set_external_index(0, 0, 0, 0)
+        elif act == "jump":
+            bars = self.bundle.get("bars") or []
+            keys = self.bundle.get("key_indices") or {}
+            target_key = str(value or "pre_shock").strip().lower()
+            if target_key in ("full", "start"):
+                target_idx = 0
+            elif target_key in ("peak", "peak_start"):
+                target_idx = int(keys.get("peak_start", 0))
+            elif target_key == "aftermath":
+                target_idx = int(keys.get("peak_end", len(bars) - 1))
+            elif target_key.isdigit():
+                target_idx = int(target_key)
+            else:
+                target_idx = int(keys.get("pre_shock", 0))
+            self.bar_idx = max(0, min(target_idx, len(bars) - 1))
+            self.finished = False
+            self._fired_wire_indices = {
+                w_i
+                for w_i, w in enumerate(self.bundle.get("wires") or [])
+                if int(w.get("bar_idx", 0)) < self.bar_idx
+            }
+            self.spot_index_usd = float(bars[self.bar_idx][1])
+            if not self.forked:
+                await self._push_index_tick(self.spot_index_usd, vol_bps=10)
+
+        state = self.public_state()
+        if self._on_state_broadcast:
+            await self._on_state_broadcast(state)
+        return state
+
+    async def _cancel_task(self) -> None:
+        if self._task is not None:
+            self._task.cancel()
+            try:
+                await self._task
+            except asyncio.CancelledError:
+                pass
+            self._task = None
+
+    async def _push_index_tick(self, price_usd: float, vol_bps: int = 8) -> None:
+        if not self.client.is_connected or self.forked or self.anchor_weight <= 0.001:
+            return
+        px_tick = max(100, int(round(price_usd * PRICE_SCALE)))
+        weight_ppm = int(round(self.anchor_weight * RATE_SCALE))
+        await self.client.set_external_index(
+            index_price=px_tick,
+            anchor_weight_ppm=weight_ppm,
+            volatility_bps=max(0, min(200, int(vol_bps))),
+            mode_flags=0x03,  # active + suppress random micro-wave drift
+        )
+
+    async def _driver_loop(self) -> None:
+        try:
+            while self.active and self.bundle is not None:
+                if self.paused or self.finished:
+                    await asyncio.sleep(0.20)
+                    continue
+
+                bars = self.bundle.get("bars") or []
+                if self.bar_idx >= len(bars):
+                    self.finished = True
+                    if self._on_state_broadcast:
+                        await self._on_state_broadcast(self.public_state())
+                    continue
+
+                bar = bars[self.bar_idx]
+                _, o, h, l, c, _qv = bar
+                range_bps = int(round(((h - l) / max(1.0, o)) * 10_000.0))
+
+                # Fire any chronologically aligned Truman-anonymized historical wires on this bar
+                for w_i, w in enumerate(self.bundle.get("wires") or []):
+                    if w_i not in self._fired_wire_indices and int(w.get("bar_idx", 0)) <= self.bar_idx:
+                        self._fired_wire_indices.add(w_i)
+                        if self._on_wire_inject and not self.forked:
+                            await self._on_wire_inject(str(w["headline"]))
+
+                # Adaptive Crisis Slow-Mo: smoothly decelerate during peak crash window or huge volatile bars
+                keys = self.bundle.get("key_indices") or {}
+                in_peak = int(keys.get("peak_start", 0)) <= self.bar_idx <= int(keys.get("peak_end", -1))
+                eff_speed = self.speed
+                if self.auto_slowmo and (in_peak or range_bps >= 140):
+                    eff_speed = min(eff_speed, 0.9 if range_bps >= 200 else 1.25)
+
+                bar_dur_s = 1.0 / max(0.25, eff_speed)
+                # Drive 4 realistic intra-bar sub-ticks (capturing true historical wicks!)
+                sub_prices = [o, l, h, c] if c >= o else [o, h, l, c]
+                sub_sleep = bar_dur_s / 4.0
+
+                for px in sub_prices:
+                    if not self.active or self.paused:
+                        break
+                    self.spot_index_usd = float(px)
+                    if not self.forked:
+                        await self._push_index_tick(self.spot_index_usd, vol_bps=range_bps)
+                    await asyncio.sleep(sub_sleep)
+
+                if not self.active:
+                    break
+                if not self.paused:
+                    self.bar_idx += 1
+                    if self.bar_idx >= len(bars):
+                        self.bar_idx = len(bars) - 1
+                        self.finished = True
+                    if self._on_state_broadcast:
+                        await self._on_state_broadcast(self.public_state())
+        except asyncio.CancelledError:
+            return

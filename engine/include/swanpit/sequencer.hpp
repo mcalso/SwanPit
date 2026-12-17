@@ -282,6 +282,25 @@ public:
           handle_clock_control(req, from_replay);
         }
         break;
+      case MsgType::SetExternalIndexReq:
+        if (cmd.payload_len == sizeof(SetExternalIndexReq)) {
+          SetExternalIndexReq req{};
+          std::memcpy(&req, cmd.payload, sizeof(req));
+          external_index_price_ = (req.index_price > 0) ? req.index_price : 0;
+          external_anchor_weight_ppm_ = static_cast<int32_t>(
+              clamp_i64(req.anchor_weight_ppm, 0, kRateScale));
+          ExternalIndexBroadcast bc{};
+          bc.seq_no = seq_no_;
+          bc.sim_ts_ns = sim_ts_ns_;
+          bc.index = req;
+          emit_event(MsgType::ExternalIndexBroadcast, bc);
+          if (external_index_price_ > 0) {
+            update_mark_price();
+            check_and_fire_guardrails(wall_entry_ns);
+            run_liquidation_cascade(wall_entry_ns);
+          }
+        }
+        break;
       default:
         break;
     }
@@ -756,7 +775,20 @@ private:
       target = mid_price_;
     }
 
-    if (target <= 0) return;
+    if (target <= 0) {
+      if (external_index_price_ > 0) {
+        target = external_index_price_;
+      } else {
+        return;
+      }
+    } else if (external_index_price_ > 0) {
+      // Scheme B (Historical Arena): realistic perpetual mark price blends external spot index
+      // with local L3 perp basis so local panic dumps genuinely move mark & trigger guardrails/liqs
+      // while remaining anchored to the real historical spot trajectory.
+      const int64_t ext_w = clamp_i64(external_anchor_weight_ppm_ * 65 / 100, 0, 750'000);
+      target = mul_div_trunc(external_index_price_, ext_w, kRateScale) +
+               mul_div_trunc(target, kRateScale - ext_w, kRateScale);
+    }
     if (mark_price_ <= 0) {
       mark_price_ = target;
       return;
@@ -1078,6 +1110,8 @@ private:
   PriceTick mid_price_ = 0;
   PriceTick prev_best_bid_ = 0;
   PriceTick prev_best_ask_ = 0;
+  PriceTick external_index_price_ = 0;
+  int32_t external_anchor_weight_ppm_ = 0;
 
   uint64_t total_orders_ = 0;
   uint64_t total_trades_ = 0;

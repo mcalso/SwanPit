@@ -123,6 +123,8 @@ class TestPhase2Swarm(unittest.TestCase):
             "SubscribeReq": 8,
             "InjectShockReq": 268,
             "ClockControlReq": 24,
+            "SetExternalIndexReq": 24,
+            "ExternalIndexBroadcast": 40,
             "OrderAck": 56,
             "OrderReject": 40,
             "TradeEvent": 72,

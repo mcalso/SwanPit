@@ -11,6 +11,7 @@ from typing import Any, Optional, TextIO
 
 from .autopsy import generate_crash_autopsy
 from .bot_config import load_bots_config_file, parse_bots_payload
+from .historical import HistoricalScenarioRunner
 from .client.ipc_client import AsyncExchangeClient
 from .client.wire import (
     AccountRoleFlags,
@@ -167,6 +168,13 @@ class SwarmRuntime:
         )
         self.scheduler.ongoing_crises_provider = self._get_ongoing_crisis_bulletins
         self.vault = AIStudioVault(vault_path=vault_path)
+        self.historical = HistoricalScenarioRunner(
+            client=self.client,
+            get_local_perp_price=lambda: self._last_mark_usd,
+            on_state_broadcast=self._broadcast_historical_state,
+            on_wire_inject=self._inject_historical_wire,
+            on_mode_change=self._on_historical_mode_change,
+        )
         self.ws_server = SwanPitWSServer(
             host=ws_host,
             port=ws_port,
@@ -228,6 +236,7 @@ class SwarmRuntime:
         return True
 
     async def stop(self) -> None:
+        await self.historical.stop()
         if self._arc_task is not None:
             self._arc_task.cancel()
             try:
@@ -237,7 +246,9 @@ class SwarmRuntime:
             self._arc_task = None
         if self._cog_file is not None:
             try:
-                autopsy = generate_crash_autopsy(self.scheduler)
+                autopsy = generate_crash_autopsy(
+                    self.scheduler, historical_reveal=self.historical.autopsy_reveal_summary()
+                )
                 self._cog_file.write(
                     json.dumps({"type": "autopsy", "sim_ts_ns": self.scheduler._sim_ts_ns, "data": autopsy}, ensure_ascii=False)
                     + "\n"
@@ -762,8 +773,44 @@ class SwarmRuntime:
                 self.scheduler.manual_mm_override_until_ns = self.scheduler._sim_ts_ns + 12_000_000_000
             return {"type": "cmd_ack", "cmd": "update_mm_params", "regime_mode": req.regime_mode.name}
 
+        if action == "start_historical":
+            try:
+                # Reset K-line ring buffer cleanly for the fresh historical case study
+                self._kline_bars.clear()
+                self._kline_markers.clear()
+                self._recent_tape.clear()
+                self._sim_base_ns = self.scheduler._sim_ts_ns or None
+                st = await self.historical.start(
+                    scenario_id=str(cmd.get("scenario_id", "")),
+                    start_offset_key=str(cmd.get("start_offset", "pre_shock")),
+                    speed=float(cmd.get("speed", 2.5)),
+                    anchor_weight=float(cmd.get("anchor_weight", 0.85)),
+                    blind_mode=bool(cmd.get("blind_mode", True)),
+                    auto_slowmo=bool(cmd.get("auto_slowmo", True)),
+                )
+                await self._broadcast_ui("historical_reset", {"historical_state": st})
+                return {"type": "historical_state", "data": st}
+            except (ValueError, TypeError) as exc:
+                return {"type": "cmd_error", "error": str(exc)}
+
+        if action == "historical_control":
+            try:
+                st = await self.historical.control(
+                    action=str(cmd.get("action", "")),
+                    value=cmd.get("value"),
+                )
+                return {"type": "historical_state", "data": st}
+            except (ValueError, TypeError) as exc:
+                return {"type": "cmd_error", "error": str(exc)}
+
         if action == "get_autopsy":
-            return {"type": "autopsy", "data": generate_crash_autopsy(self.scheduler)}
+            return {
+                "type": "autopsy",
+                "data": generate_crash_autopsy(
+                    self.scheduler,
+                    historical_reveal=self.historical.autopsy_reveal_summary(),
+                ),
+            }
 
         if action == "get_state":
             autopsy = generate_crash_autopsy(self.scheduler)
@@ -800,6 +847,7 @@ class SwarmRuntime:
                     ],
                     "deception_events": self.scheduler.deception_events[-10:],
                     "active_arcs": self._build_arc_payloads(),
+                    "historical_state": self.historical.public_state(),
                     "sim_base_ns": self._sim_base_ns or 0,
                     "latest_sim_ts_ns": self.scheduler._sim_ts_ns,
                     "kline_bars": self._kline_bars,
@@ -813,6 +861,18 @@ class SwarmRuntime:
             }
 
         return {"type": "cmd_error", "error": f"Unknown command: {action}"}
+
+    async def _broadcast_historical_state(self, st: dict[str, Any]) -> None:
+        await self._broadcast_ui("historical_state", st)
+
+    async def _inject_historical_wire(self, headline: str) -> None:
+        self._god_shock_id += 1
+        await self.client.inject_shock(self._god_shock_id, headline)
+
+    def _on_historical_mode_change(self, active: bool) -> None:
+        # Sparse AI wakeups in Historical Arena save LLM API spend over 9-day event spans
+        self.scheduler.price_move_threshold = 0.015 if active else 0.0085
+        self.scheduler.suppress_ambient_noise = active
 
     def _get_ongoing_crisis_bulletins(self) -> list[WireBulletin]:
         """Provides anonymized reminders of still-unresolved crises when multiple crises overlap."""

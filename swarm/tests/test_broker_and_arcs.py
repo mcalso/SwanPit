@@ -523,6 +523,114 @@ class TestBrokerAndConcurrentArcs(unittest.TestCase):
         self.assertEqual(dec_peer["action"]["type"], "market")
         self.assertEqual(dec_peer["action"]["side"], "sell")
 
+    def test_04_historical_arena_scheme_b_and_reveal(self) -> None:
+        from swarm.historical import list_scenarios, load_scenario_bundle
+        from swarm.isolation import EpistemicAuditor
+
+        scenarios = list_scenarios()
+        ids = [s["id"] for s in scenarios]
+        for expected in (
+            "crisis_01_2020_312",
+            "crisis_02_2022_luna",
+            "crisis_03_2022_ftx",
+            "crisis_04_2023_usdc",
+            "crisis_05_2025_1011",
+        ):
+            self.assertIn(expected, ids)
+            bundle = load_scenario_bundle(expected)
+            self.assertIsNotNone(bundle)
+            assert bundle is not None
+            self.assertGreaterEqual(len(bundle["bars"]), 1800)
+            self.assertAlmostEqual(bundle["bars"][0][1], 10_000.0, delta=5.0)
+            for w in bundle["wires"]:
+                EpistemicAuditor.assert_clean(w["headline"], context_label=expected)
+
+        async def _run() -> None:
+            with tempfile.TemporaryDirectory(prefix="sp_hist_") as tmp:
+                uds = os.path.join(tmp, "ex.sock")
+                shm = f"/sp_hist_{os.getpid()}"
+                ex_proc = subprocess.Popen(
+                    [EXCHANGE_BIN, "--eco", "--profile", "theatre", "--uds", uds, "--shm", shm],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                )
+                bots_proc = subprocess.Popen(
+                    [BOTS_BIN, "--eco", "--uds", uds, "--shm", shm],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                )
+                runtime = SwarmRuntime(
+                    uds_path=uds,
+                    shm_name=shm,
+                    provider="demo",
+                    clock_mode=ClockMode.RealtimeTheatre,
+                    ws_host="127.0.0.1",
+                    ws_port=0,
+                    enable_ws=True,
+                    ambient_noise_interval_s=0.0,
+                    vault_path=os.path.join(tmp, "vault.json"),
+                )
+                try:
+                    await asyncio.sleep(0.35)
+                    ok = await runtime.start(enable_ambient_noise=False)
+                    self.assertTrue(ok)
+                    base = f"http://127.0.0.1:{runtime.ws_server.bound_port}"
+
+                    st, sc_resp = await asyncio.to_thread(_http_json, f"{base}/api/scenarios")
+                    self.assertEqual(st, 200)
+                    self.assertEqual(len(sc_resp["scenarios"]), 5)
+
+                    # Start 2025-10-11 in Blind Mode at peak crash window (Scheme B anchor=0.85)
+                    h_ack = await runtime.handle_god_command(
+                        {
+                            "cmd": "start_historical",
+                            "scenario_id": "crisis_05_2025_1011",
+                            "start_offset": "peak",
+                            "speed": 6.0,
+                            "anchor_weight": 0.85,
+                            "blind_mode": True,
+                            "auto_slowmo": False,
+                        }
+                    )
+                    self.assertEqual(h_ack["type"], "historical_state")
+                    self.assertTrue(h_ack["data"]["active"])
+                    self.assertEqual(h_ack["data"]["real_title_zh"], "")  # Blind hides real name!
+                    self.assertTrue(runtime.scheduler.suppress_ambient_noise)
+
+                    await asyncio.sleep(1.5)
+                    cur_st = runtime.historical.public_state()
+                    self.assertGreater(cur_st["bar_idx"], cur_st["key_indices"]["peak_start"])
+                    self.assertGreater(runtime._total_trades, 0)
+
+                    # Autopsy MUST reveal real historical event title & Scheme B basis metrics!
+                    autopsy = await runtime.handle_god_command({"cmd": "get_autopsy"})
+                    md = autopsy["data"]["markdown"]
+                    self.assertIn("2025-10-11", md)
+                    self.assertIn("Scheme B", md)
+
+                    # Fork parallel universe & then stop cleanly
+                    f_ack = await runtime.handle_god_command(
+                        {"cmd": "historical_control", "action": "detach_fork"}
+                    )
+                    self.assertTrue(f_ack["data"]["forked"])
+                    self.assertEqual(f_ack["data"]["anchor_weight"], 0.0)
+
+                    s_ack = await runtime.handle_god_command(
+                        {"cmd": "historical_control", "action": "stop"}
+                    )
+                    self.assertFalse(s_ack["data"]["active"])
+                    self.assertFalse(runtime.scheduler.suppress_ambient_noise)
+                finally:
+                    await runtime.stop()
+                    for p in (bots_proc, ex_proc):
+                        p.terminate()
+                        try:
+                            p.wait(timeout=2.0)
+                        except subprocess.TimeoutExpired:
+                            p.kill()
+
+        asyncio.run(_run())
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
