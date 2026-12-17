@@ -37,6 +37,13 @@ class MarketSquareBus:
         self._last_sentiment = 0.0
         self._last_spike_sim_ns = -10_000_000_000
 
+    def reset(self) -> None:
+        """Clears all public square posts and contagion state for a fresh session."""
+        self._posts.clear()
+        self._next_id = 1
+        self._last_sentiment = 0.0
+        self._last_spike_sim_ns = -10_000_000_000
+
     def publish(
         self,
         sim_ts_ns: int,

@@ -306,10 +306,20 @@ public:
           bc.index = req;
           emit_event(MsgType::ExternalIndexBroadcast, bc);
           if (external_index_price_ > 0) {
-            update_mark_price();
-            telemetry_.on_price_sample(sim_ts_ns_, mark_price_);
-            check_and_fire_guardrails(wall_entry_ns);
-            run_liquidation_cascade(wall_entry_ns);
+            if (total_trades_ == 0 && book_.active_order_count() == 0) {
+              // Fresh or just-reset empty book: snap reference/window directly to the
+              // scenario's opening price so Historical Arena starts with zero cliff teleport.
+              book_.reset(external_index_price_);
+              last_trade_price_ = external_index_price_;
+              mid_price_ = external_index_price_;
+              mark_price_ = external_index_price_;
+              telemetry_.on_price_sample(sim_ts_ns_, mark_price_);
+            } else {
+              update_mark_price();
+              telemetry_.on_price_sample(sim_ts_ns_, mark_price_);
+              check_and_fire_guardrails(wall_entry_ns);
+              run_liquidation_cascade(wall_entry_ns);
+            }
           }
         }
         break;

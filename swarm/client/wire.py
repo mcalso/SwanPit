@@ -387,6 +387,16 @@ class SetExternalIndexReq:
             self.mode_flags,
         )
 
+    @classmethod
+    def unpack(cls, payload: bytes) -> "SetExternalIndexReq":
+        idx_px, weight, vol, flags = _SET_EXT_INDEX_STRUCT.unpack_from(payload)
+        return cls(
+            index_price=idx_px,
+            anchor_weight_ppm=weight,
+            volatility_bps=vol,
+            mode_flags=flags,
+        )
+
 
 @dataclass(slots=True)
 class ExternalIndexBroadcast:

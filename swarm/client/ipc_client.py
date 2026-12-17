@@ -187,26 +187,40 @@ class AsyncExchangeClient:
     async def close(self) -> None:
         self._connected = False
         if self._recv_task is not None:
-            self._recv_task.cancel()
+            task = self._recv_task
+            self._recv_task = None
+            task.cancel()
             try:
-                await self._recv_task
+                await task
             except asyncio.CancelledError:
                 pass
-            self._recv_task = None
-        if self._writer is not None:
-            try:
-                self._writer.close()
-                await self._writer.wait_closed()
-            except OSError:
-                pass
+        lock_acquired = False
+        try:
+            await asyncio.wait_for(self._send_lock.acquire(), timeout=0.5)
+            lock_acquired = True
+        except asyncio.TimeoutError:
+            pass
+        try:
+            writer = self._writer
             self._writer = None
-        self._reader = None
+            self._reader = None
+            if writer is not None:
+                try:
+                    writer.close()
+                    await writer.wait_closed()
+                except (OSError, RuntimeError):
+                    pass
+        finally:
+            if lock_acquired:
+                self._send_lock.release()
 
     async def send(self, msg_type: MsgType, req: Any) -> None:
-        if not self._writer:
+        if not self._writer or not self._connected:
             raise ConnectionError("Not connected to swanpit-exchange")
         frame = encode_frame(msg_type, req, with_crc=self.verify_crc)
         async with self._send_lock:
+            if not self._writer or not self._connected:
+                raise ConnectionError("Not connected to swanpit-exchange")
             self._writer.write(frame)
             await self._writer.drain()
 

@@ -68,7 +68,10 @@ def generate_crash_autopsy(
             "peak_liq_evap_pct": round(scheduler.peak_liq_evap_pct, 2),
             "final_ofi": round(final_ofi, 3),
             "wire_bulletins": len(scheduler.wire_history),
-            "total_trades_observed": len(scheduler.recent_trades),
+            "total_trades_observed": max(
+                int(getattr(scheduler, "total_trades_observed", 0)),
+                len(scheduler.recent_trades),
+            ),
             "total_liquidations": len(scheduler.liquidation_events),
             "backstop_absorbed_usd": round(total_backstop, 2),
             "guardrail_triggers": len(scheduler.guardrail_events),

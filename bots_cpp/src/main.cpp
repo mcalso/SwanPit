@@ -211,7 +211,8 @@ int main(int argc, char** argv) {
             std::memcpy(&cs, ev.payload, sizeof(cs));
             engine_paused = (cs.is_paused != 0);
             barrier_active = (cs.barrier_active != 0);
-            if (cs.sim_ts_ns == 0 && last_sim_ts_ns > 0) {
+            // seq_no == 0 is emitted exclusively by ClockCommand::Reset (even on back-to-back resets at t=0)
+            if (cs.seq_no == 0 || (cs.sim_ts_ns == 0 && last_sim_ts_ns > 0)) {
               handle_clock_reset();
             }
           }

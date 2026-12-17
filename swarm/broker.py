@@ -17,6 +17,8 @@ MCP tools / strategy bots (via HTTP `/v1/*` with `Authorization: Bearer <api_key
 
 from __future__ import annotations
 
+import asyncio
+import math
 import secrets
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Optional
@@ -76,6 +78,27 @@ class AgentCredential:
     is_external: bool = False
 
 
+MAX_EXTERNAL_AGENTS = 64
+
+
+def _require_finite_float(val: Any, name: str) -> float:
+    try:
+        f = float(val)
+    except (TypeError, ValueError) as exc:
+        raise BrokerError(400, f"{name} must be a finite number") from exc
+    if not math.isfinite(f):
+        raise BrokerError(400, f"{name} must be a finite number")
+    return f
+
+
+def _require_finite_int(val: Any, name: str) -> int:
+    f = _require_finite_float(val, name)
+    try:
+        return int(round(f))
+    except (ValueError, OverflowError) as exc:
+        raise BrokerError(400, f"{name} out of integer range") from exc
+
+
 class AgentBrokerGateway:
     """Hard-isolated broker boundary sitting between AI agents and C++ swanpit-exchange."""
 
@@ -84,6 +107,7 @@ class AgentBrokerGateway:
         self._creds_by_key: dict[str, AgentCredential] = {}
         self._key_by_agent: dict[str, str] = {}
         self._next_external_acct: int = 200
+        self._reg_lock = asyncio.Lock()
 
         # Security & access audit counters
         self.total_requests: int = 0
@@ -123,6 +147,24 @@ class AgentBrokerGateway:
     def get_key_for_agent(self, agent_id: str) -> Optional[str]:
         return self._key_by_agent.get(agent_id)
 
+    async def reregister_external_accounts(self) -> None:
+        """Re-registers all standalone external HTTP arena accounts after a full session reset."""
+        for cred in list(self._creds_by_key.values()):
+            # Built-in & custom personas are re-registered by scheduler.bootstrap_accounts()
+            if cred.agent_id in self._sched.agents:
+                continue
+            mmr_ppm = 50_000 if cred.max_leverage >= 10 else 10_000
+            await self._sched.client.register_account(
+                account_id=cred.account_id,
+                initial_balance_quote=cred.initial_balance_usd * QUOTE_SCALE,
+                max_leverage=cred.max_leverage,
+                mmr_ppm=mmr_ppm,
+                maker_fee_ppm=-50,
+                taker_fee_ppm=400,
+                role_flags=cred.role_flags,
+            )
+            self._sched.acct_to_agent[cred.account_id] = cred.agent_id
+
     async def register_external_agent(
         self,
         agent_id: str,
@@ -137,56 +179,69 @@ class AgentBrokerGateway:
         clean_id = "".join(ch for ch in str(agent_id).strip() if ch.isalnum() or ch in ("-", "_"))[:28]
         if not clean_id:
             raise BrokerError(400, "agent_id is required (alphanumeric, '-', '_')")
-        if clean_id in self._key_by_agent:
-            raise BrokerError(409, f"agent_id '{clean_id}' is already registered")
 
-        eff_tier = 3 if int(tier) >= 3 else (2 if int(tier) == 2 else 1)
-        eff_balance = max(10_000, min(5_000_000, int(initial_balance_usd)))
-        eff_lev = max(1, min(15, int(max_leverage)))
+        raw_tier = _require_finite_int(tier, "tier")
+        raw_bal = _require_finite_int(initial_balance_usd, "initial_balance_usd")
+        raw_lev = _require_finite_int(max_leverage, "max_leverage")
+
+        eff_tier = 3 if raw_tier >= 3 else (2 if raw_tier == 2 else 1)
+        eff_balance = max(10_000, min(5_000_000, raw_bal))
+        eff_lev = max(1, min(15, raw_lev))
         wire_delay = -1 if eff_tier == 3 else (1500 if eff_tier == 2 else 0)
 
-        acct_id = self._next_external_acct
-        self._next_external_acct += 1
+        async with self._reg_lock:
+            if clean_id in self._key_by_agent or clean_id in self._sched.agents:
+                raise BrokerError(409, f"agent_id '{clean_id}' is already registered")
+            ext_count = sum(
+                1 for c in self._creds_by_key.values() if c.is_external and c.agent_id not in self._sched.agents
+            )
+            if ext_count >= MAX_EXTERNAL_AGENTS:
+                raise BrokerError(429, f"External agent limit reached ({MAX_EXTERNAL_AGENTS})")
 
-        role_flags = int(AccountRoleFlags.CognitiveAgent)
-        await self._sched.client.register_account(
-            account_id=acct_id,
-            initial_balance_quote=eff_balance * QUOTE_SCALE,
-            max_leverage=eff_lev,
-            mmr_ppm=50_000 if eff_lev >= 10 else 10_000,
-            maker_fee_ppm=-50,
-            taker_fee_ppm=400,
-            role_flags=role_flags,
-        )
-        self._sched.acct_to_agent[acct_id] = clean_id
+            acct_id = self._next_external_acct
+            while acct_id in self._sched.acct_to_agent or acct_id == 99:
+                acct_id += 1
+            self._next_external_acct = acct_id + 1
 
-        key = f"sk-sp-ext-{secrets.token_hex(14)}"
-        cred = AgentCredential(
-            api_key=key,
-            agent_id=clean_id,
-            account_id=acct_id,
-            tier=eff_tier,
-            wire_delay_ms=wire_delay,
-            can_control_mm=False,
-            max_leverage=eff_lev,
-            initial_balance_usd=eff_balance,
-            role_flags=role_flags,
-            social_weight=0.45,
-            is_external=True,
-        )
-        self._creds_by_key[key] = cred
-        self._key_by_agent[clean_id] = key
-        return {
-            "agent_id": clean_id,
-            "account_id": acct_id,
-            "api_key": key,
-            "tier": eff_tier,
-            "wire_access": eff_tier in (1, 2),
-            "wire_delay_ms": wire_delay,
-            "can_control_mm": False,
-            "initial_balance_usd": eff_balance,
-            "max_leverage": eff_lev,
-        }
+            role_flags = int(AccountRoleFlags.CognitiveAgent)
+            await self._sched.client.register_account(
+                account_id=acct_id,
+                initial_balance_quote=eff_balance * QUOTE_SCALE,
+                max_leverage=eff_lev,
+                mmr_ppm=50_000 if eff_lev >= 10 else 10_000,
+                maker_fee_ppm=-50,
+                taker_fee_ppm=400,
+                role_flags=role_flags,
+            )
+            self._sched.acct_to_agent[acct_id] = clean_id
+
+            key = f"sk-sp-ext-{secrets.token_hex(14)}"
+            cred = AgentCredential(
+                api_key=key,
+                agent_id=clean_id,
+                account_id=acct_id,
+                tier=eff_tier,
+                wire_delay_ms=wire_delay,
+                can_control_mm=False,
+                max_leverage=eff_lev,
+                initial_balance_usd=eff_balance,
+                role_flags=role_flags,
+                social_weight=0.45,
+                is_external=True,
+            )
+            self._creds_by_key[key] = cred
+            self._key_by_agent[clean_id] = key
+            return {
+                "agent_id": clean_id,
+                "account_id": acct_id,
+                "api_key": key,
+                "tier": eff_tier,
+                "wire_access": eff_tier in (1, 2),
+                "wire_delay_ms": wire_delay,
+                "can_control_mm": False,
+                "initial_balance_usd": eff_balance,
+                "max_leverage": eff_lev,
+            }
 
     def authenticate(self, api_key: Optional[str]) -> AgentCredential:
         self.total_requests += 1
@@ -332,7 +387,9 @@ class AgentBrokerGateway:
 
         now_ns = self._sched._sim_ts_ns
         fresh_cutoff_ns = now_ns - int(max_age_s * 1e9)
-        delay_ns = int(cred.wire_delay_ms * 1_000_000) if (respect_delay and cred.wire_delay_ms > 0) else 0
+        delay_scale = max(0.0, float(getattr(self._sched, "delay_scale", 1.0)))
+        eff_delay_ms = cred.wire_delay_ms * delay_scale
+        delay_ns = int(round(eff_delay_ms * 1_000_000)) if (respect_delay and eff_delay_ms > 0) else 0
 
         visible: list[dict[str, Any]] = []
         for w in self._sched.wire_history[-10:]:
@@ -350,8 +407,15 @@ class AgentBrokerGateway:
         # Also include brief reminder of any still-unresolved multi-stage crises if aged past 15s
         ongoing = self._sched.get_ongoing_crisis_bulletins()
         existing_ids = {item["wire_id"] for item in visible}
+        existing_texts = [item["text"] for item in visible]
         for ow in ongoing:
             if ow.wire_id in existing_ids:
+                continue
+            # Also deduplicate by headline content because C++ exchange assigns sequential wire_ids
+            raw_core = ow.raw_headline
+            if raw_core.upper().startswith("ONGOING:"):
+                raw_core = raw_core[8:].strip()
+            if raw_core and any(raw_core in t for t in existing_texts):
                 continue
             if delay_ns > 0 and now_ns > 0 and (now_ns - ow.sim_ts_ns) < delay_ns:
                 continue
@@ -368,10 +432,12 @@ class AgentBrokerGateway:
     def get_square(self, api_key: Optional[str], limit: int = 6, max_age_s: float = 15.0) -> dict[str, Any]:
         """GET /v1/square — strictly PUBLIC Market Square posts (never private thoughts)."""
         self.authenticate(api_key)
+        lim = _require_finite_int(limit, "limit")
+        age = _require_finite_float(max_age_s, "max_age_s")
         posts = self._sched.social_bus.recent_public_posts(
-            limit=max(1, min(20, int(limit))),
+            limit=max(1, min(20, lim)),
             now_sim_ts_ns=self._sched._sim_ts_ns,
-            max_age_s=max_age_s,
+            max_age_s=max(1.0, age),
         )
         return {"posts": posts}
 
@@ -426,17 +492,28 @@ class AgentBrokerGateway:
             if (self._sched.latest_book and self._sched.latest_book.mark_price > 0)
             else 1_000_000
         )
+        mark_usd = max(0.01, mark_tick / PRICE_SCALE)
 
         if qty is not None:
-            qty_f = max(0.0, min(500.0, float(qty)))
-            if qty_f <= 0.0:
+            raw_qty = _require_finite_float(qty, "qty")
+            if raw_qty <= 0.0:
                 raise BrokerError(400, "qty must be > 0")
-            qty_lots = max(QTY_SCALE // 10, int(round(qty_f * QTY_SCALE)))
+            # Scale contract cap by notional USD so LUNA ($1.00) doesn't paralyze institutional orders
+            max_contracts = min(500_000.0, max(500.0, 5_000_000.0 / mark_usd))
+            qty_f = min(max_contracts, raw_qty)
+            qty_lots = max(1, int(round(qty_f * QTY_SCALE)))
         elif size_pct is not None:
-            pct = max(0.0, min(1.0, float(size_pct)))
+            raw_pct = _require_finite_float(size_pct, "size_pct")
+            if raw_pct <= 0.0:
+                raise BrokerError(400, "size_pct must be > 0")
+            pct = min(1.0, raw_pct)
             qty_lots = self._compute_qty_lots_for_cred(cred, pct, mark_tick, bool(reduce_only), side_enum)
             if qty_lots <= 0:
-                return {"accepted": False, "reason": "zero_reduce_only_qty", "account_id": cred.account_id}
+                return {
+                    "accepted": False,
+                    "reason": "zero_reduce_only_qty" if reduce_only else "zero_order_qty",
+                    "account_id": cred.account_id,
+                }
         else:
             raise BrokerError(400, "Either qty or size_pct is required")
 
@@ -454,10 +531,16 @@ class AgentBrokerGateway:
             )
             px_out = 0.0
         else:
-            if price is not None and float(price) > 0:
-                px_tick = max(1, int(round(float(price) * PRICE_SCALE)))
+            if price is not None:
+                px_val = _require_finite_float(price, "price")
+                if px_val < 0.0:
+                    raise BrokerError(400, "price must be >= 0")
             else:
-                off_bps = max(-500.0, min(500.0, float(price_offset_bps)))
+                px_val = 0.0
+            if px_val > 0.0:
+                px_tick = max(1, min(1_000_000_000_000, int(round(px_val * PRICE_SCALE))))
+            else:
+                off_bps = max(-500.0, min(500.0, _require_finite_float(price_offset_bps, "price_offset_bps")))
                 px_tick = max(1, int(round(mark_tick * (1.0 + off_bps / 10_000.0))))
             coid = await self._sched.client.submit_order(
                 account_id=cred.account_id,
@@ -512,12 +595,12 @@ class AgentBrokerGateway:
                 account_id=cred.account_id,
                 enabled=1,
                 cancel_open_on_trip=1,
-                stop_loss_tick=max(0, int(stop_loss_tick)),
-                take_profit_tick=max(0, int(take_profit_tick)),
-                panic_drop_bps_1s=max(0, min(5000, int(panic_drop_bps_1s))),
-                pull_if_spread_bps_gt=max(0, min(5000, int(pull_if_spread_bps_gt))),
-                exit_ratio_ppm=max(100_000, min(RATE_SCALE, int(exit_ratio_ppm))),
-                cooldown_ms=max(200, min(60_000, int(cooldown_ms))),
+                stop_loss_tick=max(0, min(1_000_000_000_000, _require_finite_int(stop_loss_tick, "stop_loss_tick"))),
+                take_profit_tick=max(0, min(1_000_000_000_000, _require_finite_int(take_profit_tick, "take_profit_tick"))),
+                panic_drop_bps_1s=max(0, min(5000, _require_finite_int(panic_drop_bps_1s, "panic_drop_bps_1s"))),
+                pull_if_spread_bps_gt=max(0, min(5000, _require_finite_int(pull_if_spread_bps_gt, "pull_if_spread_bps_gt"))),
+                exit_ratio_ppm=max(100_000, min(RATE_SCALE, _require_finite_int(exit_ratio_ppm, "exit_ratio_ppm"))),
+                cooldown_ms=max(200, min(60_000, _require_finite_int(cooldown_ms, "cooldown_ms"))),
             )
         )
         return {"ok": True, "account_id": cred.account_id}
@@ -559,11 +642,11 @@ class AgentBrokerGateway:
         req = UpdateMMParamsReq(
             account_id=cred.account_id,
             regime_mode=mode_enum,
-            base_spread_bps_x100=max(50, min(50_000, int(base_spread_bps_x100))),
-            spread_mult_ppm=max(500_000, min(10_000_000, int(spread_mult_ppm))),
-            inventory_skew_gamma_ppm=max(10_000, min(2_000_000, int(inventory_skew_gamma_ppm))),
-            depth_scale_ppm=max(100_000, min(3_000_000, int(depth_scale_ppm))),
-            toxicity_threshold_ppm=max(200_000, min(980_000, int(toxicity_threshold_ppm))),
+            base_spread_bps_x100=max(50, min(50_000, _require_finite_int(base_spread_bps_x100, "base_spread_bps_x100"))),
+            spread_mult_ppm=max(500_000, min(10_000_000, _require_finite_int(spread_mult_ppm, "spread_mult_ppm"))),
+            inventory_skew_gamma_ppm=max(10_000, min(2_000_000, _require_finite_int(inventory_skew_gamma_ppm, "inventory_skew_gamma_ppm"))),
+            depth_scale_ppm=max(100_000, min(3_000_000, _require_finite_int(depth_scale_ppm, "depth_scale_ppm"))),
+            toxicity_threshold_ppm=max(200_000, min(980_000, _require_finite_int(toxicity_threshold_ppm, "toxicity_threshold_ppm"))),
         )
         await self._sched.client.update_mm_params(req)
         rec = {
@@ -587,7 +670,7 @@ class AgentBrokerGateway:
         msg = EpistemicAuditor.sanitize(str(text or "").strip()[:280])
         if not msg:
             raise BrokerError(400, "text is required")
-        sent = max(-1.0, min(1.0, float(sentiment)))
+        sent = max(-1.0, min(1.0, _require_finite_float(sentiment, "sentiment")))
         post, is_spike = self._sched.social_bus.publish(
             sim_ts_ns=self._sched._sim_ts_ns,
             author=cred.agent_id,
@@ -618,27 +701,34 @@ class AgentBrokerGateway:
         reduce_only: bool,
         side: Side,
     ) -> int:
+        if not math.isfinite(size_pct) or size_pct <= 0.0:
+            return 0
+        pct = min(1.0, float(size_pct))
         acct = self._sched.account_states.get(cred.account_id)
         if reduce_only and acct is not None:
             if (side == Side.Sell and acct.position_qty > 0) or (
                 side == Side.Buy and acct.position_qty < 0
             ):
-                return max(QTY_SCALE // 10, int(round(abs(acct.position_qty) * size_pct)))
+                return min(abs(acct.position_qty), max(1, int(round(abs(acct.position_qty) * pct))))
             return 0
 
         if acct is not None:
             equity_usd = max(0.0, (acct.wallet_balance + acct.unrealized_pnl) / QUOTE_SCALE)
         else:
             equity_usd = float(cred.initial_balance_usd)
+        if equity_usd <= 0.0:
+            return 0
 
-        mark_usd = max(1.0, mark_tick / PRICE_SCALE)
-        # Calibrated institutional order sizing: normal desks sweep 1-2 levels (20-110 lots),
-        # large whale desks sweep 3-4 levels (up to 180 lots) without single-handedly zeroing a 750-lot book.
-        target_notional_usd = equity_usd * cred.max_leverage * 0.35 * size_pct
-        contracts = target_notional_usd / mark_usd
-        max_wave = 180.0 if cred.initial_balance_usd >= 3_000_000 else 110.0
-        contracts = min(contracts, max_wave)
-        return max(QTY_SCALE // 2, int(round(contracts * QTY_SCALE)))
+        mark_usd = max(0.01, mark_tick / PRICE_SCALE)
+        # Calibrated institutional order sizing:
+        # At $10,000 mark, $1.8M / $1.1M notional caps equal 180 / 110 lots (preserving calm depth);
+        # at LUNA $1.00, scaling by notional USD keeps whale & desk sizing realistic instead of $180 dust.
+        target_notional_usd = equity_usd * cred.max_leverage * 0.35 * pct
+        max_wave_notional_usd = 1_800_000.0 if cred.initial_balance_usd >= 3_000_000 else 1_100_000.0
+        max_wave_contracts = min(max_wave_notional_usd / mark_usd, 200_000.0)
+        contracts = min(target_notional_usd / mark_usd, max_wave_contracts)
+        lots = int(round(contracts * QTY_SCALE))
+        return lots if lots > 0 else 0
 
 
 class AgentScaffoldClient:
@@ -652,7 +742,7 @@ class AgentScaffoldClient:
         self._broker = broker
         self._api_key = api_key
 
-    def fetch_scoped_snapshot(self, *, respect_wire_delay: bool = False) -> dict[str, Any]:
+    def fetch_scoped_snapshot(self, *, respect_wire_delay: bool = True) -> dict[str, Any]:
         return self._broker.get_scoped_snapshot(
             self._api_key, respect_wire_delay=respect_wire_delay
         )

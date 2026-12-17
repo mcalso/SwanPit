@@ -7,6 +7,7 @@ import ipaddress
 import json
 import os
 import re
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -18,15 +19,45 @@ from .personas.catalog import PersonaSpec
 
 # Approximate published USD pricing per 1,000,000 tokens (input, output)
 MODEL_PRICING_PER_1M: dict[str, tuple[float, float]] = {
+    # DeepSeek
     "deepseek-chat": (0.14, 0.28),
     "deepseek-reasoner": (0.55, 2.19),
+    # Google Gemini
     "gemini-2.5-flash": (0.15, 0.60),
     "gemini-2.0-flash": (0.10, 0.40),
-    "claude-3-5-haiku-latest": (0.80, 4.00),
+    "gemini-2.5-pro": (1.25, 10.00),
+    "gemini-2.0-pro": (1.25, 5.00),
+    "gemini-1.5-pro": (1.25, 5.00),
+    # OpenAI
     "gpt-4o-mini": (0.15, 0.60),
+    "gpt-4o": (2.50, 10.00),
+    "gpt-4.1-nano": (0.10, 0.40),
+    "gpt-4.1-mini": (0.40, 1.60),
+    "gpt-4.1": (2.00, 8.00),
+    "gpt-5": (1.25, 10.00),
+    "o3-mini": (1.10, 4.40),
+    "o4-mini": (1.10, 4.40),
+    "o1": (15.00, 60.00),
+    # Anthropic Claude
+    "claude-3-5-haiku-latest": (0.80, 4.00),
+    "claude-3-5-haiku-20241022": (0.80, 4.00),
+    "claude-3-5-sonnet-latest": (3.00, 15.00),
+    "claude-3-5-sonnet-20241022": (3.00, 15.00),
+    "claude-3-7-sonnet-latest": (3.00, 15.00),
+    "claude-sonnet-4-20250514": (3.00, 15.00),
+    "claude-opus-4-20250514": (15.00, 75.00),
+    "claude-3-opus-latest": (15.00, 75.00),
+    # Local / offline zero-cost engines
     "ollama": (0.0, 0.0),
     "demo-v1": (0.0, 0.0),
 }
+
+# Conservative fallback rate for unknown paid frontier models (prevents 20x-100x underbilling)
+_UNKNOWN_PAID_MODEL_RATE: tuple[float, float] = (1.50, 6.00)
+_PREFIX_PRICING_ORDER: tuple[tuple[str, tuple[float, float]], ...] = tuple(
+    sorted(MODEL_PRICING_PER_1M.items(), key=lambda kv: len(kv[0]), reverse=True)
+)
+_ZERO_COST_PROVIDERS = frozenset({"demo", "ollama", "budget-guard"})
 
 
 @dataclass(slots=True)
@@ -49,6 +80,7 @@ DEFAULT_PER_BOT_BUDGET_USD = round(DEFAULT_PER_BOT_BUDGET_RMB / RMB_PER_USD, 4) 
 @dataclass
 class CostTracker:
     max_budget_usd: float = DEFAULT_PER_BOT_BUDGET_USD
+    global_max_budget_usd: Optional[float] = None
     total_calls: int = 0
     total_prompt_tokens: int = 0
     total_completion_tokens: int = 0
@@ -57,6 +89,9 @@ class CostTracker:
     total_projected_gemini_flash_usd: float = 0.0
     calls_by_agent: dict[str, int] = field(default_factory=dict)
     cost_by_agent_usd: dict[str, float] = field(default_factory=dict)
+    _reserved_by_agent: dict[str, float] = field(default_factory=dict, repr=False)
+    _reserved_total: float = field(default=0.0, repr=False)
+    _lock: threading.Lock = field(default_factory=threading.Lock, repr=False, compare=False)
 
     @staticmethod
     def estimate_tokens(text: str) -> int:
@@ -64,48 +99,116 @@ class CostTracker:
         return max(1, int(len(text) / 3.5))
 
     @staticmethod
-    def compute_cost(model: str, prompt_tokens: int, completion_tokens: int) -> float:
-        in_p, out_p = MODEL_PRICING_PER_1M.get(model, (0.15, 0.60))
+    def _lookup_rate(model: str, provider: str = "") -> tuple[float, float]:
+        prov = str(provider or "").strip().lower()
+        if prov in _ZERO_COST_PROVIDERS or "demo-fallback" in prov:
+            return (0.0, 0.0)
+        m = str(model or "").strip().lower()
+        if not m:
+            return _UNKNOWN_PAID_MODEL_RATE
+        if m in MODEL_PRICING_PER_1M:
+            return MODEL_PRICING_PER_1M[m]
+        for prefix, rate in _PREFIX_PRICING_ORDER:
+            if m.startswith(prefix):
+                return rate
+        return _UNKNOWN_PAID_MODEL_RATE
+
+    @staticmethod
+    def compute_cost(
+        model: str, prompt_tokens: int, completion_tokens: int, provider: str = ""
+    ) -> float:
+        in_p, out_p = CostTracker._lookup_rate(model, provider=provider)
         return (prompt_tokens * in_p + completion_tokens * out_p) / 1_000_000.0
 
-    def record(self, agent_id: str, model: str, prompt_tokens: int, completion_tokens: int) -> float:
-        cost = self.compute_cost(model, prompt_tokens, completion_tokens)
-        self.total_calls += 1
-        self.total_prompt_tokens += prompt_tokens
-        self.total_completion_tokens += completion_tokens
-        self.total_cost_usd += cost
-        self.total_projected_deepseek_usd += self.compute_cost(
-            "deepseek-chat", prompt_tokens, completion_tokens
-        )
-        self.total_projected_gemini_flash_usd += self.compute_cost(
-            "gemini-2.5-flash", prompt_tokens, completion_tokens
-        )
-        self.calls_by_agent[agent_id] = self.calls_by_agent.get(agent_id, 0) + 1
-        self.cost_by_agent_usd[agent_id] = self.cost_by_agent_usd.get(agent_id, 0.0) + cost
+    def try_acquire_budget(
+        self, agent_id: str, agent_cap_usd: Optional[float], est_cost_usd: float
+    ) -> tuple[bool, str]:
+        """Atomically checks per-agent + optional global budget and reserves estimated spend."""
+        cap = agent_cap_usd if (agent_cap_usd is not None and agent_cap_usd > 0) else self.max_budget_usd
+        est = max(0.0, float(est_cost_usd))
+        with self._lock:
+            spent_agent = self.cost_by_agent_usd.get(agent_id, 0.0)
+            res_agent = self._reserved_by_agent.get(agent_id, 0.0)
+            agent_committed = spent_agent + res_agent
+            if agent_committed >= cap or (agent_committed > 0.0 and agent_committed + est > cap):
+                return False, "agent"
+            if self.global_max_budget_usd is not None and self.global_max_budget_usd > 0:
+                global_committed = self.total_cost_usd + self._reserved_total
+                if global_committed >= self.global_max_budget_usd or (
+                    global_committed > 0.0 and global_committed + est > self.global_max_budget_usd
+                ):
+                    return False, "global"
+            self._reserved_by_agent[agent_id] = res_agent + est
+            self._reserved_total += est
+            return True, ""
+
+    def release_budget(self, agent_id: str, est_cost_usd: float) -> None:
+        est = max(0.0, float(est_cost_usd))
+        with self._lock:
+            cur = self._reserved_by_agent.get(agent_id, 0.0)
+            nxt = max(0.0, cur - est)
+            if nxt <= 1e-12:
+                self._reserved_by_agent.pop(agent_id, None)
+            else:
+                self._reserved_by_agent[agent_id] = nxt
+            self._reserved_total = max(0.0, self._reserved_total - est)
+
+    def record(
+        self,
+        agent_id: str,
+        model: str,
+        prompt_tokens: int,
+        completion_tokens: int,
+        provider: str = "",
+    ) -> float:
+        cost = self.compute_cost(model, prompt_tokens, completion_tokens, provider=provider)
+        proj_ds = self.compute_cost("deepseek-chat", prompt_tokens, completion_tokens)
+        proj_gm = self.compute_cost("gemini-2.5-flash", prompt_tokens, completion_tokens)
+        with self._lock:
+            self.total_calls += 1
+            self.total_prompt_tokens += prompt_tokens
+            self.total_completion_tokens += completion_tokens
+            self.total_cost_usd += cost
+            self.total_projected_deepseek_usd += proj_ds
+            self.total_projected_gemini_flash_usd += proj_gm
+            self.calls_by_agent[agent_id] = self.calls_by_agent.get(agent_id, 0) + 1
+            self.cost_by_agent_usd[agent_id] = self.cost_by_agent_usd.get(agent_id, 0.0) + cost
         return cost
 
     @property
     def budget_exhausted(self) -> bool:
-        return self.total_cost_usd >= self.max_budget_usd
+        with self._lock:
+            cap = (
+                self.global_max_budget_usd
+                if (self.global_max_budget_usd is not None and self.global_max_budget_usd > 0)
+                else self.max_budget_usd
+            )
+            return self.total_cost_usd >= cap
 
     def is_agent_budget_exhausted(self, agent_id: str, agent_cap_usd: Optional[float] = None) -> bool:
         cap = agent_cap_usd if (agent_cap_usd is not None and agent_cap_usd > 0) else self.max_budget_usd
-        return self.cost_by_agent_usd.get(agent_id, 0.0) >= cap
+        with self._lock:
+            return (
+                self.cost_by_agent_usd.get(agent_id, 0.0)
+                + self._reserved_by_agent.get(agent_id, 0.0)
+            ) >= cap
 
     def summary(self) -> dict[str, Any]:
-        return {
-            "total_calls": self.total_calls,
-            "prompt_tokens": self.total_prompt_tokens,
-            "completion_tokens": self.total_completion_tokens,
-            "actual_cost_usd": round(self.total_cost_usd, 6),
-            "actual_cost_rmb": round(self.total_cost_usd * RMB_PER_USD, 4),
-            "projected_deepseek_usd": round(self.total_projected_deepseek_usd, 6),
-            "projected_gemini_flash_usd": round(self.total_projected_gemini_flash_usd, 6),
-            "budget_cap_usd": self.max_budget_usd,
-            "per_bot_budget_rmb": round(self.max_budget_usd * RMB_PER_USD, 2),
-            "calls_by_agent": dict(self.calls_by_agent),
-            "cost_by_agent_usd": {k: round(v, 6) for k, v in self.cost_by_agent_usd.items()},
-        }
+        with self._lock:
+            return {
+                "total_calls": self.total_calls,
+                "prompt_tokens": self.total_prompt_tokens,
+                "completion_tokens": self.total_completion_tokens,
+                "actual_cost_usd": round(self.total_cost_usd, 6),
+                "actual_cost_rmb": round(self.total_cost_usd * RMB_PER_USD, 4),
+                "projected_deepseek_usd": round(self.total_projected_deepseek_usd, 6),
+                "projected_gemini_flash_usd": round(self.total_projected_gemini_flash_usd, 6),
+                "budget_cap_usd": self.max_budget_usd,
+                "global_budget_cap_usd": self.global_max_budget_usd,
+                "per_bot_budget_rmb": round(self.max_budget_usd * RMB_PER_USD, 2),
+                "calls_by_agent": dict(self.calls_by_agent),
+                "cost_by_agent_usd": {k: round(v, 6) for k, v in self.cost_by_agent_usd.items()},
+            }
 
 
 class DemoCognitiveEngine:
@@ -144,6 +247,11 @@ class DemoCognitiveEngine:
     def __init__(self) -> None:
         self._call_counter: dict[str, int] = {}
         self._whale_deceived: bool = False
+
+    def reset(self) -> None:
+        """Resets deterministic call counters and deception flags for a fresh session."""
+        self._call_counter.clear()
+        self._whale_deceived = False
 
     def infer(self, persona: PersonaSpec, user_prompt: str) -> str:
         n = self._call_counter.get(persona.agent_id, 0) + 1
@@ -919,6 +1027,7 @@ class LLMRouter:
         default_provider: str = "demo",
         default_model: str = "demo-v1",
         max_budget_usd: float = DEFAULT_PER_BOT_BUDGET_USD,
+        global_max_budget_usd: Optional[float] = None,
         timeout_s: float = 15.0,
         simulated_demo_latency_ms: float = 0.0,
     ) -> None:
@@ -926,7 +1035,10 @@ class LLMRouter:
         self.default_model = default_model
         self.timeout_s = timeout_s
         self.simulated_demo_latency_ms = simulated_demo_latency_ms
-        self.cost = CostTracker(max_budget_usd=max_budget_usd)
+        self.cost = CostTracker(
+            max_budget_usd=max_budget_usd,
+            global_max_budget_usd=global_max_budget_usd,
+        )
         self.demo_engine = DemoCognitiveEngine()
 
     async def complete(
@@ -935,60 +1047,75 @@ class LLMRouter:
         system_prompt: str,
         user_prompt: str,
     ) -> LLMCallResult:
-        provider = persona.model_provider or self.default_provider
+        provider = (persona.model_provider or self.default_provider or "demo").strip().lower()
         model = persona.model_name or self.default_model
 
-        # Per-bot hard cost guard (default ¥20 RMB / ~$2.78 USD per bot, independent per agent!)
+        # Atomic per-bot + optional global budget check & reservation (defeats concurrent TOCTOU!)
         bot_cap_usd = getattr(persona, "budget_usd", 0.0) or self.cost.max_budget_usd
-        if provider not in ("demo", "ollama") and self.cost.is_agent_budget_exhausted(
-            persona.agent_id, bot_cap_usd
-        ):
-            fallback = json.dumps(
-                {
-                    "thought": f"本席位已达单 Bot 预算上限（约 ¥{bot_cap_usd * RMB_PER_USD:.0f}），自动保持空仓观望。",
-                    "social_post": "",
-                    "sentiment": 0.0,
-                    "action": {"type": "hold", "side": "buy", "size_pct": 0.0, "price_offset_bps": 0},
-                },
-                ensure_ascii=False,
-            )
-            return LLMCallResult(fallback, "budget-guard", model, 0, 0, 0.0, 0.0, 0.0)
+        reserved_usd = 0.0
+        if provider not in _ZERO_COST_PROVIDERS:
+            est_ptok = self.cost.estimate_tokens(system_prompt + user_prompt)
+            est_cost = self.cost.compute_cost(model, est_ptok, 320, provider=provider)
+            ok, reason = self.cost.try_acquire_budget(persona.agent_id, bot_cap_usd, est_cost)
+            if not ok:
+                cap_msg = (
+                    f"全局预算上限（约 ¥{(self.cost.global_max_budget_usd or bot_cap_usd) * RMB_PER_USD:.0f}）"
+                    if reason == "global"
+                    else f"单 Bot 预算上限（约 ¥{bot_cap_usd * RMB_PER_USD:.0f}）"
+                )
+                fallback = json.dumps(
+                    {
+                        "thought": f"本席位已达{cap_msg}，自动保持空仓观望。",
+                        "social_post": "",
+                        "sentiment": 0.0,
+                        "action": {"type": "hold", "side": "buy", "size_pct": 0.0, "price_offset_bps": 0},
+                    },
+                    ensure_ascii=False,
+                )
+                return LLMCallResult(fallback, "budget-guard", model, 0, 0, 0.0, 0.0, 0.0)
+            reserved_usd = est_cost
 
         t0 = time.perf_counter()
         eff_provider = provider
-        if provider == "demo":
-            if self.simulated_demo_latency_ms > 0:
-                await asyncio.sleep(self.simulated_demo_latency_ms / 1000.0)
-            raw = self.demo_engine.infer(persona, user_prompt)
-            ptok = self.cost.estimate_tokens(system_prompt + user_prompt)
-            ctok = self.cost.estimate_tokens(raw)
-        else:
-            try:
-                raw, ptok, ctok = await asyncio.to_thread(
-                    self._call_http_provider,
-                    provider,
-                    model,
-                    system_prompt,
-                    user_prompt,
-                    persona.api_key,
-                    persona.base_url,
-                )
-            except Exception as exc:
-                # Graceful fallback to demo cognitive engine so an invalid key / network blip
-                # never crashes the swarm or freezes the theatre!
-                eff_provider = f"{provider}->demo-fallback"
-                raw_fallback = self.demo_engine.infer(persona, user_prompt)
-                try:
-                    obj = json.loads(raw_fallback)
-                    obj["thought"] = f"[{provider} API 暂不可用({type(exc).__name__})，已降级内置推理] " + str(obj.get("thought", ""))
-                    raw = json.dumps(obj, ensure_ascii=False)
-                except Exception:
-                    raw = raw_fallback
+        try:
+            if provider == "demo":
+                if self.simulated_demo_latency_ms > 0:
+                    await asyncio.sleep(self.simulated_demo_latency_ms / 1000.0)
+                raw = self.demo_engine.infer(persona, user_prompt)
                 ptok = self.cost.estimate_tokens(system_prompt + user_prompt)
                 ctok = self.cost.estimate_tokens(raw)
+            else:
+                try:
+                    raw, ptok, ctok = await asyncio.to_thread(
+                        self._call_http_provider,
+                        provider,
+                        model,
+                        system_prompt,
+                        user_prompt,
+                        persona.api_key,
+                        persona.base_url,
+                    )
+                except Exception as exc:
+                    # Graceful fallback to demo cognitive engine (billed at $0.00!)
+                    eff_provider = f"{provider}->demo-fallback"
+                    raw_fallback = self.demo_engine.infer(persona, user_prompt)
+                    try:
+                        obj = json.loads(raw_fallback)
+                        obj["thought"] = f"[{provider} API 暂不可用({type(exc).__name__})，已降级内置推理] " + str(obj.get("thought", ""))
+                        raw = json.dumps(obj, ensure_ascii=False)
+                    except Exception:
+                        raw = raw_fallback
+                    ptok = self.cost.estimate_tokens(system_prompt + user_prompt)
+                    ctok = self.cost.estimate_tokens(raw)
 
-        lat_ms = (time.perf_counter() - t0) * 1000.0
-        actual_cost = self.cost.record(persona.agent_id, model, ptok, ctok)
+            lat_ms = (time.perf_counter() - t0) * 1000.0
+            actual_cost = self.cost.record(
+                persona.agent_id, model, ptok, ctok, provider=eff_provider
+            )
+        finally:
+            if reserved_usd > 0.0:
+                self.cost.release_budget(persona.agent_id, reserved_usd)
+
         proj_flash = self.cost.compute_cost("gemini-2.5-flash", ptok, ctok)
         return LLMCallResult(
             raw_text=raw,

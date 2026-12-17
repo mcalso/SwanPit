@@ -74,9 +74,12 @@ def _safe_float(val: Any, default: float, lo: float, hi: float) -> float:
 
 def _safe_int(val: Any, default: int, lo: int, hi: int) -> int:
     try:
-        v = int(round(float(val)))
+        f = float(val)
+        if not math.isfinite(f):
+            return default
+        v = int(round(f))
         return max(lo, min(hi, v))
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return default
 
 

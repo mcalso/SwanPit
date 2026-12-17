@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 from dataclasses import asdict, dataclass
 from typing import Any, Optional
@@ -11,6 +12,7 @@ from .client.wire import MMRegimeMode, RATE_SCALE, UpdateMMParamsReq
 from .isolation import EpistemicAuditor
 from .llm_router import LLMRouter
 from .personas.catalog import PersonaSpec
+from .validator import _extract_json_dict
 
 
 @dataclass(slots=True)
@@ -113,7 +115,7 @@ class MMEvolutionLoop:
             EpistemicAuditor.assert_clean(review_prompt, context_label="mm_evolution_prompt")
             try:
                 res = await router.complete(mm_persona, mm_persona.system_prompt, review_prompt)
-                parsed = json.loads(res.raw_text.strip())
+                parsed = _extract_json_dict(res.raw_text)
                 raw_mm = parsed.get("mm_params", parsed)
                 evolved = MMGenerationParams(
                     generation=next_gen,
@@ -202,5 +204,7 @@ class MMEvolutionLoop:
         try:
             f = float(v)
         except (TypeError, ValueError):
+            return lo
+        if not math.isfinite(f):
             return lo
         return max(lo, min(hi, f))

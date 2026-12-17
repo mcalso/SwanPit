@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import math
 import os
 from typing import Any, Awaitable, Callable, Optional
 
@@ -108,6 +109,7 @@ class HistoricalScenarioRunner:
         on_wire_inject: Optional[Callable[[str], Awaitable[None]]] = None,
         on_mode_change: Optional[Callable[[bool], None]] = None,
         on_pause_change: Optional[Callable[[bool], None]] = None,
+        on_session_reset: Optional[Callable[[float, float, bool], Awaitable[None]]] = None,
     ) -> None:
         self.client = client
         self.scenarios_dir = scenarios_dir
@@ -117,6 +119,7 @@ class HistoricalScenarioRunner:
         self._on_wire_inject = on_wire_inject
         self._on_mode_change = on_mode_change
         self._on_pause_change = on_pause_change
+        self._on_session_reset = on_session_reset
 
         self.active: bool = False
         self.bundle: Optional[dict[str, Any]] = None
@@ -128,12 +131,15 @@ class HistoricalScenarioRunner:
         self.anchor_weight: float = 0.85 # Scheme B MM external spot anchor weight
         self.forked: bool = False        # True when user cuts anchor -> parallel universe!
         self.finished: bool = False
+        self._start_offset_key: str = "pre_shock"
 
         self.spot_index_usd: float = 10_000.0
         self.peak_neg_basis_bps: float = 0.0
         self.peak_pos_basis_bps: float = 0.0
         self._fired_wire_indices: set[int] = set()
         self._task: Optional[asyncio.Task[None]] = None
+        self._lock = asyncio.Lock()
+        self._jump_epoch: int = 0
 
     def public_state(self) -> dict[str, Any]:
         if not self.active or self.bundle is None:
@@ -226,6 +232,23 @@ class HistoricalScenarioRunner:
             "peak_pos_basis_bps": round(self.peak_pos_basis_bps, 2),
         }
 
+    @staticmethod
+    def _resolve_offset_idx(bundle: dict[str, Any], offset_key: str) -> int:
+        bars = bundle.get("bars") or []
+        keys = bundle.get("key_indices") or {}
+        k = str(offset_key or "pre_shock").strip().lower()
+        if k in ("full", "start"):
+            idx = 0
+        elif k in ("peak", "peak_start"):
+            idx = int(keys.get("peak_start", 0))
+        elif k == "aftermath":
+            idx = int(keys.get("peak_end", max(0, len(bars) - 1)))
+        elif k.isdigit():
+            idx = int(k)
+        else:
+            idx = int(keys.get("pre_shock", 0))
+        return max(0, min(idx, max(0, len(bars) - 1)))
+
     async def start(
         self,
         scenario_id: str,
@@ -243,48 +266,60 @@ class HistoricalScenarioRunner:
         if not bars:
             raise ValueError(f"Scenario '{scenario_id}' contains no bars")
 
-        await self._cancel_task()
+        sp = float(speed)
+        if not math.isfinite(sp):
+            sp = 2.5
+        aw = float(anchor_weight)
+        if not math.isfinite(aw):
+            aw = 0.85
 
-        self.bundle = bundle
-        self.active = True
-        self.blind_mode = bool(blind_mode)
-        self.speed = max(0.5, min(12.0, float(speed)))
-        self.anchor_weight = max(0.0, min(0.95, float(anchor_weight)))
-        self.auto_slowmo = bool(auto_slowmo)
-        self.forked = self.anchor_weight <= 0.001
-        self.paused = False
-        self.finished = False
-        self.peak_neg_basis_bps = 0.0
-        self.peak_pos_basis_bps = 0.0
-        self._fired_wire_indices.clear()
+        async with self._lock:
+            self._jump_epoch += 1
+            await self._cancel_task()
 
-        keys = bundle.get("key_indices") or {}
-        if start_offset_key == "full":
-            start_idx = 0
-        elif start_offset_key == "peak":
-            start_idx = int(keys.get("peak_start", 0))
-        else:
-            start_idx = int(keys.get("pre_shock", 0))
-        self.bar_idx = max(0, min(start_idx, len(bars) - 1))
+            self.bundle = bundle
+            self.active = True
+            self.blind_mode = bool(blind_mode)
+            self.speed = max(0.5, min(12.0, sp))
+            self.anchor_weight = max(0.0, min(0.95, aw))
+            self.auto_slowmo = bool(auto_slowmo)
+            self.forked = self.anchor_weight <= 0.001
+            self.paused = False
+            self.finished = False
+            self._start_offset_key = str(start_offset_key or "pre_shock")
+            self.peak_neg_basis_bps = 0.0
+            self.peak_pos_basis_bps = 0.0
+            self._fired_wire_indices.clear()
 
-        # Mark wires strictly BEFORE start_idx as already passed so jumping doesn't replay old wires
-        for w_i, w in enumerate(bundle.get("wires") or []):
-            if int(w.get("bar_idx", 0)) < self.bar_idx:
-                self._fired_wire_indices.add(w_i)
+            self.bar_idx = self._resolve_offset_idx(bundle, self._start_offset_key)
 
-        self.spot_index_usd = float(bars[self.bar_idx][1])
-        if self._on_mode_change:
-            self._on_mode_change(True)
-        await self._set_exchange_paused(False)
+            # Mark wires strictly BEFORE start_idx as already passed so jumping doesn't replay old wires
+            for w_i, w in enumerate(bundle.get("wires") or []):
+                if int(w.get("bar_idx", 0)) < self.bar_idx:
+                    self._fired_wire_indices.add(w_i)
 
-        await self._push_index_tick(self.spot_index_usd, vol_bps=8)
-        self._task = asyncio.create_task(self._driver_loop())
-        state = self.public_state()
-        if self._on_state_broadcast:
-            await self._on_state_broadcast(state)
-        return state
+            self.spot_index_usd = float(bars[self.bar_idx][1])
+            if self._on_mode_change:
+                self._on_mode_change(True)
+
+            if self._on_session_reset is not None:
+                await self._on_session_reset(self.spot_index_usd, self.anchor_weight, self.forked)
+            else:
+                await self._set_exchange_paused(False)
+                await self._push_index_tick(self.spot_index_usd, vol_bps=8)
+
+            self._task = asyncio.create_task(self._driver_loop())
+            state = self.public_state()
+            if self._on_state_broadcast:
+                await self._on_state_broadcast(state)
+            return state
 
     async def stop(self) -> dict[str, Any]:
+        async with self._lock:
+            return await self._stop_locked()
+
+    async def _stop_locked(self) -> dict[str, Any]:
+        self._jump_epoch += 1
         await self._cancel_task()
         was_active = self.active
         was_paused = self.paused
@@ -322,72 +357,83 @@ class HistoricalScenarioRunner:
 
     async def control(self, action: str, value: Any = None) -> dict[str, Any]:
         act = str(action or "").strip().lower()
-        if act == "stop":
-            return await self.stop()
-        if not self.active or self.bundle is None:
-            return self.public_state()
+        async with self._lock:
+            if act == "stop":
+                return await self._stop_locked()
+            if not self.active or self.bundle is None:
+                return self.public_state()
 
-        if act == "pause":
-            self.paused = True
-            await self._set_exchange_paused(True)
-        elif act == "resume":
-            self.paused = False
-            await self._set_exchange_paused(False)
-        elif act == "speed":
-            self.speed = max(0.5, min(12.0, float(value or 2.5)))
-        elif act == "auto_slowmo":
-            self.auto_slowmo = bool(value)
-        elif act == "blind_mode":
-            self.blind_mode = bool(value)
-        elif act == "anchor":
-            self.anchor_weight = max(0.0, min(0.95, float(value)))
-            self.forked = self.anchor_weight <= 0.001
-            if self.forked:
-                await self.client.set_external_index(0, 0, 0, 0)
-            else:
-                await self._push_index_tick(self.spot_index_usd, vol_bps=12)
-        elif act == "detach_fork":
-            self.anchor_weight = 0.0
-            self.forked = True
-            await self.client.set_external_index(0, 0, 0, 0)
-        elif act == "jump":
-            bars = self.bundle.get("bars") or []
-            keys = self.bundle.get("key_indices") or {}
-            target_key = str(value or "pre_shock").strip().lower()
-            if target_key in ("full", "start"):
-                target_idx = 0
-            elif target_key in ("peak", "peak_start"):
-                target_idx = int(keys.get("peak_start", 0))
-            elif target_key == "aftermath":
-                target_idx = int(keys.get("peak_end", len(bars) - 1))
-            elif target_key.isdigit():
-                target_idx = int(target_key)
-            else:
-                target_idx = int(keys.get("pre_shock", 0))
-            self.bar_idx = max(0, min(target_idx, len(bars) - 1))
-            self.finished = False
-            self._fired_wire_indices = {
-                w_i
-                for w_i, w in enumerate(self.bundle.get("wires") or [])
-                if int(w.get("bar_idx", 0)) < self.bar_idx
-            }
-            self.spot_index_usd = float(bars[self.bar_idx][1])
-            if not self.forked:
-                await self._push_index_tick(self.spot_index_usd, vol_bps=10)
+            if act == "pause":
+                self.paused = True
+                await self._set_exchange_paused(True)
+            elif act == "resume":
+                self.paused = False
+                await self._set_exchange_paused(False)
+            elif act == "speed":
+                sp = float(value if value is not None else 2.5)
+                if math.isfinite(sp):
+                    self.speed = max(0.5, min(12.0, sp))
+            elif act == "auto_slowmo":
+                self.auto_slowmo = bool(value)
+            elif act == "blind_mode":
+                self.blind_mode = bool(value)
+            elif act == "anchor":
+                aw = float(value)
+                if not math.isfinite(aw):
+                    raise ValueError("anchor must be finite")
+                self.anchor_weight = max(0.0, min(0.95, aw))
+                self.forked = self.anchor_weight <= 0.001
+                if self.forked:
+                    if self.client.is_connected:
+                        await self.client.set_external_index(0, 0, 0, 0)
+                else:
+                    await self._push_index_tick(self.spot_index_usd, vol_bps=12)
+            elif act == "detach_fork":
+                self.anchor_weight = 0.0
+                self.forked = True
+                if self.client.is_connected:
+                    await self.client.set_external_index(0, 0, 0, 0)
+            elif act in ("jump", "restart"):
+                bars = self.bundle.get("bars") or []
+                target_key = (
+                    str(value or self._start_offset_key)
+                    if act == "restart"
+                    else str(value or "pre_shock")
+                )
+                self._jump_epoch += 1
+                self.bar_idx = self._resolve_offset_idx(self.bundle, target_key)
+                self.finished = False
+                self.peak_neg_basis_bps = 0.0
+                self.peak_pos_basis_bps = 0.0
+                self._fired_wire_indices = {
+                    w_i
+                    for w_i, w in enumerate(self.bundle.get("wires") or [])
+                    if int(w.get("bar_idx", 0)) < self.bar_idx
+                }
+                self.spot_index_usd = float(bars[self.bar_idx][1])
+                was_paused = self.paused
+                if self._on_session_reset is not None:
+                    await self._on_session_reset(self.spot_index_usd, self.anchor_weight, self.forked)
+                    if was_paused:
+                        self.paused = True
+                        await self._set_exchange_paused(True)
+                elif not self.forked:
+                    await self._push_index_tick(self.spot_index_usd, vol_bps=10)
 
-        state = self.public_state()
-        if self._on_state_broadcast:
-            await self._on_state_broadcast(state)
-        return state
+            state = self.public_state()
+            if self._on_state_broadcast:
+                await self._on_state_broadcast(state)
+            return state
 
     async def _cancel_task(self) -> None:
         if self._task is not None:
-            self._task.cancel()
+            task = self._task
+            self._task = None
+            task.cancel()
             try:
-                await self._task
+                await task
             except asyncio.CancelledError:
                 pass
-            self._task = None
 
     async def _push_index_tick(self, price_usd: float, vol_bps: int = 8) -> None:
         if not self.client.is_connected or self.forked or self.anchor_weight <= 0.001:
@@ -405,9 +451,10 @@ class HistoricalScenarioRunner:
         try:
             while self.active and self.bundle is not None:
                 if self.paused or self.finished:
-                    await asyncio.sleep(0.20)
+                    await asyncio.sleep(0.10)
                     continue
 
+                epoch = self._jump_epoch
                 bars = self.bundle.get("bars") or []
                 if self.bar_idx >= len(bars):
                     self.finished = True
@@ -415,20 +462,29 @@ class HistoricalScenarioRunner:
                         await self._on_state_broadcast(self.public_state())
                     continue
 
-                bar = bars[self.bar_idx]
+                cur_idx = self.bar_idx
+                bar = bars[cur_idx]
                 _, o, h, l, c, _qv = bar
-                range_bps = int(round(((h - l) / max(1.0, o)) * 10_000.0))
+                range_bps = int(round(((h - l) / max(0.01, o)) * 10_000.0))
 
                 # Fire any chronologically aligned Truman-anonymized historical wires on this bar
                 for w_i, w in enumerate(self.bundle.get("wires") or []):
-                    if w_i not in self._fired_wire_indices and int(w.get("bar_idx", 0)) <= self.bar_idx:
+                    if self._jump_epoch != epoch or not self.active or self.paused:
+                        break
+                    if w_i not in self._fired_wire_indices and int(w.get("bar_idx", 0)) <= cur_idx:
                         self._fired_wire_indices.add(w_i)
                         if self._on_wire_inject and not self.forked:
-                            await self._on_wire_inject(str(w["headline"]))
+                            try:
+                                await self._on_wire_inject(str(w["headline"]))
+                            except OSError:
+                                break
+
+                if self._jump_epoch != epoch or not self.active or self.paused:
+                    continue
 
                 # Adaptive Crisis Slow-Mo: smoothly decelerate during peak crash window or huge volatile bars
                 keys = self.bundle.get("key_indices") or {}
-                in_peak = int(keys.get("peak_start", 0)) <= self.bar_idx <= int(keys.get("peak_end", -1))
+                in_peak = int(keys.get("peak_start", 0)) <= cur_idx <= int(keys.get("peak_end", -1))
                 eff_speed = self.speed
                 if self.auto_slowmo and (in_peak or range_bps >= 140):
                     eff_speed = min(eff_speed, 0.9 if range_bps >= 200 else 1.25)
@@ -438,17 +494,26 @@ class HistoricalScenarioRunner:
                 sub_prices = [o, l, h, c] if c >= o else [o, h, l, c]
                 sub_sleep = bar_dur_s / 4.0
 
+                aborted = False
                 for px in sub_prices:
-                    if not self.active or self.paused:
+                    if not self.active or self.paused or self._jump_epoch != epoch:
+                        aborted = True
                         break
                     self.spot_index_usd = float(px)
                     if not self.forked:
-                        await self._push_index_tick(self.spot_index_usd, vol_bps=range_bps)
+                        try:
+                            await self._push_index_tick(self.spot_index_usd, vol_bps=range_bps)
+                        except OSError:
+                            aborted = True
+                            break
                     await asyncio.sleep(sub_sleep)
+                    if self._jump_epoch != epoch:
+                        aborted = True
+                        break
 
                 if not self.active:
                     break
-                if not self.paused:
+                if not aborted and not self.paused and self._jump_epoch == epoch:
                     self.bar_idx += 1
                     if self.bar_idx >= len(bars):
                         self.bar_idx = len(bars) - 1

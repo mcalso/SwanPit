@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+import math
+import sys
 from dataclasses import dataclass, field
 from typing import Any, Awaitable, Callable, Optional, Sequence
 
@@ -12,6 +14,7 @@ from .client.wire import (
     BookL2Snapshot,
     ClockCommand,
     ClockMode,
+    ClockStateEvent,
     GuardrailTriggeredEvent,
     LiquidationEvent,
     MsgType,
@@ -43,6 +46,25 @@ from .validator import ValidatedDecision, validate_decision
 BroadcastFn = Callable[[str, dict[str, Any]], Awaitable[None] | None]
 
 
+_RESERVED_ACCOUNT_IDS = frozenset({99})  # 99 = HumanWhale anonymous desk
+
+
+def _trigger_priority(reason: str) -> int:
+    if reason == "WIRE_NEWS":
+        return 100
+    if reason.startswith("DRAWDOWN_ALERT"):
+        return 85
+    if reason == "LIQUIDATION_WAVE":
+        return 75
+    if reason.startswith("GUARDRAIL_TRIGGERED"):
+        return 70
+    if reason == "DESK_JOINED":
+        return 60
+    if reason.startswith("SOCIAL_SPIKE"):
+        return 50
+    return 40
+
+
 @dataclass
 class AgentRuntimeState:
     persona: PersonaSpec
@@ -54,6 +76,9 @@ class AgentRuntimeState:
     guardrail_trips: int = 0
     last_guardrail_note: str = ""
     pending_wake: bool = False
+    queued_trigger_reason: str = ""
+    queued_trigger_priority: int = 0
+    queued_bypass_cooldown: bool = False
 
 
 class SwarmScheduler:
@@ -92,6 +117,7 @@ class SwarmScheduler:
         self.private_thoughts: list[dict[str, Any]] = []
         self.deception_events: list[dict[str, Any]] = []
         self.recent_trades: list[TradeEvent] = []
+        self.total_trades_observed: int = 0
         self.liquidation_events: list[LiquidationEvent] = []
         self.guardrail_events: list[GuardrailTriggeredEvent] = []
         self.mm_control_history: list[dict[str, Any]] = []
@@ -112,8 +138,11 @@ class SwarmScheduler:
 
         self._sim_ts_ns: int = 0
         self._barrier_seq: int = 0
+        self._session_epoch: int = 0
+        self._reset_ack_event = asyncio.Event()
         self._next_custom_acct_id: int = 40
         self._barrier_lock = asyncio.Lock()
+        self._agent_reg_lock = asyncio.Lock()
         self._noise_feed = AmbientNoiseFeed()
         self._noise_shock_id = 900_000
         self._ambient_headlines: set[str] = set()
@@ -128,6 +157,88 @@ class SwarmScheduler:
             return self.ongoing_crises_provider()
         except Exception:
             return []
+
+    def clear_reset_ack(self) -> None:
+        self._reset_ack_event.clear()
+
+    async def wait_reset_ack(self, timeout_s: float = 0.30) -> bool:
+        try:
+            await asyncio.wait_for(self._reset_ack_event.wait(), timeout=timeout_s)
+            return True
+        except asyncio.TimeoutError:
+            return False
+
+    async def cancel_pending_wakeups(self) -> None:
+        """Bumps session epoch and cancels all in-flight wakeup tasks cleanly."""
+        self._session_epoch += 1
+        tasks = list(self._pending_tasks)
+        for t in tasks:
+            t.cancel()
+        for t in tasks:
+            try:
+                await t
+            except (asyncio.CancelledError, Exception):
+                pass
+        self._pending_tasks.clear()
+        for st in self.agents.values():
+            st.pending_wake = False
+            st.queued_trigger_reason = ""
+            st.queued_trigger_priority = 0
+            st.queued_bypass_cooldown = False
+
+    async def reset_for_new_session(self, reregister_accounts: bool = True) -> None:
+        """Resets all cognitive/exchange caches, agent states, and optionally re-registers accounts."""
+        await self.cancel_pending_wakeups()
+
+        self.latest_book = None
+        self.account_states.clear()
+        self.wire_history.clear()
+        self.private_thoughts.clear()
+        self.deception_events.clear()
+        self.recent_trades.clear()
+        self.total_trades_observed = 0
+        self.liquidation_events.clear()
+        self.guardrail_events.clear()
+        self.mm_control_history.clear()
+        self.peak_liq_evap_pct = 0.0
+        self.peak_spread_bps = 0.0
+        self.manual_mm_override_until_ns = 0
+        self._sim_ts_ns = 0
+        self._barrier_seq = 0
+        self.social_bus.reset()
+        if hasattr(self.router, "demo_engine"):
+            self.router.demo_engine.reset()
+
+        for st in self.agents.values():
+            st.eliminated = False
+            st.last_wakeup_sim_ns = 0
+            st.last_mark_at_wakeup = 0
+            st.wakeup_count = 0
+            st.orders_submitted = 0
+            st.guardrail_trips = 0
+            st.last_guardrail_note = ""
+            st.pending_wake = False
+            st.queued_trigger_reason = ""
+            st.queued_trigger_priority = 0
+            st.queued_bypass_cooldown = False
+
+        if reregister_accounts and self.client.is_connected:
+            await self.bootstrap_accounts()
+            await self.broker.reregister_external_accounts()
+
+    def _alloc_custom_account_id(self) -> int:
+        while (
+            self._next_custom_acct_id in _RESERVED_ACCOUNT_IDS
+            or self._next_custom_acct_id in self.acct_to_agent
+            or (200 <= self._next_custom_acct_id < 1000)
+        ):
+            if 200 <= self._next_custom_acct_id < 1000:
+                self._next_custom_acct_id = 1000
+            else:
+                self._next_custom_acct_id += 1
+        acct_id = self._next_custom_acct_id
+        self._next_custom_acct_id += 1
+        return acct_id
 
     async def bootstrap_accounts(self) -> None:
         """Registers all persona trading accounts and configures the chosen virtual clock mode."""
@@ -164,52 +275,52 @@ class SwarmScheduler:
         lang: str = "auto",
     ) -> dict[str, Any]:
         """Dynamically enrolls a new AI trading desk live into the running exchange & swarm."""
-        clean_id = "".join(ch for ch in str(agent_id or "").strip() if ch.isprintable() and ch not in "<>\"'`")[:20].strip()
-        if not clean_id:
-            idx = 1
-            while f"Custom-AI-{idx}" in self.agents:
-                idx += 1
-            clean_id = f"Custom-AI-{idx}"
-        if clean_id in self.agents:
-            raise ValueError(f"Trader '{clean_id}' already exists")
+        async with self._agent_reg_lock:
+            clean_id = "".join(ch for ch in str(agent_id or "").strip() if ch.isprintable() and ch not in "<>\"'`")[:20].strip()
+            if not clean_id:
+                idx = 1
+                while f"Custom-AI-{idx}" in self.agents or self.broker.get_key_for_agent(f"Custom-AI-{idx}") is not None:
+                    idx += 1
+                clean_id = f"Custom-AI-{idx}"
+            if clean_id in self.agents or self.broker.get_key_for_agent(clean_id) is not None:
+                raise ValueError(f"Trader '{clean_id}' already exists")
 
-        acct_id = self._next_custom_acct_id
-        self._next_custom_acct_id += 1
+            acct_id = self._alloc_custom_account_id()
 
-        persona = build_custom_persona(
-            agent_id=clean_id,
-            account_id=acct_id,
-            tier=tier,
-            initial_balance_usd=initial_balance_usd,
-            max_leverage=max_leverage,
-            strategy_style=strategy_style,
-            personality_bio=personality_bio,
-            model_provider=model_provider,
-            model_name=model_name,
-            api_key=api_key,
-            base_url=base_url,
-            allow_square_posts=allow_square_posts,
-            budget_rmb=budget_rmb,
-            lang=lang,
-        )
+            persona = build_custom_persona(
+                agent_id=clean_id,
+                account_id=acct_id,
+                tier=tier,
+                initial_balance_usd=initial_balance_usd,
+                max_leverage=max_leverage,
+                strategy_style=strategy_style,
+                personality_bio=personality_bio,
+                model_provider=model_provider,
+                model_name=model_name,
+                api_key=api_key,
+                base_url=base_url,
+                allow_square_posts=allow_square_posts,
+                budget_rmb=budget_rmb,
+                lang=lang,
+            )
 
-        # 1. Register account live on C++20 exchange
-        await self.client.register_account(
-            account_id=persona.account_id,
-            initial_balance_quote=persona.initial_balance_usd * QUOTE_SCALE,
-            max_leverage=persona.max_leverage,
-            mmr_ppm=persona.mmr_ppm,
-            maker_fee_ppm=-50,
-            taker_fee_ppm=400,
-            role_flags=persona.role_flags,
-        )
+            # 1. Register account live on C++20 exchange
+            await self.client.register_account(
+                account_id=persona.account_id,
+                initial_balance_quote=persona.initial_balance_usd * QUOTE_SCALE,
+                max_leverage=persona.max_leverage,
+                mmr_ppm=persona.mmr_ppm,
+                maker_fee_ppm=-50,
+                taker_fee_ppm=400,
+                role_flags=persona.role_flags,
+            )
 
-        # 2. Mount into scheduler + issue isolated Broker API_KEY & thin scaffold
-        self.personas.append(persona)
-        self.agents[persona.agent_id] = AgentRuntimeState(persona=persona)
-        self.acct_to_agent[persona.account_id] = persona.agent_id
-        broker_key = self.broker.issue_credential_for_persona(persona)
-        self.scaffolds[persona.agent_id] = AgentScaffoldClient(self.broker, broker_key)
+            # 2. Mount into scheduler + issue isolated Broker API_KEY & thin scaffold
+            self.personas.append(persona)
+            self.agents[persona.agent_id] = AgentRuntimeState(persona=persona)
+            self.acct_to_agent[persona.account_id] = persona.agent_id
+            broker_key = self.broker.issue_credential_for_persona(persona)
+            self.scaffolds[persona.agent_id] = AgentScaffoldClient(self.broker, broker_key)
 
         # 3. Broadcast strictly public desk metadata (NEVER persona.api_key!)
         desk_meta = {
@@ -260,6 +371,16 @@ class SwarmScheduler:
 
     async def handle_exchange_event(self, msg_type: MsgType, ev: Any) -> None:
         """Primary callback wired to AsyncExchangeClient.on_event."""
+        if msg_type == MsgType.ClockStateEvent:
+            assert isinstance(ev, ClockStateEvent)
+            if ev.seq_no == 0:
+                self._sim_ts_ns = 0
+                self._reset_ack_event.set()
+                return
+            if ev.sim_ts_ns > self._sim_ts_ns:
+                self._sim_ts_ns = ev.sim_ts_ns
+            return
+
         if hasattr(ev, "sim_ts_ns") and ev.sim_ts_ns > self._sim_ts_ns:
             self._sim_ts_ns = ev.sim_ts_ns
 
@@ -276,6 +397,7 @@ class SwarmScheduler:
 
         elif msg_type == MsgType.TradeEvent:
             assert isinstance(ev, TradeEvent)
+            self.total_trades_observed += 1
             self.recent_trades.append(ev)
             if len(self.recent_trades) > 200:
                 self.recent_trades = self.recent_trades[-200:]
@@ -365,7 +487,16 @@ class SwarmScheduler:
         for aid in tier1_ids + tier2_ids:
             p = self.agents[aid].persona
             delay_s = max(0.0, (p.wire_delay_ms / 1000.0) * self.delay_scale)
-            self._spawn(self._delayed_wake([aid], delay_s, "WIRE_NEWS", True))
+            target_sim_ts_ns = (
+                bulletin.sim_ts_ns + int(round(p.wire_delay_ms * 1_000_000 * self.delay_scale))
+                if (p.wire_delay_ms > 0 and bulletin.sim_ts_ns > 0)
+                else 0
+            )
+            self._spawn(
+                self._delayed_wake(
+                    [aid], delay_s, "WIRE_NEWS", True, target_sim_ts_ns=target_sim_ts_ns
+                )
+            )
 
     async def _on_liquidation_wave(self, ev: LiquidationEvent) -> None:
         survivors = [
@@ -377,14 +508,26 @@ class SwarmScheduler:
             self._spawn(self._wake_batch(survivors, "LIQUIDATION_WAVE", bypass_cooldown=False))
 
     async def _check_price_and_drawdown_triggers(self, snap: BookL2Snapshot) -> None:
-        if snap.mark_price <= 0:
+        if snap.mark_price <= 0 or self.is_paused:
             return
         to_wake: list[str] = []
         reason_map: dict[str, str] = {}
 
         for p in self.personas:
             st = self.agents[p.agent_id]
-            if st.eliminated or st.pending_wake:
+            if st.eliminated:
+                continue
+
+            # Check DRAWDOWN_ALERT first (higher priority than PRICE_MOVE_PCT; even queues if busy!)
+            acct = self.account_states.get(p.account_id)
+            if acct and acct.position_qty != 0 and acct.liq_price > 0:
+                dist = abs(snap.mark_price - acct.liq_price) / float(snap.mark_price)
+                if dist < 0.04 and (st.pending_wake or self._cooldown_ready(p.agent_id)):
+                    to_wake.append(p.agent_id)
+                    reason_map[p.agent_id] = f"DRAWDOWN_ALERT:dist={dist * 100:.1f}%"
+                    continue
+
+            if st.pending_wake:
                 continue
             if not self._cooldown_ready(p.agent_id):
                 continue
@@ -397,14 +540,6 @@ class SwarmScheduler:
             if move_pct >= self.price_move_threshold:
                 to_wake.append(p.agent_id)
                 reason_map[p.agent_id] = f"PRICE_MOVE_PCT:{move_pct * 100:.2f}%"
-                continue
-
-            acct = self.account_states.get(p.account_id)
-            if acct and acct.position_qty != 0 and acct.liq_price > 0:
-                dist = abs(snap.mark_price - acct.liq_price) / float(snap.mark_price)
-                if dist < 0.04:
-                    to_wake.append(p.agent_id)
-                    reason_map[p.agent_id] = f"DRAWDOWN_ALERT:dist={dist * 100:.1f}%"
 
         if to_wake:
             self._spawn(
@@ -412,14 +547,36 @@ class SwarmScheduler:
                     to_wake,
                     reason_map.get(to_wake[0], "PRICE_MOVE_PCT"),
                     bypass_cooldown=False,
+                    per_agent_reasons=reason_map,
                 )
             )
 
     async def _delayed_wake(
-        self, agent_ids: list[str], delay_s: float, reason: str, bypass_cooldown: bool
+        self,
+        agent_ids: list[str],
+        delay_s: float,
+        reason: str,
+        bypass_cooldown: bool,
+        target_sim_ts_ns: int = 0,
     ) -> None:
+        epoch = self._session_epoch
         if delay_s > 0:
             await asyncio.sleep(delay_s)
+        if epoch != self._session_epoch or self.is_paused:
+            return
+        if target_sim_ts_ns > 0 and self.clock_mode == ClockMode.RealtimeTheatre:
+            deadline = asyncio.get_running_loop().time() + max(0.25, delay_s * 2.0)
+            while (
+                self._running
+                and not self.is_paused
+                and epoch == self._session_epoch
+                and self._sim_ts_ns < target_sim_ts_ns
+            ):
+                if asyncio.get_running_loop().time() >= deadline:
+                    break
+                await asyncio.sleep(0.02)
+        if epoch != self._session_epoch or self.is_paused:
+            return
         await self._wake_batch(agent_ids, reason, bypass_cooldown=bypass_cooldown)
 
     def _cooldown_ready(self, agent_id: str) -> bool:
@@ -430,36 +587,53 @@ class SwarmScheduler:
         return elapsed_s >= st.persona.cooldown_s
 
     async def _wake_batch(
-        self, agent_ids: list[str], trigger_reason: str, bypass_cooldown: bool = False
+        self,
+        agent_ids: list[str],
+        trigger_reason: str,
+        bypass_cooldown: bool = False,
+        per_agent_reasons: Optional[dict[str, str]] = None,
     ) -> None:
         if self.is_paused:
             return
-        eligible: list[PersonaSpec] = []
+        eligible: list[tuple[PersonaSpec, str]] = []
         for aid in agent_ids:
             st = self.agents.get(aid)
-            if st is None or st.eliminated or st.pending_wake:
+            if st is None or st.eliminated:
+                continue
+            reason = (per_agent_reasons or {}).get(aid, trigger_reason)
+            # Hard Layer 5 guard: Tier 3 NEVER wakes on WIRE_NEWS!
+            if reason == "WIRE_NEWS" and st.persona.tier == 3:
+                continue
+            if st.pending_wake:
+                # Queue high-priority triggers (WIRE_NEWS / DRAWDOWN_ALERT / LIQ / GUARDRAIL) so they are never dropped
+                prio = _trigger_priority(reason)
+                if prio >= 70 and prio >= st.queued_trigger_priority:
+                    st.queued_trigger_reason = reason
+                    st.queued_trigger_priority = prio
+                    st.queued_bypass_cooldown = st.queued_bypass_cooldown or bypass_cooldown or (reason == "WIRE_NEWS")
                 continue
             if not bypass_cooldown and not self._cooldown_ready(aid):
                 continue
-            # Hard Layer 5 guard: Tier 3 NEVER wakes on WIRE_NEWS!
-            if trigger_reason == "WIRE_NEWS" and st.persona.tier == 3:
-                continue
             st.pending_wake = True
-            eligible.append(st.persona)
+            eligible.append((st.persona, reason))
 
         if not eligible:
             return
 
         if self.clock_mode == ClockMode.ElasticBarrier:
             async with self._barrier_lock:
-                await self._execute_barrier_batch(eligible, trigger_reason)
+                await self._execute_barrier_batch(eligible)
         else:
-            await asyncio.gather(
-                *(self._run_single_agent(p, trigger_reason, virtual_delay_ns=0) for p in eligible)
+            results = await asyncio.gather(
+                *(self._run_single_agent(p, reason, virtual_delay_ns=0) for p, reason in eligible),
+                return_exceptions=True,
             )
+            for res in results:
+                if isinstance(res, Exception) and not isinstance(res, asyncio.CancelledError):
+                    print(f"[swanpit-swarm] Agent wakeup error: {res}", file=sys.stderr, flush=True)
 
     async def _execute_barrier_batch(
-        self, personas: list[PersonaSpec], trigger_reason: str
+        self, items: list[tuple[PersonaSpec, str]]
     ) -> None:
         self._barrier_seq += 1
         bid = self._barrier_seq
@@ -469,19 +643,23 @@ class SwarmScheduler:
             barrier_id=bid,
         )
         try:
-            await asyncio.gather(
+            results = await asyncio.gather(
                 *(
                     self._run_single_agent(
                         p,
-                        trigger_reason,
+                        reason,
                         virtual_delay_ns=(
                             (self.fair_play_delay_ms if self.fair_play_delay_ms is not None else p.virtual_delay_ms)
                             * 1_000_000
                         ),
                     )
-                    for p in personas
-                )
+                    for p, reason in items
+                ),
+                return_exceptions=True,
             )
+            for res in results:
+                if isinstance(res, Exception) and not isinstance(res, asyncio.CancelledError):
+                    print(f"[swanpit-swarm] Barrier agent wakeup error: {res}", file=sys.stderr, flush=True)
         finally:
             await self.client.clock_control(
                 command=ClockCommand.BarrierRelease,
@@ -494,12 +672,18 @@ class SwarmScheduler:
     ) -> None:
         st = self.agents[persona.agent_id]
         scaffold = self.scaffolds[persona.agent_id]
+        epoch = self._session_epoch
         try:
-            if st.eliminated:
+            if st.eliminated or self.is_paused or epoch != self._session_epoch:
                 return
             # Thin Scaffold fetches ONLY this desk's API_KEY-authorized observation via Broker Gateway!
-            # (Tier 3 wire access physically blocked; own account only; anonymized book/tape.)
-            scoped_snapshot = scaffold.fetch_scoped_snapshot(respect_wire_delay=False)
+            # Enforce server-side Tier-2 wire delay on ALL non-wire wakeups and in RealtimeTheatre!
+            respect_delay = (
+                True
+                if self.clock_mode != ClockMode.ElasticBarrier
+                else (trigger_reason != "WIRE_NEWS")
+            )
+            scoped_snapshot = scaffold.fetch_scoped_snapshot(respect_wire_delay=respect_delay)
             user_prompt = build_agent_user_prompt_from_snapshot(
                 persona=persona,
                 trigger_reason=trigger_reason,
@@ -509,6 +693,10 @@ class SwarmScheduler:
             st.last_guardrail_note = ""
 
             llm_res = await self.router.complete(persona, persona.system_prompt, user_prompt)
+            # Re-verify pause / session epoch / elimination AFTER async LLM call returns!
+            if st.eliminated or self.is_paused or epoch != self._session_epoch:
+                return
+
             decision = validate_decision(llm_res.raw_text, persona)
 
             st.last_wakeup_sim_ns = self._sim_ts_ns
@@ -584,6 +772,18 @@ class SwarmScheduler:
                         )
         finally:
             st.pending_wake = False
+            if (
+                st.queued_trigger_reason
+                and not st.eliminated
+                and not self.is_paused
+                and epoch == self._session_epoch
+            ):
+                q_reason = st.queued_trigger_reason
+                q_bypass = st.queued_bypass_cooldown
+                st.queued_trigger_reason = ""
+                st.queued_trigger_priority = 0
+                st.queued_bypass_cooldown = False
+                self._spawn(self._wake_batch([persona.agent_id], q_reason, bypass_cooldown=q_bypass))
 
     async def _execute_decision_via_scaffold(
         self,
@@ -641,31 +841,36 @@ class SwarmScheduler:
         reduce_only: bool,
         side: Side,
     ) -> int:
+        if not math.isfinite(size_pct) or size_pct <= 0.0:
+            return 0
+        pct = min(1.0, float(size_pct))
         acct = self.account_states.get(persona.account_id)
         if reduce_only and acct is not None:
             if (side == Side.Sell and acct.position_qty > 0) or (
                 side == Side.Buy and acct.position_qty < 0
             ):
-                return max(QTY_SCALE // 10, int(round(abs(acct.position_qty) * size_pct)))
+                return min(abs(acct.position_qty), max(1, int(round(abs(acct.position_qty) * pct))))
             return 0
 
         if acct is not None:
             equity_usd = max(0.0, (acct.wallet_balance + acct.unrealized_pnl) / QUOTE_SCALE)
         else:
             equity_usd = float(persona.initial_balance_usd)
+        if equity_usd <= 0.0:
+            return 0
 
-        # Conservative 65% of max buying power so order passes IMR + taker fee reserve cleanly
-        mark_usd = max(1.0, mark_tick / PRICE_SCALE)
-        target_notional_usd = equity_usd * persona.max_leverage * 0.65 * size_pct
-        contracts = target_notional_usd / mark_usd
-        # Cap single order to realistic mid-cap impact (up to 150 contracts per wave)
-        contracts = min(contracts, 150.0)
-        return max(QTY_SCALE // 2, int(round(contracts * QTY_SCALE)))
+        # Conservative 65% of max buying power; scale contract cap by notional USD for LUNA $1.00
+        mark_usd = max(0.01, mark_tick / PRICE_SCALE)
+        target_notional_usd = equity_usd * persona.max_leverage * 0.65 * pct
+        max_wave_contracts = min(1_500_000.0 / mark_usd, 200_000.0)
+        contracts = min(target_notional_usd / mark_usd, max_wave_contracts)
+        lots = int(round(contracts * QTY_SCALE))
+        return lots if lots > 0 else 0
 
     async def _sentiment_sync_loop(self) -> None:
         while self._running:
             await asyncio.sleep(0.5)
-            if not self.client.is_connected:
+            if not self.client.is_connected or self.is_paused:
                 continue
             sent_ppm, panic_ppm, cnt = self.social_bus.aggregate_ppm(self._sim_ts_ns)
             try:
@@ -676,7 +881,7 @@ class SwarmScheduler:
     async def _ambient_noise_loop(self) -> None:
         while self._running:
             await asyncio.sleep(self.ambient_noise_interval_s)
-            if not self.client.is_connected or self.suppress_ambient_noise:
+            if not self.client.is_connected or self.suppress_ambient_noise or self.is_paused:
                 continue
             self._noise_shock_id += 1
             headline = self._noise_feed.next_headline()

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import math
 import os
 import signal
 import time
@@ -176,6 +177,7 @@ class SwarmRuntime:
             on_wire_inject=self._inject_historical_wire,
             on_mode_change=self._on_historical_mode_change,
             on_pause_change=self._on_pause_change,
+            on_session_reset=self._reset_session_for_historical,
         )
         self.ws_server = SwanPitWSServer(
             host=ws_host,
@@ -238,6 +240,8 @@ class SwarmRuntime:
         return True
 
     async def stop(self) -> None:
+        # Capture Historical reveal BEFORE historical.stop() clears the active bundle!
+        hist_reveal = self.historical.autopsy_reveal_summary()
         await self.historical.stop()
         if self._arc_task is not None:
             self._arc_task.cancel()
@@ -249,7 +253,7 @@ class SwarmRuntime:
         if self._cog_file is not None:
             try:
                 autopsy = generate_crash_autopsy(
-                    self.scheduler, historical_reveal=self.historical.autopsy_reveal_summary()
+                    self.scheduler, historical_reveal=hist_reveal
                 )
                 self._cog_file.write(
                     json.dumps({"type": "autopsy", "sim_ts_ns": self.scheduler._sim_ts_ns, "data": autopsy}, ensure_ascii=False)
@@ -498,8 +502,8 @@ class SwarmRuntime:
             if not spec:
                 return {"type": "cmd_error", "error": f"Unknown event arc: {arc_id}"}
             auto_adv = bool(cmd.get("auto_advance", True))
-            if hasattr(self.router, "_demo"):
-                self.router._demo._whale_deceived = False
+            if hasattr(self.router, "demo_engine"):
+                self.router.demo_engine._whale_deceived = False
             first_stage = spec["stages"][0]
             self._god_shock_id += 1
             shock_id = self._god_shock_id
@@ -744,11 +748,20 @@ class SwarmRuntime:
         if action == "human_whale_order":
             await self._ensure_human_whale_account()
             side = Side.Sell if str(cmd.get("side", "sell")).lower() == "sell" else Side.Buy
-            qty_contracts = max(0.1, float(cmd.get("qty", 50.0)))
+            try:
+                raw_qty = float(cmd.get("qty", 50.0))
+                raw_px = float(cmd.get("price", 0.0))
+            except (TypeError, ValueError):
+                return {"type": "cmd_error", "error": "Invalid numeric order parameters"}
+            if not math.isfinite(raw_qty) or raw_qty <= 0.0:
+                return {"type": "cmd_error", "error": "qty must be a finite positive number"}
+            if not math.isfinite(raw_px) or raw_px < 0.0:
+                return {"type": "cmd_error", "error": "price must be a finite non-negative number"}
+            qty_contracts = max(0.1, min(200_000.0, raw_qty))
             otype_str = str(cmd.get("order_type", "market")).lower()
             otype = OrderType.Limit if otype_str == "limit" else OrderType.Market
             tif = TimeInForce.GTC if otype == OrderType.Limit else TimeInForce.IOC
-            price_tick = int(round(float(cmd.get("price", 0.0)) * PRICE_SCALE)) if otype == OrderType.Limit else 0
+            price_tick = max(1, int(round(raw_px * PRICE_SCALE))) if (otype == OrderType.Limit and raw_px > 0) else 0
             coid = await self.client.submit_order(
                 account_id=HUMAN_WHALE_ACCOUNT_ID,
                 side=side,
@@ -763,12 +776,23 @@ class SwarmRuntime:
             sub = str(cmd.get("action", "resume")).lower()
             if sub == "pause":
                 self.scheduler.is_paused = True
+                if self.historical.active:
+                    self.historical.paused = True
                 await self.client.clock_control(ClockCommand.Pause, self.scheduler.clock_mode)
+                if self.historical.active:
+                    await self._broadcast_historical_state(self.historical.public_state())
             elif sub == "resume":
                 self.scheduler.is_paused = False
+                if self.historical.active:
+                    self.historical.paused = False
                 await self.client.clock_control(ClockCommand.Resume, self.scheduler.clock_mode)
+                if self.historical.active:
+                    await self._broadcast_historical_state(self.historical.public_state())
             elif sub == "speed":
-                sp = max(0.1, min(20.0, float(cmd.get("speed", 1.0))))
+                raw_sp = float(cmd.get("speed", 1.0))
+                if not math.isfinite(raw_sp):
+                    return {"type": "cmd_error", "error": "speed must be finite"}
+                sp = max(0.1, min(20.0, raw_sp))
                 await self.client.clock_control(
                     ClockCommand.SetSpeed, self.scheduler.clock_mode, speed_ppm=int(sp * RATE_SCALE)
                 )
@@ -779,7 +803,12 @@ class SwarmRuntime:
                 )
                 self.scheduler.clock_mode = new_mode
                 await self.client.clock_control(ClockCommand.SetMode, new_mode)
-            return {"type": "cmd_ack", "cmd": "clock_control", "action": sub}
+            return {
+                "type": "cmd_ack",
+                "cmd": "clock_control",
+                "action": sub,
+                "is_paused": self.scheduler.is_paused,
+            }
 
         if action == "update_mm_params":
             mode_name = str(cmd.get("regime_mode", "NORMAL")).upper()
@@ -811,11 +840,6 @@ class SwarmRuntime:
 
         if action == "start_historical":
             try:
-                # Reset K-line ring buffer cleanly for the fresh historical case study
-                self._kline_bars.clear()
-                self._kline_markers.clear()
-                self._recent_tape.clear()
-                self._sim_base_ns = self.scheduler._sim_ts_ns or None
                 st = await self.historical.start(
                     scenario_id=str(cmd.get("scenario_id", "")),
                     start_offset_key=str(cmd.get("start_offset", "pre_shock")),
@@ -831,10 +855,13 @@ class SwarmRuntime:
 
         if action == "historical_control":
             try:
+                sub_act = str(cmd.get("action", "")).strip().lower()
                 st = await self.historical.control(
-                    action=str(cmd.get("action", "")),
+                    action=sub_act,
                     value=cmd.get("value"),
                 )
+                if sub_act in ("jump", "restart") and st.get("active"):
+                    await self._broadcast_ui("historical_reset", {"historical_state": st})
                 return {"type": "historical_state", "data": st}
             except (ValueError, TypeError) as exc:
                 return {"type": "cmd_error", "error": str(exc)}
@@ -849,10 +876,15 @@ class SwarmRuntime:
             }
 
         if action == "get_state":
-            autopsy = generate_crash_autopsy(self.scheduler)
+            autopsy = generate_crash_autopsy(
+                self.scheduler,
+                historical_reveal=self.historical.autopsy_reveal_summary(),
+            )
             return {
                 "type": "init_state",
                 "data": {
+                    "session_id": self.ws_server.session_id,
+                    "is_paused": self.scheduler.is_paused,
                     "clock_mode": self.scheduler.clock_mode.name,
                     "provider": self.router.default_provider,
                     "leaderboard": autopsy["leaderboard"],
@@ -912,6 +944,73 @@ class SwarmRuntime:
 
     def _on_pause_change(self, paused: bool) -> None:
         self.scheduler.is_paused = paused
+
+    async def _reset_session_for_historical(
+        self, start_price_usd: float, anchor_weight: float, forked: bool
+    ) -> None:
+        """Performs a clean full-stack session reset (Exchange + Bots + Swarm + UI caches).
+
+        Eliminates stale positions, liquidated/eliminated flags, old wires/posts, and
+        initial $10,000 -> scenario-start price cliffs when launching, switching, or
+        jumping across Historical Black Swan Arena scenarios.
+        """
+        # 1. Freeze scheduler & bump epoch immediately so in-flight LLM tasks discard cleanly
+        self.scheduler.is_paused = True
+        await self.scheduler.cancel_pending_wakeups()
+
+        # 2. Clear runtime caches & active live event arcs
+        self._active_arcs.clear()
+        self._kline_bars.clear()
+        self._kline_markers.clear()
+        self._recent_tape.clear()
+        self._latest_book_payload = None
+        self._total_trades = 0
+        self._total_liqs = 0
+        self._sim_base_ns = None
+        self._last_mark_usd = max(0.01, float(start_price_usd))
+
+        # 3. Reset C++ exchange atomically, pause while re-seeding, and snap opening price
+        self.scheduler.clear_reset_ack()
+        if self.client.is_connected:
+            cmode = self.scheduler.clock_mode
+            await self.client.clock_control(ClockCommand.Reset, cmode)
+            await self.client.clock_control(ClockCommand.Pause, cmode)
+
+            px_tick = max(100, int(round(self._last_mark_usd * PRICE_SCALE)))
+            if not forked and anchor_weight > 0.001:
+                weight_ppm = int(round(anchor_weight * RATE_SCALE))
+                await self.client.set_external_index(
+                    index_price=px_tick,
+                    anchor_weight_ppm=weight_ppm,
+                    volatility_bps=8,
+                    mode_flags=0x03,
+                )
+            else:
+                # Seed empty book directly at scenario's opening price, then release anchor
+                await self.client.set_external_index(
+                    index_price=px_tick,
+                    anchor_weight_ppm=0,
+                    volatility_bps=8,
+                    mode_flags=0x01,
+                )
+                await self.client.set_external_index(0, 0, 0, 0)
+
+            # Wait for exchange ClockStateEvent(seq_no=0) ack + brief settle for swanpit-bots
+            await self.scheduler.wait_reset_ack(timeout_s=0.30)
+            await asyncio.sleep(0.04)
+
+        # 4. Reset Python swarm state & re-register ALL AI desks + external agents + Human Whale
+        await self.scheduler.reset_for_new_session(reregister_accounts=True)
+        self._human_registered = False
+        if self.client.is_connected:
+            await self._ensure_human_whale_account()
+            await asyncio.sleep(0.02)
+            self.scheduler.is_paused = False
+            await self.client.clock_control(ClockCommand.Resume, self.scheduler.clock_mode)
+        else:
+            self.scheduler.is_paused = False
+
+        await self._broadcast_arc_states()
 
     def _get_ongoing_crisis_bulletins(self) -> list[WireBulletin]:
         """Provides anonymized reminders of still-unresolved crises when multiple crises overlap."""
@@ -1039,6 +1138,9 @@ async def run_forever(runtime: SwarmRuntime, initial_shock: Optional[str] = None
         await runtime.client.inject_shock(1, initial_shock)
 
     await stop_ev.wait()
-    report = generate_crash_autopsy(runtime.scheduler)
+    report = generate_crash_autopsy(
+        runtime.scheduler,
+        historical_reveal=runtime.historical.autopsy_reveal_summary(),
+    )
     await runtime.stop()
     print("\n" + report["markdown"])

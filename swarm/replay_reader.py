@@ -10,6 +10,7 @@ from typing import Any, Optional
 
 from .client.wire import (
     BookL2Snapshot,
+    ExternalIndexBroadcast,
     GuardrailTriggeredEvent,
     LiquidationEvent,
     MsgType,
@@ -17,6 +18,7 @@ from .client.wire import (
     QTY_SCALE,
     QUOTE_SCALE,
     RATE_SCALE,
+    SetExternalIndexReq,
     ShockBroadcast,
     Side,
     TelemetryEvent,
@@ -26,6 +28,7 @@ from .client.wire import (
 from .isolation import NewsWireFormatter
 
 REPLAY_MAGIC = b"SWANRPL1"
+MAX_REPLAY_RECORD_BYTES = 65_536  # 64 KiB cap blocks corrupt/crafted OOM
 _FILE_HDR_STRUCT = struct.Struct("<8sIIQQqqqiI")
 _REC_HDR_STRUCT = struct.Struct("<QQHI")
 
@@ -112,6 +115,8 @@ def load_replay_bundle(replay_path: str, max_snapshots: int = 1200) -> dict[str,
         total_liqs = 0
         total_guardrails = 0
         total_shocks = 0
+        total_ext_index = 0
+        ext_req_fallback: list[dict[str, Any]] = []
         peak_evap_pct = 0.0
         peak_spread_bps = 0.0
         max_backstop_usd = 0.0
@@ -123,6 +128,9 @@ def load_replay_bundle(replay_path: str, max_snapshots: int = 1200) -> dict[str,
             if len(rh) < _REC_HDR_STRUCT.size:
                 break
             seq_no, sim_ts_ns, rec_type, plen = _REC_HDR_STRUCT.unpack(rh)
+            if plen > MAX_REPLAY_RECORD_BYTES:
+                # Corrupt or malicious record length -> stop safely instead of OOM
+                break
             payload = f.read(plen) if plen > 0 else b""
             if len(payload) < plen:
                 break
@@ -132,6 +140,27 @@ def load_replay_bundle(replay_path: str, max_snapshots: int = 1200) -> dict[str,
             if sim_ts_ns > max_ts:
                 max_ts = sim_ts_ns
 
+            # Capture ingress SetExternalIndexReq (0x0112) as fallback for pre-0x020D recordings
+            if rec_type == int(MsgType.SetExternalIndexReq):
+                try:
+                    req = SetExternalIndexReq.unpack(payload)
+                    ext_req_fallback.append(
+                        {
+                            "sim_ts_ns": sim_ts_ns,
+                            "type": "external_index",
+                            "data": {
+                                "sim_ts_ns": sim_ts_ns,
+                                "index_price_usd": req.index_price / PRICE_SCALE,
+                                "anchor_weight": round(req.anchor_weight_ppm / RATE_SCALE, 3),
+                                "volatility_bps": req.volatility_bps,
+                                "mode_flags": req.mode_flags,
+                            },
+                        }
+                    )
+                except (struct.error, ValueError):
+                    pass
+                continue
+
             # Only decode egress events (0x02xx) for UI playback
             if (rec_type & 0xFF00) != 0x0200:
                 continue
@@ -139,7 +168,10 @@ def load_replay_bundle(replay_path: str, max_snapshots: int = 1200) -> dict[str,
                 mt = MsgType(rec_type)
             except ValueError:
                 continue
-            ev = decode_event(mt, payload)
+            try:
+                ev = decode_event(mt, payload)
+            except (struct.error, ValueError, UnicodeDecodeError):
+                continue
             if ev is None:
                 continue
 
@@ -256,6 +288,26 @@ def load_replay_bundle(replay_path: str, max_snapshots: int = 1200) -> dict[str,
                         },
                     }
                 )
+            elif mt == MsgType.ExternalIndexBroadcast:
+                assert isinstance(ev, ExternalIndexBroadcast)
+                total_ext_index += 1
+                timeline.append(
+                    {
+                        "sim_ts_ns": ev.sim_ts_ns,
+                        "type": "external_index",
+                        "data": {
+                            "sim_ts_ns": ev.sim_ts_ns,
+                            "index_price_usd": ev.index.index_price / PRICE_SCALE,
+                            "anchor_weight": round(ev.index.anchor_weight_ppm / RATE_SCALE, 3),
+                            "volatility_bps": ev.index.volatility_bps,
+                            "mode_flags": ev.index.mode_flags,
+                        },
+                    }
+                )
+
+    if total_ext_index == 0 and ext_req_fallback:
+        timeline.extend(ext_req_fallback)
+        total_ext_index = len(ext_req_fallback)
 
     # Downsample book snapshots evenly if huge while always keeping first & last
     if len(raw_snapshots) > max_snapshots:
@@ -311,6 +363,7 @@ def load_replay_bundle(replay_path: str, max_snapshots: int = 1200) -> dict[str,
             "total_liquidations": total_liqs,
             "total_guardrails": total_guardrails,
             "total_shocks": total_shocks,
+            "total_external_index": total_ext_index,
             "peak_liq_evap_pct": round(peak_evap_pct, 2),
             "peak_spread_bps": round(peak_spread_bps, 2),
             "backstop_absorbed_usd": round(max_backstop_usd, 2),
