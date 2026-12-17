@@ -14,6 +14,18 @@ export class ReplayController {
     this.cursor = 0;
     this._lastWallMs = 0;
     this._raf = null;
+    this._loadSeq = 0;
+    this._abortCtrl = null;
+  }
+
+  cancelPendingLoad() {
+    this._loadSeq += 1;
+    if (this._abortCtrl) {
+      try {
+        this._abortCtrl.abort();
+      } catch (_) {}
+      this._abortCtrl = null;
+    }
   }
 
   async fetchReplayList() {
@@ -25,11 +37,18 @@ export class ReplayController {
 
   async loadReplay(relId) {
     this.pause();
-    const res = await fetch(`/api/replay?file=${encodeURIComponent(relId)}`);
+    this.cancelPendingLoad();
+    const mySeq = this._loadSeq;
+    const ctrl = new AbortController();
+    this._abortCtrl = ctrl;
+    const res = await fetch(`/api/replay?file=${encodeURIComponent(relId)}`, { signal: ctrl.signal });
+    if (mySeq !== this._loadSeq) return null;
     if (!res.ok) {
       throw new Error(`Failed to load replay: ${relId}`);
     }
-    this.bundle = await res.json();
+    const parsed = await res.json();
+    if (mySeq !== this._loadSeq) return null;
+    this.bundle = parsed;
     this.seekRatio(0);
     return this.bundle;
   }

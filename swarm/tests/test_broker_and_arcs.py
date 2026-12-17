@@ -267,11 +267,14 @@ class TestBrokerAndConcurrentArcs(unittest.TestCase):
                         _http_json, f"{base}/v1/wire", api_key=add_ack["broker_api_key"]
                     )
                     self.assertEqual(st, 403)
-                    # init_state includes the custom desk and NEVER leaks its LLM API key
+                    # init_state includes the custom desk, live K-line history bars, and NEVER leaks its LLM API key
                     init_st = await runtime.handle_god_command({"cmd": "get_state"})
                     init_dump = json.dumps(init_st)
                     self.assertIn("Custom-Swing-1", init_dump)
                     self.assertNotIn(secret_llm_key, init_dump)
+                    self.assertGreater(len(init_st["data"]["kline_bars"]), 0)
+                    self.assertGreater(init_st["data"]["total_trades"], 0)
+                    self.assertIsNotNone(init_st["data"]["latest_book"])
 
                     # 10. Per-bot independent budget isolation (default ¥20 / ~$2.78 per bot)
                     ct = runtime.router.cost

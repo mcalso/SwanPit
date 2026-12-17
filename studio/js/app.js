@@ -373,6 +373,68 @@ function ingestEvent(type, data, isFastForward = false) {
 
   if (type === "init_state") {
     if (data.clock_mode) $("clockModePill").textContent = data.clock_mode.toUpperCase();
+    if (data.sim_base_ns > 0) state.simBaseNs = data.sim_base_ns;
+    if (data.latest_sim_ts_ns > 0) {
+      state.lastSimTsNs = data.latest_sim_ts_ns;
+      $("kpiClock").textContent = formatSimTime(data.latest_sim_ts_ns);
+    }
+    if (Array.isArray(data.kline_bars) && data.kline_bars.length > 0) {
+      kline.hydrateFromBars(
+        data.sim_base_ns || 0,
+        data.latest_sim_ts_ns || 0,
+        data.kline_bars,
+        data.kline_markers || []
+      );
+      const c = kline.latestCandle();
+      if (c) {
+        $("ohlcReadout").textContent = `O ${c.open.toFixed(1)} H ${c.high.toFixed(1)} L ${c.low.toFixed(1)} C ${c.close.toFixed(1)}`;
+      }
+      kline.render(true);
+    }
+    if (typeof data.total_trades === "number") {
+      state.tradeCount = data.total_trades;
+      $("tradeCountBadge").textContent = `${state.tradeCount} ${t("fillsSuffix")}`;
+    }
+    if (typeof data.total_liqs === "number") {
+      state.liqCount = data.total_liqs;
+      $("liqCounterBadge").textContent = `${state.liqCount} ${t("liqsSuffix")}`;
+    }
+    if (typeof data.peak_evap_pct === "number") {
+      state.peakEvapPct = Math.max(state.peakEvapPct, data.peak_evap_pct);
+      $("peakEvapBadge").textContent = `${t("peakEvapPrefix")} ${state.peakEvapPct.toFixed(1)}%`;
+    }
+    if (Array.isArray(data.recent_tape) && data.recent_tape.length > 0) {
+      $("tapeList").innerHTML = "";
+      for (const item of data.recent_tape) {
+        const td = item.data;
+        if (!td) continue;
+        const row = document.createElement("div");
+        if (item.kind === "trade") {
+          const cls = td.side === "buy" ? "up" : "down";
+          row.className = "tape-row";
+          row.innerHTML = `<span class="muted">${formatSimTime(td.sim_ts_ns)}</span><span class="${cls}">${td.price.toFixed(2)}</span><span>${td.qty.toFixed(2)}</span><span class="${cls}">${td.side === "buy" ? t("sideBuy") : t("sideSell")}</span>`;
+        } else if (item.kind === "liquidation") {
+          row.className = "tape-row liq-row";
+          row.innerHTML = `<span>${formatSimTime(td.sim_ts_ns)}</span><span>LIQ ${td.agent_id} ${td.qty.toFixed(1)} @ $${td.exec_price.toFixed(1)} (BS +$${(td.backstop_absorbed_usd || 0).toFixed(0)})</span>`;
+        } else if (item.kind === "guardrail") {
+          row.className = "tape-row guard-row";
+          row.innerHTML = `<span>${formatSimTime(td.sim_ts_ns)}</span><span>GUARD ${td.agent_id} (${td.reason}) ${(td.latency_us || 0).toFixed(2)}μs</span>`;
+        } else {
+          continue;
+        }
+        prependLimited($("tapeList"), row, 65);
+      }
+    }
+    if (data.latest_book) {
+      renderBook(data.latest_book);
+      depthCurve.onBookSnapshot(data.latest_book);
+      heatmap.onBookSnapshot(data.latest_book);
+      const mark = data.latest_book.mark_price || data.latest_book.mid_price || 0;
+      if (mark > 0) {
+        $("kpiMark").textContent = `$${mark.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+      }
+      $("kpiSpread").textContent = `${(data.latest_book.spread_bps || 0).toFixed(2)} bps`;
+    }
     for (const dm of data.desks || []) {
       ensureDeskEntry(dm);
     }
@@ -392,7 +454,15 @@ function ingestEvent(type, data, isFastForward = false) {
       state.activeArcs = data.active_arcs;
       renderEventArcs(state.activeArcs);
     }
-    for (const w of data.recent_wires || []) ingestEvent("wire_bulletin", w, true);
+    const hasServerMarkers = Array.isArray(data.kline_markers);
+    for (const w of data.recent_wires || []) {
+      if (hasServerMarkers) {
+        const isAmb = Boolean(w.is_ambient) || (Number(w.wire_id) || 0) >= 900000;
+        pushWireLog(isAmb ? "" : "wire-card", isAmb ? `AMBIENT #${w.wire_id || ""}` : `WIRE #${w.wire_id || ""}`, w.sim_ts_ns, String(w.text || ""));
+      } else {
+        ingestEvent("wire_bulletin", w, true);
+      }
+    }
     return;
   }
 
@@ -665,6 +735,10 @@ function connectLiveWS() {
   state.ws = ws;
 
   ws.onopen = async () => {
+    if (state.ws !== ws || state.mode !== "live") {
+      ws.close();
+      return;
+    }
     const wasReconnecting = state.connState === "reconnecting";
     state.connState = "live";
     const pill = $("connPill");
@@ -684,7 +758,7 @@ function connectLiveWS() {
   };
 
   ws.onmessage = (evt) => {
-    if (state.mode !== "live") return;
+    if (state.ws !== ws || state.mode !== "live") return;
     try {
       const msg = JSON.parse(evt.data);
       ingestEvent(msg.type, msg.data !== undefined ? msg.data : msg, false);
@@ -692,6 +766,7 @@ function connectLiveWS() {
   };
 
   ws.onclose = () => {
+    if (state.ws !== ws) return;
     if (state.mode === "live") {
       state.connState = "reconnecting";
       const pill = $("connPill");
@@ -713,9 +788,14 @@ function sendGodCmd(payload) {
 // ---------------- Replay Controller Wiring ----------------
 
 const replayCtrl = new ReplayController({
-  onReset: () => resetVisualState(),
-  onEvent: (type, data, isFF) => ingestEvent(type, data, isFF),
+  onReset: () => {
+    if (state.mode === "replay") resetVisualState();
+  },
+  onEvent: (type, data, isFF) => {
+    if (state.mode === "replay") ingestEvent(type, data, isFF);
+  },
   onStatus: ({ playing, ratio, elapsedSec, durationSec }) => {
+    if (state.mode !== "replay") return;
     state.replayPlaying = playing;
     $("btnReplayPlay").textContent = t(playing ? "btnPause" : "btnPlay");
     $("replayScrubber").value = String(Math.round(ratio * 1000));
@@ -748,15 +828,23 @@ async function populateReplaySelector(autoLoadFirst = false) {
         `<option value="${r.id}">${r.id} (${(r.size_bytes / 1024).toFixed(0)} KB${r.has_cognitive_track ? " + AI" : ""})</option>`
     )
     .join("");
-  if (autoLoadFirst) {
+  if (autoLoadFirst && state.mode === "replay") {
     await loadSelectedReplay(true);
   }
 }
 
 async function loadSelectedReplay(autoPlay = false) {
+  if (state.mode !== "replay") return;
   const file = $("selReplayFile").value;
   if (!file) return;
-  const bundle = await replayCtrl.loadReplay(file);
+  let bundle = null;
+  try {
+    bundle = await replayCtrl.loadReplay(file);
+  } catch (err) {
+    if (err && err.name === "AbortError") return;
+    throw err;
+  }
+  if (!bundle || state.mode !== "replay") return;
   state.latestReplayAutopsy = bundle.autopsy || null;
   $("replayHashPill").textContent = `CFG ${bundle.header.config_hash.slice(0, 10)}`;
 
@@ -771,10 +859,11 @@ async function loadSelectedReplay(autoPlay = false) {
     })
     .join("");
 
-  if (autoPlay) replayCtrl.play();
+  if (autoPlay && state.mode === "replay") replayCtrl.play();
 }
 
 function switchMode(newMode) {
+  if (newMode === state.mode) return;
   state.mode = newMode;
   $("btnModeLive").classList.toggle("active", newMode === "live");
   $("btnModeReplay").classList.toggle("active", newMode === "replay");
@@ -784,8 +873,9 @@ function switchMode(newMode) {
 
   if (newMode === "replay") {
     if (state.ws) {
-      state.ws.close();
+      const oldWs = state.ws;
       state.ws = null;
+      oldWs.close();
     }
     state.connState = "replay";
     $("connPill").textContent = t("connReplay");
@@ -795,6 +885,7 @@ function switchMode(newMode) {
     populateReplaySelector(true);
   } else {
     state.connState = "connecting";
+    replayCtrl.cancelPendingLoad();
     replayCtrl.pause();
     resetVisualState();
     connectLiveWS();

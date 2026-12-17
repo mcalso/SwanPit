@@ -182,6 +182,16 @@ class SwarmRuntime:
         self._cog_file: Optional[TextIO] = None
         self._active_arcs: dict[str, dict[str, Any]] = {}
         self._arc_task: Optional[asyncio.Task[None]] = None
+        # Compact 0.5s base OHLCV ring buffer so REPLAY <-> LIVE switches and browser refreshes
+        # restore the full live K-line, markers, tape, and L2 book without gaps!
+        self._sim_base_ns: Optional[int] = None
+        self._kline_bars: list[list[Any]] = []
+        self._kline_markers: list[dict[str, Any]] = []
+        self._recent_tape: list[dict[str, Any]] = []
+        self._latest_book_payload: Optional[dict[str, Any]] = None
+        self._total_trades: int = 0
+        self._total_liqs: int = 0
+        self._last_mark_usd: float = 10_000.0
 
     async def start(self, enable_ambient_noise: bool = True) -> bool:
         self.client.on_event(self._on_exchange_event)
@@ -276,7 +286,63 @@ class SwarmRuntime:
         except Exception:
             pass
 
+    def _record_kline_trade(self, sim_ts_ns: int, price: float, qty: float, side: str) -> None:
+        if price <= 0.0:
+            return
+        if self._sim_base_ns is None and sim_ts_ns > 0:
+            self._sim_base_ns = sim_ts_ns
+        base = self._sim_base_ns or 0
+        rel_ns = max(0, sim_ts_ns - base)
+        bucket_idx = rel_ns // 500_000_000  # 0.5s base resolution (divides 0.5s/1s/5s/15s cleanly)
+        bucket_ts_ns = base + bucket_idx * 500_000_000
+        buy_qty = qty if side == "buy" else 0.0
+
+        if self._kline_bars and self._kline_bars[-1][0] == bucket_ts_ns:
+            bar = self._kline_bars[-1]
+            if price > bar[2]:
+                bar[2] = price
+            if price < bar[3]:
+                bar[3] = price
+            bar[4] = price
+            bar[5] = round(float(bar[5]) + qty, 4)
+            bar[6] = round(float(bar[6]) + buy_qty, 4)
+            bar[7] = self._last_mark_usd
+        else:
+            open_px = float(self._kline_bars[-1][4]) if self._kline_bars else price
+            hi_px = max(open_px, price)
+            lo_px = min(open_px, price)
+            self._kline_bars.append(
+                [bucket_ts_ns, open_px, hi_px, lo_px, price, round(qty, 4), round(buy_qty, 4), self._last_mark_usd]
+            )
+            if len(self._kline_bars) > 2400:
+                self._kline_bars = self._kline_bars[-2400:]
+
+    def _record_kline_marker(self, sim_ts_ns: int, kind: str, price: float, label: str) -> None:
+        self._kline_markers.append(
+            {"sim_ts_ns": sim_ts_ns, "kind": kind, "price": price, "label": label}
+        )
+        if len(self._kline_markers) > 300:
+            self._kline_markers = self._kline_markers[-300:]
+
+    def _record_tape_entry(self, entry: dict[str, Any]) -> None:
+        self._recent_tape.append(entry)
+        if len(self._recent_tape) > 65:
+            self._recent_tape = self._recent_tape[-65:]
+
     async def _broadcast_ui(self, event_type: str, data: dict[str, Any]) -> None:
+        if event_type == "wire_bulletin" and not data.get("is_ambient"):
+            txt = str(data.get("text", ""))
+            low = txt.lower()
+            is_bull = any(
+                kw in low
+                for kw in ("resolved:", "resumes", "restored", "recovered", "approved")
+            ) or ("恢复提币" in txt or "开放提现" in txt)
+            is_audit = (not is_bull) and any(
+                kw in low for kw in ("update:", "preparing to reopen", "backstop")
+            )
+            kind = "bull_wire" if is_bull else ("audit_wire" if is_audit else "shock")
+            lbl = "RESUME" if is_bull else ("AUDIT" if is_audit else "SHOCK")
+            self._record_kline_marker(int(data.get("sim_ts_ns", self.scheduler._sim_ts_ns)), kind, self._last_mark_usd, lbl)
         self._record_cog_event(event_type, data)
         if self.enable_ws:
             await self.ws_server.broadcast(event_type, data)
@@ -300,90 +366,106 @@ class SwarmRuntime:
                 await self.ws_server.broadcast("account_state", acct_payload)
             return
 
-        if not self.enable_ws or self.ws_server.client_count == 0:
-            return
+        has_ws_clients = self.enable_ws and self.ws_server.client_count > 0
 
         if msg_type == MsgType.BookL2Snapshot:
             assert isinstance(ev, BookL2Snapshot)
-            await self.ws_server.broadcast(
-                "book_l2",
-                {
-                    "seq_no": ev.seq_no,
-                    "sim_ts_ns": ev.sim_ts_ns,
-                    "best_bid": ev.best_bid / PRICE_SCALE,
-                    "best_ask": ev.best_ask / PRICE_SCALE,
-                    "mid_price": ev.mid_price / PRICE_SCALE,
-                    "mark_price": ev.mark_price / PRICE_SCALE,
-                    "last_trade_price": ev.last_trade_price / PRICE_SCALE,
-                    "spread_bps": ev.spread_bps_x100 / 100.0,
-                    "obi": ev.obi_ppm / RATE_SCALE,
-                    "ofi": ev.ofi_ppm / RATE_SCALE,
-                    "liq_evap_pct": ev.liq_evap_ppm / 10_000.0,
-                    "bids": [[lv.price / PRICE_SCALE, lv.qty / QTY_SCALE] for lv in ev.bids],
-                    "asks": [[lv.price / PRICE_SCALE, lv.qty / QTY_SCALE] for lv in ev.asks],
-                },
-                throttle_snapshot=True,
-            )
+            if self._sim_base_ns is None and ev.sim_ts_ns > 0:
+                self._sim_base_ns = ev.sim_ts_ns
+            mark_usd = (ev.mark_price or ev.mid_price) / PRICE_SCALE
+            if mark_usd > 0:
+                self._last_mark_usd = mark_usd
+            snap_payload = {
+                "seq_no": ev.seq_no,
+                "sim_ts_ns": ev.sim_ts_ns,
+                "best_bid": ev.best_bid / PRICE_SCALE,
+                "best_ask": ev.best_ask / PRICE_SCALE,
+                "mid_price": ev.mid_price / PRICE_SCALE,
+                "mark_price": ev.mark_price / PRICE_SCALE,
+                "last_trade_price": ev.last_trade_price / PRICE_SCALE,
+                "spread_bps": ev.spread_bps_x100 / 100.0,
+                "obi": ev.obi_ppm / RATE_SCALE,
+                "ofi": ev.ofi_ppm / RATE_SCALE,
+                "liq_evap_pct": ev.liq_evap_ppm / 10_000.0,
+                "bids": [[lv.price / PRICE_SCALE, lv.qty / QTY_SCALE] for lv in ev.bids],
+                "asks": [[lv.price / PRICE_SCALE, lv.qty / QTY_SCALE] for lv in ev.asks],
+            }
+            self._latest_book_payload = snap_payload
+            if has_ws_clients:
+                await self.ws_server.broadcast("book_l2", snap_payload, throttle_snapshot=True)
         elif msg_type == MsgType.TradeEvent:
             assert isinstance(ev, TradeEvent)
-            await self.ws_server.broadcast(
-                "trade",
-                {
-                    "trade_id": ev.trade_id,
-                    "sim_ts_ns": ev.sim_ts_ns,
-                    "price": ev.price / PRICE_SCALE,
-                    "qty": ev.qty / QTY_SCALE,
-                    "maker_acct": ev.maker_acct,
-                    "taker_acct": ev.taker_acct,
-                    "side": "buy" if ev.aggressor_side == Side.Buy else "sell",
-                    "flags": ev.flags,
-                },
-            )
+            self._total_trades += 1
+            px = ev.price / PRICE_SCALE
+            qty = ev.qty / QTY_SCALE
+            side_str = "buy" if ev.aggressor_side == Side.Buy else "sell"
+            self._record_kline_trade(ev.sim_ts_ns, px, qty, side_str)
+            trade_payload = {
+                "trade_id": ev.trade_id,
+                "sim_ts_ns": ev.sim_ts_ns,
+                "price": px,
+                "qty": qty,
+                "maker_acct": ev.maker_acct,
+                "taker_acct": ev.taker_acct,
+                "side": side_str,
+                "flags": ev.flags,
+            }
+            self._record_tape_entry({"kind": "trade", "data": trade_payload})
+            if has_ws_clients:
+                await self.ws_server.broadcast("trade", trade_payload)
         elif msg_type == MsgType.LiquidationEvent:
             assert isinstance(ev, LiquidationEvent)
-            await self.ws_server.broadcast(
-                "liquidation",
-                {
-                    "sim_ts_ns": ev.sim_ts_ns,
-                    "account_id": ev.account_id,
-                    "agent_id": self.scheduler.acct_to_agent.get(ev.account_id, f"Acct-{ev.account_id}"),
-                    "side": "long" if ev.liquidated_pos_side == Side.Buy else "short",
-                    "qty": ev.qty / QTY_SCALE,
-                    "exec_price": ev.exec_price / PRICE_SCALE,
-                    "loss_usd": ev.loss_quote / QUOTE_SCALE,
-                    "backstop_absorbed_usd": ev.backstop_absorbed_quote / QUOTE_SCALE,
-                    "total_backstop_usd": ev.total_backstop_loss_quote / QUOTE_SCALE,
-                    "cascade_depth": ev.cascade_depth,
-                },
-            )
+            self._total_liqs += 1
+            agent_id = self.scheduler.acct_to_agent.get(ev.account_id, f"Acct-{ev.account_id}")
+            exec_px = ev.exec_price / PRICE_SCALE
+            self._record_kline_marker(ev.sim_ts_ns, "liquidation", exec_px, f"LIQ {agent_id}")
+            liq_payload = {
+                "sim_ts_ns": ev.sim_ts_ns,
+                "account_id": ev.account_id,
+                "agent_id": agent_id,
+                "side": "long" if ev.liquidated_pos_side == Side.Buy else "short",
+                "qty": ev.qty / QTY_SCALE,
+                "exec_price": exec_px,
+                "loss_usd": ev.loss_quote / QUOTE_SCALE,
+                "backstop_absorbed_usd": ev.backstop_absorbed_quote / QUOTE_SCALE,
+                "total_backstop_usd": ev.total_backstop_loss_quote / QUOTE_SCALE,
+                "cascade_depth": ev.cascade_depth,
+            }
+            self._record_tape_entry({"kind": "liquidation", "data": liq_payload})
+            if has_ws_clients:
+                await self.ws_server.broadcast("liquidation", liq_payload)
         elif msg_type == MsgType.GuardrailTriggeredEvent:
             assert isinstance(ev, GuardrailTriggeredEvent)
-            await self.ws_server.broadcast(
-                "guardrail",
-                {
-                    "sim_ts_ns": ev.sim_ts_ns,
-                    "account_id": ev.account_id,
-                    "agent_id": self.scheduler.acct_to_agent.get(ev.account_id, f"Acct-{ev.account_id}"),
-                    "reason": ev.reason.name,
-                    "trigger_price": ev.trigger_price / PRICE_SCALE,
-                    "exec_qty": ev.exec_qty / QTY_SCALE,
-                    "latency_us": ev.trigger_latency_ns / 1000.0,
-                },
-            )
+            agent_id = self.scheduler.acct_to_agent.get(ev.account_id, f"Acct-{ev.account_id}")
+            trig_px = ev.trigger_price / PRICE_SCALE
+            self._record_kline_marker(ev.sim_ts_ns, "guardrail", trig_px, f"GUARD {agent_id}")
+            guard_payload = {
+                "sim_ts_ns": ev.sim_ts_ns,
+                "account_id": ev.account_id,
+                "agent_id": agent_id,
+                "reason": ev.reason.name,
+                "trigger_price": trig_px,
+                "exec_qty": ev.exec_qty / QTY_SCALE,
+                "latency_us": ev.trigger_latency_ns / 1000.0,
+            }
+            self._record_tape_entry({"kind": "guardrail", "data": guard_payload})
+            if has_ws_clients:
+                await self.ws_server.broadcast("guardrail", guard_payload)
         elif msg_type == MsgType.TelemetryEvent:
             assert isinstance(ev, TelemetryEvent)
-            await self.ws_server.broadcast(
-                "telemetry",
-                {
-                    "sim_ts_ns": ev.sim_ts_ns,
-                    "ofi": ev.ofi_ppm / RATE_SCALE,
-                    "liq_evap_pct": ev.liq_evap_ppm / 10_000.0,
-                    "backstop_total_usd": ev.backstop_total_quote / QUOTE_SCALE,
-                    "total_trades": ev.total_trades,
-                    "total_liquidations": ev.total_liquidations,
-                    "llm_cost": self.router.cost.summary(),
-                },
-            )
+            if has_ws_clients:
+                await self.ws_server.broadcast(
+                    "telemetry",
+                    {
+                        "sim_ts_ns": ev.sim_ts_ns,
+                        "ofi": ev.ofi_ppm / RATE_SCALE,
+                        "liq_evap_pct": ev.liq_evap_ppm / 10_000.0,
+                        "backstop_total_usd": ev.backstop_total_quote / QUOTE_SCALE,
+                        "total_trades": ev.total_trades,
+                        "total_liquidations": ev.total_liquidations,
+                        "llm_cost": self.router.cost.summary(),
+                    },
+                )
 
     async def handle_god_command(self, cmd: dict[str, Any]) -> Optional[dict[str, Any]]:
         """Processes God Console commands arriving over WebSocket from SwanPit Studio."""
@@ -707,11 +789,26 @@ class SwarmRuntime:
                     "recent_posts": self.social_bus.recent_public_posts(20),
                     "recent_thoughts": self.scheduler.private_thoughts[-20:],
                     "recent_wires": [
-                        {"wire_id": w.wire_id, "sim_ts_ns": w.sim_ts_ns, "text": w.formatted_text}
+                        {
+                            "wire_id": w.wire_id,
+                            "sim_ts_ns": w.sim_ts_ns,
+                            "text": w.formatted_text,
+                            "is_ambient": (w.wire_id >= 900_000)
+                            or any(h in w.formatted_text for h in self.scheduler._ambient_headlines),
+                        }
                         for w in self.scheduler.wire_history[-20:]
                     ],
                     "deception_events": self.scheduler.deception_events[-10:],
                     "active_arcs": self._build_arc_payloads(),
+                    "sim_base_ns": self._sim_base_ns or 0,
+                    "latest_sim_ts_ns": self.scheduler._sim_ts_ns,
+                    "kline_bars": self._kline_bars,
+                    "kline_markers": self._kline_markers,
+                    "recent_tape": self._recent_tape,
+                    "latest_book": self._latest_book_payload,
+                    "total_trades": self._total_trades,
+                    "total_liqs": self._total_liqs,
+                    "peak_evap_pct": round(self.scheduler.peak_liq_evap_pct, 2),
                 },
             }
 

@@ -263,6 +263,44 @@ export class KlineChart {
     this._notifyViewChange();
   }
 
+  hydrateFromBars(baseTsNs, latestTsNs, bars, markers) {
+    this.reset();
+    if (baseTsNs > 0) this.baseTsNs = baseTsNs;
+    if (latestTsNs > 0) this.latestTsNs = latestTsNs;
+    for (const bar of bars || []) {
+      if (!Array.isArray(bar) || bar.length < 7) continue;
+      const [ts, o, h, l, c, vol, buyVol, mark] = bar;
+      if (ts > this.latestTsNs) this.latestTsNs = ts;
+      if (this.baseTsNs === null && ts > 0) this.baseTsNs = ts;
+      if (mark > 0) this.rawMarks.push({ sim_ts_ns: ts, price: mark });
+      const totalV = Math.max(0, Number(vol) || 0);
+      const buyV = Math.max(0, Math.min(totalV, Number(buyVol) || 0));
+      const sellV = Math.max(0, totalV - buyV);
+      const seq = c >= o ? [o, l, h, c] : [o, h, l, c];
+      this.rawTrades.push({ sim_ts_ns: ts, price: seq[0], qty: buyV, side: "buy" });
+      if (seq[1] !== seq[0]) this.rawTrades.push({ sim_ts_ns: ts, price: seq[1], qty: 0, side: "buy" });
+      if (seq[2] !== seq[1]) this.rawTrades.push({ sim_ts_ns: ts, price: seq[2], qty: 0, side: "sell" });
+      this.rawTrades.push({ sim_ts_ns: ts, price: seq[3], qty: sellV, side: "sell" });
+    }
+    if (this.rawTrades.length > this.maxRawTrades) {
+      this.rawTrades = this.rawTrades.slice(-this.maxRawTrades);
+    }
+    if (this.rawMarks.length > this.maxRawMarks) {
+      this.rawMarks = this.rawMarks.slice(-this.maxRawMarks);
+    }
+    for (const mk of markers || []) {
+      if (!mk || !mk.kind) continue;
+      this.rawMarkers.push({
+        sim_ts_ns: mk.sim_ts_ns || 0,
+        kind: mk.kind,
+        price: mk.price || this.lastPrice,
+        label: mk.label || "",
+      });
+    }
+    this._rebuildFromRaw();
+    this._notifyViewChange();
+  }
+
   setTimeframe(tfSec) {
     const next = Number(tfSec) || 1;
     if (next === this.tfSec) return;
