@@ -457,6 +457,34 @@ html, body {
   flex-wrap: wrap;
 }
 
+.arc-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 3px 7px;
+  border-radius: 3px;
+  background: rgba(245, 158, 11, 0.08);
+  border: 1px solid rgba(245, 158, 11, 0.35);
+  font-size: 9.5px;
+  color: #fde68a;
+}
+.arc-bar.arc-resolved {
+  background: rgba(16, 185, 129, 0.1);
+  border-color: rgba(16, 185, 129, 0.4);
+  color: #6ee7b7;
+}
+.arc-status {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.arc-actions {
+  display: inline-flex;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
 .input-row { flex-wrap: nowrap; }
 .input-row input {
   flex: 1;

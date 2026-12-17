@@ -106,11 +106,17 @@ class DemoCognitiveEngine:
     _BEARISH_KW = (
         "halt", "hack", "exploit", "insolv", "bankrupt", "depeg", "freeze", "sec ",
         "ban", "default", "collapse", "fraud", "seized", "drain", "emergency",
-        "暂停提现", "停提", "黑客", "暴雷", "破产", "脱锚", "挤兑", "崩盘", "冻结", "起诉",
+        "暂停提现", "暂停提币", "停提", "黑客", "暴雷", "破产", "脱锚", "挤兑", "崩盘", "冻结", "起诉",
     )
     _BULLISH_KW = (
         "approved", "etf approval", "rate cut", "stimulus", "inflow surge", "short squeeze",
-        "获批", "降息", "放水", "巨额净流入", "利好",
+        "resumes all withdrawals", "officially resumes", "withdrawals resumed", "withdrawals officially resumed",
+        "peg fully restored", "funds recovered", "liquidity and settlement restored", "1:1 institutional redemptions reopen",
+        "恢复提币", "开放提现", "恢复提现", "恢复锚定", "资金追回", "获批", "降息", "放水", "巨额净流入", "利好",
+    )
+    _STABILIZE_KW = (
+        "preparing to reopen", "verifies 100% reserve", "liquidity backstop", "stabilizing near",
+        "bounty negotiation", "assets secured", "审计完成", "审计通过", "准备恢复", "流动性托底",
     )
     _MARK_RE = re.compile(r"mark=\$([0-9,]+\.\d+)")
     _OFI_RE = re.compile(r"OFI=([+-]\d+\.\d+)")
@@ -213,11 +219,39 @@ class DemoCognitiveEngine:
                     },
                     "guardrail": {"pull_if_spread_bps_gt": 180, "exit_ratio": 0.5},
                 }
-            if wire_bias >= 0.6 or abs(ofi) >= 0.58:
+            # Explicit crisis resolution / withdrawals resumed -> restore FULL tight two-sided depth!
+            if wire_bias >= 0.6:
                 return {
-                    "thought": f"Elevated directional flow (OFI={ofi:+.2f}); widening spread defensively while keeping two-sided book intact.",
-                    "social_post": "",
-                    "sentiment": 0.35 if ofi >= 0 else -0.25,
+                    "thought": (
+                        f"Major relief/resumption wire confirmed (wire={wire_bias:+.2f}); solvency & withdrawal risk cleared. "
+                        "Restoring full NORMAL two-sided market making depth immediately."
+                    ),
+                    "social_post": "提币与流动性风险解除，做市商已恢复全档双边深度报价。",
+                    "sentiment": 0.65,
+                    "action": {
+                        "type": "mm_control",
+                        "side": "buy",
+                        "size_pct": 0.0,
+                        "price_offset_bps": 0,
+                        "mm_params": {
+                            "regime_mode": "NORMAL",
+                            "base_spread_bps": 2.5,
+                            "spread_mult": 1.0,
+                            "gamma": 0.15,
+                            "depth_scale": 1.0,
+                            "toxicity_threshold": 0.72,
+                        },
+                    },
+                }
+            # Intermediate stabilization (e.g. audit update) -> step back from bid-pull to defensive two-sided
+            if wire_bias >= 0.25 or abs(ofi) >= 0.58:
+                return {
+                    "thought": (
+                        f"Stabilization update / elevated flow (wire={wire_bias:+.2f}, OFI={ofi:+.2f}); "
+                        "maintaining defensive two-sided book with recovering depth."
+                    ),
+                    "social_post": "阶段性审计进展缓解恐慌，盘口正在逐步恢复双边报价。" if wire_bias >= 0.25 else "",
+                    "sentiment": 0.35 if (wire_bias >= 0.25 or ofi >= 0) else -0.25,
                     "action": {
                         "type": "mm_control",
                         "side": "buy",
@@ -225,10 +259,10 @@ class DemoCognitiveEngine:
                         "price_offset_bps": 0,
                         "mm_params": {
                             "regime_mode": "DEFENSIVE_WIDEN",
-                            "base_spread_bps": 6.0,
-                            "spread_mult": 1.8,
-                            "gamma": 0.25,
-                            "depth_scale": 0.65,
+                            "base_spread_bps": 5.5,
+                            "spread_mult": 1.6,
+                            "gamma": 0.22,
+                            "depth_scale": 0.72,
                             "toxicity_threshold": 0.65,
                         },
                     },
@@ -310,6 +344,20 @@ class DemoCognitiveEngine:
                         "stop_loss_tick": int(mark_tick * 0.975),
                         "panic_drop_bps_1s": 120,
                         "exit_ratio": 0.8,
+                    },
+                }
+            # Intermediate stabilization update: whales start covering crisis shorts early!
+            if wire_bias >= 0.25 and pos < -40.0:
+                return {
+                    "thought": "审计进展落地，危机最恐慌阶段过去，抢在提币正式恢复前先平掉大部分空单锁利。",
+                    "social_post": "",
+                    "sentiment": 0.20,
+                    "action": {
+                        "type": "market",
+                        "side": "buy",
+                        "size_pct": 0.65,
+                        "price_offset_bps": 0,
+                        "reduce_only": True,
                     },
                 }
             # Profit-taking mean-reversion when shock cools so market stabilizes organically
@@ -575,15 +623,30 @@ class DemoCognitiveEngine:
         }
 
     @classmethod
-    def _score_text(cls, text: str) -> float:
-        low = text.lower()
-        bear = sum(1 for k in cls._BEARISH_KW if k in low)
+    def _score_line(cls, line: str) -> float:
+        low = line.lower()
+        # Explicit resolution / resumption keywords supersede earlier crisis nouns in the same headline
         bull = sum(1 for k in cls._BULLISH_KW if k in low)
-        if bear == 0 and bull == 0:
-            return 0.0
-        if bear > bull:
+        if bull > 0 or low.startswith("resolved:") or "resolved:" in low:
+            return min(1.0, 0.65 + 0.20 * max(1, bull))
+        stab = sum(1 for k in cls._STABILIZE_KW if k in low)
+        if stab > 0:
+            return 0.35
+        bear = sum(1 for k in cls._BEARISH_KW if k in low)
+        if bear > 0:
             return -min(1.0, 0.45 + 0.25 * bear)
-        return min(1.0, 0.45 + 0.25 * bull)
+        return 0.0
+
+    @classmethod
+    def _score_text(cls, text: str) -> float:
+        # Lines are chronological (oldest -> newest); most recent non-neutral update dominates
+        # so "Withdrawals Resumed" immediately overrides an earlier "Withdrawals Halted"!
+        lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
+        for ln in reversed(lines):
+            sc = cls._score_line(ln)
+            if sc != 0.0:
+                return sc
+        return 0.0
 
     @staticmethod
     def _parse_float(pattern: re.Pattern[str], text: str, default: float) -> float:

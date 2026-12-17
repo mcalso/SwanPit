@@ -325,15 +325,50 @@ function ingestEvent(type, data, isFastForward = false) {
   if (type === "wire_bulletin") {
     const wid = Number(data.wire_id) || 0;
     const isAmbient = Boolean(data.is_ambient) || wid >= 900000;
+    const txt = String(data.text || "");
+    const low = txt.toLowerCase();
+    const isBull =
+      low.includes("resolved:") ||
+      low.includes("resumes") ||
+      low.includes("restored") ||
+      low.includes("recovered") ||
+      low.includes("approved") ||
+      txt.includes("恢复提币") ||
+      txt.includes("开放提现");
+    const isAudit = !isBull && (low.includes("update:") || low.includes("preparing to reopen") || low.includes("backstop"));
     if (!isAmbient) {
-      kline.addMarker(data.sim_ts_ns, "shock", kline.lastPrice, "WIRE");
+      const label = isBull ? "RESUME" : isAudit ? "AUDIT" : "SHOCK";
+      kline.addMarker(data.sim_ts_ns, isBull ? "bull_wire" : isAudit ? "audit_wire" : "shock", kline.lastPrice, label);
     }
     pushWireLog(
-      isAmbient ? "" : "wire-card",
-      isAmbient ? `AMBIENT #${wid}` : `SHOCK WIRE #${wid || ""}`,
+      isAmbient ? "" : isBull ? "mm-card" : "wire-card",
+      isAmbient ? `AMBIENT #${wid}` : isBull ? `RESOLVED WIRE #${wid || ""}` : isAudit ? `UPDATE WIRE #${wid || ""}` : `SHOCK WIRE #${wid || ""}`,
       data.sim_ts_ns,
-      data.text || ""
+      txt
     );
+    return;
+  }
+
+  if (type === "event_arc") {
+    const bar = $("eventArcBar");
+    if (!bar) return;
+    if (!data.active) {
+      bar.classList.add("hidden");
+      return;
+    }
+    bar.classList.remove("hidden");
+    const resolved = !data.has_next;
+    bar.classList.toggle("arc-resolved", resolved);
+    if (resolved) {
+      $("arcStatusText").textContent = `STAGE ${data.stage_idx}/${data.total_stages} · ${data.stage_label} ✓`;
+      $("btnArcNext").classList.add("hidden");
+      $("btnArcCancel").textContent = "CLOSE ×";
+    } else {
+      $("arcStatusText").textContent = `STAGE ${data.stage_idx}/${data.total_stages}: ${data.stage_label} → ${data.next_label} (${Number(data.next_in_s || 0).toFixed(0)}s)`;
+      $("btnArcNext").classList.remove("hidden");
+      $("btnArcNext").textContent = `${data.next_label} ▶`;
+      $("btnArcCancel").textContent = "HOLD ×";
+    }
     return;
   }
 
@@ -607,7 +642,23 @@ function bindEvents() {
     };
   });
 
-  // Black Swan Presets & Custom Shock Injection
+  // Staged Black Swan Arcs (Halt -> Audit -> Resumed) + Standalone Presets & Custom Injection
+  document.querySelectorAll("[data-arc]").forEach((btn) => {
+    btn.onclick = () => {
+      sendGodCmd({ cmd: "start_event_arc", arc_id: btn.dataset.arc, auto_advance: true });
+    };
+  });
+
+  if ($("btnArcNext")) {
+    $("btnArcNext").onclick = () => sendGodCmd({ cmd: "advance_event_arc" });
+  }
+  if ($("btnArcCancel")) {
+    $("btnArcCancel").onclick = () => {
+      sendGodCmd({ cmd: "cancel_event_arc" });
+      $("eventArcBar").classList.add("hidden");
+    };
+  }
+
   document.querySelectorAll("[data-shock]").forEach((btn) => {
     btn.onclick = () => {
       const text = btn.dataset.shock;

@@ -563,17 +563,33 @@ export class KlineChart {
       bucketToX.set(candles[i].bucket, this._indexToX(i, plotW));
     }
 
-    // 1. Subtle WIRE shock hairlines BEHIND candles (never loud or obstructing!)
+    // 1. Subtle WIRE shock/resolution hairlines BEHIND candles (color-coded: crisis / audit / resumed!)
     if (this.overlays.wire) {
       let lastWireLabelX = -1e9;
       const drawnShockBuckets = new Set();
       for (const m of this.markers) {
-        if (m.kind !== "shock") continue;
+        if (m.kind !== "shock" && m.kind !== "bull_wire" && m.kind !== "audit_wire") continue;
         const x = bucketToX.get(m.bucket);
-        if (x === undefined || drawnShockBuckets.has(m.bucket)) continue;
-        drawnShockBuckets.add(m.bucket);
+        const dedupKey = `${m.kind}:${m.bucket}`;
+        if (x === undefined || drawnShockBuckets.has(dedupKey)) continue;
+        drawnShockBuckets.add(dedupKey);
+        const isBull = m.kind === "bull_wire";
+        const isAudit = m.kind === "audit_wire";
+        const strokeCol = isBull
+          ? "rgba(16, 185, 129, 0.30)"
+          : isAudit
+            ? "rgba(245, 158, 11, 0.26)"
+            : "rgba(56, 189, 248, 0.24)";
+        const fillBg = isBull
+          ? "rgba(16, 185, 129, 0.16)"
+          : isAudit
+            ? "rgba(245, 158, 11, 0.16)"
+            : "rgba(56, 189, 248, 0.14)";
+        const textCol = isBull ? "#10b981" : isAudit ? "#f59e0b" : "#38bdf8";
+        const tag = m.label || (isBull ? "RESUME" : isAudit ? "AUDIT" : "WIRE");
+
         ctx.save();
-        ctx.strokeStyle = "rgba(56, 189, 248, 0.24)";
+        ctx.strokeStyle = strokeCol;
         ctx.setLineDash([2, 5]);
         ctx.lineWidth = 1;
         ctx.beginPath();
@@ -581,12 +597,13 @@ export class KlineChart {
         ctx.lineTo(Math.round(x) + 0.5, padT + priceH);
         ctx.stroke();
         ctx.setLineDash([]);
-        if (x - lastWireLabelX >= 44) {
-          ctx.fillStyle = "rgba(56, 189, 248, 0.14)";
-          ctx.fillRect(x - 16, padT, 32, 12);
-          ctx.fillStyle = "#38bdf8";
+        if (x - lastWireLabelX >= 46) {
           ctx.font = "bold 8px JetBrains Mono, monospace";
-          ctx.fillText("WIRE", x - 11, padT + 9);
+          const tw = ctx.measureText(tag).width + 8;
+          ctx.fillStyle = fillBg;
+          ctx.fillRect(x - tw / 2, padT, tw, 12);
+          ctx.fillStyle = textCol;
+          ctx.fillText(tag, x - tw / 2 + 4, padT + 9);
           lastWireLabelX = x;
         }
         ctx.restore();

@@ -39,6 +39,79 @@ from .scheduler import SwarmScheduler
 
 HUMAN_WHALE_ACCOUNT_ID = 99
 
+# Multi-stage realistic Black Swan event lifecycles (sim-time synchronized!)
+EVENT_ARCS: dict[str, dict[str, Any]] = {
+    "custodian_halt": {
+        "name": "Custodian Withdrawal Halt",
+        "stages": [
+            {
+                "label": "HALTED",
+                "delay_s": 0.0,
+                "polarity": "bear",
+                "headline": "FLASH: Major prime custodian halts all withdrawals amid emergency insolvency audit",
+            },
+            {
+                "label": "AUDIT UPDATE",
+                "delay_s": 12.0,
+                "polarity": "neutral",
+                "headline": "UPDATE: Prime custodian emergency audit verifies 100% reserve solvency; hot-wallet withdrawal queue preparing to reopen",
+            },
+            {
+                "label": "WITHDRAWALS RESUMED",
+                "delay_s": 24.0,
+                "polarity": "bull",
+                "headline": "RESOLVED: Major prime custodian officially RESUMES all withdrawals with full 100% liquidity and settlement restored",
+            },
+        ],
+    },
+    "stablecoin_depeg": {
+        "name": "Stablecoin Depeg Crisis",
+        "stages": [
+            {
+                "label": "DEPEG $0.91",
+                "delay_s": 0.0,
+                "polarity": "bear",
+                "headline": "URGENT: Top settlement stablecoin depegs to $0.91 after reserve shortfall disclosure",
+            },
+            {
+                "label": "BACKSTOP",
+                "delay_s": 12.0,
+                "polarity": "neutral",
+                "headline": "UPDATE: Treasury consortium confirms emergency liquidity backstop; redemption queue stabilizing near $0.97",
+            },
+            {
+                "label": "PEG RESTORED",
+                "delay_s": 24.0,
+                "polarity": "bull",
+                "headline": "RESOLVED: Settlement stablecoin peg fully restored to $1.00 as 1:1 institutional redemptions reopen cleanly",
+            },
+        ],
+    },
+    "bridge_exploit": {
+        "name": "Cross-Chain Bridge Exploit",
+        "stages": [
+            {
+                "label": "EXPLOIT",
+                "delay_s": 0.0,
+                "polarity": "bear",
+                "headline": "BREAKING: Critical cross-chain bridge exploit drains $420M from liquidity pools",
+            },
+            {
+                "label": "CONTAINED",
+                "delay_s": 12.0,
+                "polarity": "neutral",
+                "headline": "UPDATE: Validator set freezes exploiter routes; whitehat bounty negotiation underway with partial assets secured",
+            },
+            {
+                "label": "FUNDS RECOVERED",
+                "delay_s": 24.0,
+                "polarity": "bull",
+                "headline": "RESOLVED: 88% of bridge funds recovered and user withdrawals officially RESUMED across all liquidity pools",
+            },
+        ],
+    },
+}
+
 
 class SwarmRuntime:
     """High-level coordinator for Process 3 (swanpit-swarm)."""
@@ -96,6 +169,8 @@ class SwarmRuntime:
         self._human_registered = False
         self._record_cog_path = record_cog_path
         self._cog_file: Optional[TextIO] = None
+        self._active_arc: Optional[dict[str, Any]] = None
+        self._arc_task: Optional[asyncio.Task[None]] = None
 
     async def start(self, enable_ambient_noise: bool = True) -> bool:
         self.client.on_event(self._on_exchange_event)
@@ -113,9 +188,17 @@ class SwarmRuntime:
             await self.ws_server.start()
 
         self.scheduler.start_background_tasks(enable_ambient_noise=enable_ambient_noise)
+        self._arc_task = asyncio.create_task(self._event_arc_loop())
         return True
 
     async def stop(self) -> None:
+        if self._arc_task is not None:
+            self._arc_task.cancel()
+            try:
+                await self._arc_task
+            except asyncio.CancelledError:
+                pass
+            self._arc_task = None
         if self._cog_file is not None:
             try:
                 autopsy = generate_crash_autopsy(self.scheduler)
@@ -282,6 +365,39 @@ class SwarmRuntime:
             await self.client.inject_shock(self._god_shock_id, headline)
             return {"type": "cmd_ack", "cmd": "inject_shock", "shock_id": self._god_shock_id}
 
+        if action == "start_event_arc":
+            arc_id = str(cmd.get("arc_id", "")).strip().lower()
+            spec = EVENT_ARCS.get(arc_id)
+            if not spec:
+                return {"type": "cmd_error", "error": f"Unknown event arc: {arc_id}"}
+            auto_adv = bool(cmd.get("auto_advance", True))
+            if hasattr(self.router, "_demo"):
+                self.router._demo._whale_deceived = False
+            self._active_arc = {
+                "arc_id": arc_id,
+                "name": spec["name"],
+                "stages": spec["stages"],
+                "current_idx": 0,
+                "started_sim_ns": self.scheduler._sim_ts_ns,
+                "auto_advance": auto_adv,
+            }
+            first_stage = spec["stages"][0]
+            self._god_shock_id += 1
+            await self.client.inject_shock(self._god_shock_id, first_stage["headline"])
+            await self._broadcast_arc_state()
+            return {"type": "cmd_ack", "cmd": "start_event_arc", "arc_id": arc_id, "stage": 0}
+
+        if action == "advance_event_arc":
+            if not self._active_arc:
+                return {"type": "cmd_ack", "cmd": "advance_event_arc", "active": False}
+            await self._advance_active_arc()
+            return {"type": "cmd_ack", "cmd": "advance_event_arc", "active": self._active_arc is not None}
+
+        if action == "cancel_event_arc":
+            self._active_arc = None
+            await self._broadcast_arc_state()
+            return {"type": "cmd_ack", "cmd": "cancel_event_arc", "active": False}
+
         if action == "human_whale_order":
             await self._ensure_human_whale_account()
             side = Side.Sell if str(cmd.get("side", "sell")).lower() == "sell" else Side.Buy
@@ -371,6 +487,79 @@ class SwarmRuntime:
             }
 
         return {"type": "cmd_error", "error": f"Unknown command: {action}"}
+
+    async def _advance_active_arc(self) -> None:
+        arc = self._active_arc
+        if not arc:
+            return
+        next_idx = arc["current_idx"] + 1
+        stages = arc["stages"]
+        if next_idx >= len(stages):
+            self._active_arc = None
+            await self._broadcast_arc_state()
+            return
+        arc["current_idx"] = next_idx
+        stage = stages[next_idx]
+        elapsed_s = (self.scheduler._sim_ts_ns - arc["started_sim_ns"]) / 1e9
+        if elapsed_s < stage["delay_s"]:
+            arc["started_sim_ns"] = self.scheduler._sim_ts_ns - int(stage["delay_s"] * 1e9)
+        self._god_shock_id += 1
+        await self.client.inject_shock(self._god_shock_id, stage["headline"])
+        await self._broadcast_arc_state()
+        if next_idx >= len(stages) - 1:
+            self._active_arc = None
+
+    async def _broadcast_arc_state(self) -> None:
+        arc = self._active_arc
+        if not arc:
+            await self._broadcast_ui("event_arc", {"active": False})
+            return
+        idx = arc["current_idx"]
+        stages = arc["stages"]
+        cur = stages[idx]
+        has_next = idx + 1 < len(stages)
+        next_stage = stages[idx + 1] if has_next else None
+        elapsed_s = max(0.0, (self.scheduler._sim_ts_ns - arc["started_sim_ns"]) / 1e9)
+        next_in_s = max(0.0, next_stage["delay_s"] - elapsed_s) if next_stage else 0.0
+        await self._broadcast_ui(
+            "event_arc",
+            {
+                "active": True,
+                "arc_id": arc["arc_id"],
+                "name": arc["name"],
+                "stage_idx": idx + 1,
+                "total_stages": len(stages),
+                "stage_label": cur["label"],
+                "polarity": cur["polarity"],
+                "has_next": has_next,
+                "next_label": next_stage["label"] if next_stage else "",
+                "next_in_s": round(next_in_s, 1),
+                "auto_advance": arc["auto_advance"],
+            },
+        )
+
+    async def _event_arc_loop(self) -> None:
+        tick = 0
+        try:
+            while True:
+                await asyncio.sleep(0.25)
+                arc = self._active_arc
+                if not arc:
+                    continue
+                stages = arc["stages"]
+                next_idx = arc["current_idx"] + 1
+                if next_idx >= len(stages):
+                    self._active_arc = None
+                    continue
+                elapsed_s = max(0.0, (self.scheduler._sim_ts_ns - arc["started_sim_ns"]) / 1e9)
+                if arc["auto_advance"] and elapsed_s >= stages[next_idx]["delay_s"]:
+                    await self._advance_active_arc()
+                else:
+                    tick += 1
+                    if tick % 2 == 0:
+                        await self._broadcast_arc_state()
+        except asyncio.CancelledError:
+            return
 
 
 async def run_forever(runtime: SwarmRuntime, initial_shock: Optional[str] = None) -> None:
