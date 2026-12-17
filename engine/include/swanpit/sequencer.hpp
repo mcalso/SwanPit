@@ -93,16 +93,20 @@ public:
     barrier_active_ = false;
     active_barrier_id_ = 0;
     barrier_base_ts_ns_ = 0;
+    barrier_arrival_seq_ = 0;
     barrier_count_ = 0;
     speed_ppm_ = kRateScale; // 1.0x
     sim_ts_ns_ = 0;
     last_wall_ns_ = 0;
+    sim_wall_rem_ppm_ = 0;
 
     last_trade_price_ = cfg_.initial_ref_price;
     mark_price_ = cfg_.initial_ref_price;
     mid_price_ = cfg_.initial_ref_price;
     prev_best_bid_ = 0;
     prev_best_ask_ = 0;
+    external_index_price_ = 0;
+    external_anchor_weight_ppm_ = 0;
 
     total_orders_ = 0;
     total_trades_ = 0;
@@ -137,8 +141,12 @@ public:
     if (is_paused_ || barrier_active_ || wall_delta == 0) {
       return;
     }
-    const uint64_t sim_delta = static_cast<uint64_t>(
-        mul_div_trunc(static_cast<int64_t>(wall_delta), speed_ppm_, kRateScale));
+    // Accumulate fractional ppm nanoseconds so < 1.0x speeds never stall in BusySpin loops!
+    const __int128 scaled =
+        static_cast<__int128>(wall_delta) * static_cast<__int128>(speed_ppm_) +
+        static_cast<__int128>(sim_wall_rem_ppm_);
+    const uint64_t sim_delta = static_cast<uint64_t>(scaled / static_cast<__int128>(kRateScale));
+    sim_wall_rem_ppm_ = static_cast<uint64_t>(scaled % static_cast<__int128>(kRateScale));
     if (sim_delta > 0) {
       sim_ts_ns_ += sim_delta;
       telemetry_.advance_markouts(sim_ts_ns_, current_mid_or_mark());
@@ -182,8 +190,10 @@ public:
       if (barrier_count_ < kMaxBarrierQueue) {
         NewOrderReq req{};
         std::memcpy(&req, cmd.payload, sizeof(req));
+        constexpr uint64_t kMaxVirtualDelayNs = 30'000'000'000ULL; // 30s safety cap
+        const uint64_t capped_delay = std::min<uint64_t>(req.virtual_delay_ns, kMaxVirtualDelayNs);
         barrier_queue_[barrier_count_++] = BarrierItem{
-            req.virtual_delay_ns, ++barrier_arrival_seq_, cmd};
+            capped_delay, ++barrier_arrival_seq_, cmd};
       }
       return;
     }
@@ -286,7 +296,8 @@ public:
         if (cmd.payload_len == sizeof(SetExternalIndexReq)) {
           SetExternalIndexReq req{};
           std::memcpy(&req, cmd.payload, sizeof(req));
-          external_index_price_ = (req.index_price > 0) ? req.index_price : 0;
+          const bool ext_active = (req.index_price > 0) && ((req.mode_flags & 0x01U) != 0);
+          external_index_price_ = ext_active ? req.index_price : 0;
           external_anchor_weight_ppm_ = static_cast<int32_t>(
               clamp_i64(req.anchor_weight_ppm, 0, kRateScale));
           ExternalIndexBroadcast bc{};
@@ -296,6 +307,7 @@ public:
           emit_event(MsgType::ExternalIndexBroadcast, bc);
           if (external_index_price_ > 0) {
             update_mark_price();
+            telemetry_.on_price_sample(sim_ts_ns_, mark_price_);
             check_and_fire_guardrails(wall_entry_ns);
             run_liquidation_cascade(wall_entry_ns);
           }
@@ -367,12 +379,9 @@ public:
   }
 
   void emit_all_registered_account_states() noexcept {
-    if (risk_.registered_account_count() == 0) return;
-    const uint32_t max_id = std::min<uint32_t>(risk_.max_accounts(), 256U);
-    for (uint32_t id = 1; id < max_id; ++id) {
-      if (risk_.has_account(id)) {
-        emit_account_state(id);
-      }
+    const uint32_t n = risk_.registered_account_count();
+    for (uint32_t i = 0; i < n; ++i) {
+      emit_account_state(risk_.registered_account_at(i));
     }
   }
 
@@ -382,6 +391,9 @@ public:
     ReplayReader reader;
     if (!reader.open(path)) {
       return 0;
+    }
+    if (reader.header().initial_ref_price > 0) {
+      cfg_.initial_ref_price = reader.header().initial_ref_price;
     }
     reset();
     clock_mode_ = ClockMode::DeterministicReplay;
@@ -567,13 +579,36 @@ private:
         [&](const OrderNode& stp_maker) noexcept {
           risk_.on_order_released(
               stp_maker.account_id, stp_maker.side, stp_maker.price, stp_maker.leaves_qty);
-          ++total_stp_cancels_;
-          emit_ack(0, stp_maker.order_id, stp_maker.account_id, AckStatus::StpCanceled, 0,
-                   stp_maker.price);
+          if (stp_maker.account_id == req.account_id) {
+            ++total_stp_cancels_;
+            emit_ack(0, stp_maker.order_id, stp_maker.account_id, AckStatus::StpCanceled, 0,
+                     stp_maker.price);
+          } else {
+            emit_ack(0, stp_maker.order_id, stp_maker.account_id, AckStatus::Canceled, 0,
+                     stp_maker.price);
+          }
+        },
+        [&](const OrderNode& ro_maker) noexcept -> QtyLot {
+          if (!risk_.has_account(ro_maker.account_id)) return 0;
+          const QtyLot pos = risk_.account(ro_maker.account_id).position_qty;
+          if (ro_maker.side == Side::Sell && pos > 0) return pos;
+          if (ro_maker.side == Side::Buy && pos < 0) return -pos;
+          return 0;
         });
 
     if (mr.rested && mr.leaves_qty > 0) {
       risk_.on_order_rested(req.account_id, req.side, req.price, mr.leaves_qty);
+    }
+    // Trim/cancel any resting ReduceOnly orders owned by taker that exceed post-fill position
+    if (mr.fill_count > 0 && risk_.has_account(req.account_id)) {
+      const Account& taker = risk_.account(req.account_id);
+      if (taker.open_buy_qty > 0 || taker.open_sell_qty > 0) {
+        book_.enforce_reduce_only(
+            req.account_id, taker.position_qty, [&](const OrderNode& rel) noexcept {
+              risk_.on_order_released(rel.account_id, rel.side, rel.price, rel.leaves_qty);
+              emit_ack(0, rel.order_id, rel.account_id, AckStatus::Canceled, 0, rel.price);
+            });
+      }
     }
     return mr;
   }
@@ -595,7 +630,9 @@ private:
           risk_.on_order_released(c.account_id, c.side, c.price, c.leaves_qty);
         });
     emit_ack(0, 0, req.account_id, AckStatus::Canceled, static_cast<QtyLot>(canceled_cnt), 0);
-    post_book_update_checks(wall_entry_ns, true, true);
+    if (canceled_cnt > 0) {
+      post_book_update_checks(wall_entry_ns, true, true);
+    }
   }
 
   void handle_modify_order(const ModifyOrderReq& req, uint64_t wall_entry_ns) noexcept {
@@ -643,6 +680,17 @@ private:
     replacement.flags = old_node.flags & static_cast<uint8_t>(OrderFlags::ReduceOnly);
     replacement.price = req.new_price;
     replacement.qty = req.new_qty;
+
+    const PriceTick ref_exec = (replacement.side == Side::Buy)
+                                   ? (book_.best_ask() > 0 ? book_.best_ask() : mark_price_)
+                                   : (book_.best_bid() > 0 ? book_.best_bid() : mark_price_);
+    const RejectReason rej = risk_.check_new_order(replacement, mark_price_, ref_exec);
+    if (rej != RejectReason::None) {
+      emit_ack(0, old_node.order_id, old_node.account_id, AckStatus::Canceled, 0, old_node.price);
+      emit_reject(0, req.order_id, req.account_id, rej);
+      post_book_update_checks(wall_entry_ns, true, true);
+      return;
+    }
     handle_new_order(replacement, wall_entry_ns);
   }
 
@@ -670,12 +718,21 @@ private:
         break;
       case ClockCommand::SetMode:
         if (!from_replay) {
+          if (barrier_active_ && req.clock_mode != ClockMode::ElasticBarrier) {
+            barrier_active_ = false;
+            flush_barrier_queue();
+          }
           clock_mode_ = req.clock_mode;
         }
         break;
-      case ClockCommand::Reset:
+      case ClockCommand::Reset: {
+        const bool keep_replay = (clock_mode_ == ClockMode::DeterministicReplay);
         reset();
+        if (keep_replay) {
+          clock_mode_ = ClockMode::DeterministicReplay;
+        }
         break;
+      }
       case ClockCommand::BarrierEnter:
         if (clock_mode_ == ClockMode::ElasticBarrier) {
           barrier_active_ = true;
@@ -746,10 +803,11 @@ private:
       telemetry_.update_depth_baseline(sim_ts_ns_, book_.top5_total_depth());
     }
 
+    bool guardrails_tripped = false;
     if (top_touched || risk_.armed_guardrail_count() > 0) {
-      check_and_fire_guardrails(wall_entry_ns);
+      guardrails_tripped = check_and_fire_guardrails(wall_entry_ns);
     }
-    if (top_touched) {
+    if (top_touched || guardrails_tripped) {
       run_liquidation_cascade(wall_entry_ns);
     }
   }
@@ -782,21 +840,25 @@ private:
         return;
       }
     } else if (external_index_price_ > 0) {
-      // Scheme B (Historical Arena): realistic perpetual mark price blends external spot index
-      // with local L3 perp basis so local panic dumps genuinely move mark & trigger guardrails/liqs
-      // while remaining anchored to the real historical spot trajectory.
+      // Scheme B (Historical Arena): single-step rounded blend (zero truncation bias!)
       const int64_t ext_w = clamp_i64(external_anchor_weight_ppm_ * 65 / 100, 0, 750'000);
-      target = mul_div_trunc(external_index_price_, ext_w, kRateScale) +
-               mul_div_trunc(target, kRateScale - ext_w, kRateScale);
+      const __int128 num =
+          static_cast<__int128>(external_index_price_) * static_cast<__int128>(ext_w) +
+          static_cast<__int128>(target) * static_cast<__int128>(kRateScale - ext_w) +
+          static_cast<__int128>(kRateScale / 2);
+      target = std::max<PriceTick>(1, static_cast<PriceTick>(num / kRateScale));
     }
     if (mark_price_ <= 0) {
       mark_price_ = target;
       return;
     }
 
+    // Single-step rounded EMA (eliminates double-truncation systematic downward drift!)
     const int64_t alpha = clamp_i64(cfg_.mark_ema_alpha_1024, 1, 1024);
-    const PriceTick next_mark =
-        mul_div_trunc(target, alpha, 1024) + mul_div_trunc(mark_price_, 1024 - alpha, 1024);
+    const __int128 ema_num = static_cast<__int128>(target) * static_cast<__int128>(alpha) +
+                             static_cast<__int128>(mark_price_) * static_cast<__int128>(1024 - alpha) +
+                             512;
+    const PriceTick next_mark = static_cast<PriceTick>(ema_num / 1024);
     mark_price_ = std::max<PriceTick>(1, next_mark);
   }
 
@@ -815,159 +877,184 @@ private:
   }
 
   // Hot-path microsecond Standing Guardrails (< 10us trigger-to-exit).
-  void check_and_fire_guardrails(uint64_t wall_entry_ns) noexcept {
-    const uint32_t armed = risk_.armed_guardrail_count();
-    if (armed == 0 || in_guardrail_eval_) return;
+  bool check_and_fire_guardrails(uint64_t wall_entry_ns) noexcept {
+    if (risk_.armed_guardrail_count() == 0 || in_guardrail_eval_) return false;
 
     in_guardrail_eval_ = true;
+    bool any_tripped = false;
 
     struct Trip {
       AccountId acct;
       GuardrailReason reason;
     };
-    Trip trips[64];
-    uint32_t trip_count = 0;
+    Trip trips[256];
 
-    const PriceTick bb = book_.best_bid();
-    const PriceTick ba = book_.best_ask();
-    const int32_t spread_bps = compute_spread_bps_x100(bb, ba) / 100;
-    const int32_t move_bps_1s = telemetry_.price_move_bps_1s(sim_ts_ns_, mark_price_);
+    // Up to 4 chained passes so downstream guardrails tripped by a guardrail exit fire immediately
+    for (int pass = 0; pass < 4; ++pass) {
+      const uint32_t armed = risk_.armed_guardrail_count();
+      if (armed == 0) break;
 
-    for (uint32_t i = 0; i < armed && trip_count < 64; ++i) {
-      const AccountId acct_id = risk_.armed_guardrail_account(i);
-      const Account& a = risk_.account(acct_id);
-      const GuardrailRule& g = a.guardrail;
-      if (!g.enabled || a.is_eliminated) continue;
-      if (g.cooldown_ns > 0 && g.last_trigger_ts_ns > 0 &&
-          sim_ts_ns_ < g.last_trigger_ts_ns + g.cooldown_ns) {
-        continue;
-      }
+      uint32_t trip_count = 0;
+      const PriceTick bb = book_.best_bid();
+      const PriceTick ba = book_.best_ask();
+      const bool one_sided_vacuum = (bb == 0) != (ba == 0);
+      const int32_t spread_bps =
+          one_sided_vacuum ? 100'000 : (compute_spread_bps_x100(bb, ba) / 100);
+      const int32_t move_bps_1s = telemetry_.price_move_bps_1s(sim_ts_ns_, mark_price_);
 
-      GuardrailReason reason = GuardrailReason::None;
-
-      if (a.position_qty > 0) {
-        if (g.stop_loss_tick > 0 && mark_price_ <= g.stop_loss_tick) {
-          reason = GuardrailReason::StopLoss;
-        } else if (g.take_profit_tick > 0 && mark_price_ >= g.take_profit_tick) {
-          reason = GuardrailReason::TakeProfit;
-        } else if (g.panic_drop_bps_1s > 0 && (-move_bps_1s) >= g.panic_drop_bps_1s) {
-          reason = GuardrailReason::PanicDrop1s;
+      for (uint32_t i = 0; i < armed && trip_count < 256; ++i) {
+        const AccountId acct_id = risk_.armed_guardrail_account(i);
+        const Account& a = risk_.account(acct_id);
+        const GuardrailRule& g = a.guardrail;
+        if (!g.enabled || a.is_eliminated) continue;
+        if (g.cooldown_ns > 0 && g.has_triggered &&
+            sim_ts_ns_ < g.last_trigger_ts_ns + g.cooldown_ns) {
+          continue;
         }
-      } else if (a.position_qty < 0) {
-        if (g.stop_loss_tick > 0 && mark_price_ >= g.stop_loss_tick) {
-          reason = GuardrailReason::StopLoss;
-        } else if (g.take_profit_tick > 0 && mark_price_ <= g.take_profit_tick) {
-          reason = GuardrailReason::TakeProfit;
-        } else if (g.panic_drop_bps_1s > 0 && move_bps_1s >= g.panic_drop_bps_1s) {
-          reason = GuardrailReason::PanicDrop1s;
+
+        GuardrailReason reason = GuardrailReason::None;
+
+        if (a.position_qty > 0) {
+          if (g.stop_loss_tick > 0 && mark_price_ <= g.stop_loss_tick) {
+            reason = GuardrailReason::StopLoss;
+          } else if (g.take_profit_tick > 0 && mark_price_ >= g.take_profit_tick) {
+            reason = GuardrailReason::TakeProfit;
+          } else if (g.panic_drop_bps_1s > 0 && (-move_bps_1s) >= g.panic_drop_bps_1s) {
+            reason = GuardrailReason::PanicDrop1s;
+          }
+        } else if (a.position_qty < 0) {
+          if (g.stop_loss_tick > 0 && mark_price_ >= g.stop_loss_tick) {
+            reason = GuardrailReason::StopLoss;
+          } else if (g.take_profit_tick > 0 && mark_price_ <= g.take_profit_tick) {
+            reason = GuardrailReason::TakeProfit;
+          } else if (g.panic_drop_bps_1s > 0 && move_bps_1s >= g.panic_drop_bps_1s) {
+            reason = GuardrailReason::PanicDrop1s;
+          }
         }
-      }
 
-      if (reason == GuardrailReason::None && g.pull_if_spread_bps_gt > 0 &&
-          spread_bps > g.pull_if_spread_bps_gt &&
-          (a.open_buy_qty > 0 || a.open_sell_qty > 0)) {
-        reason = GuardrailReason::SpreadWiden;
-      }
+        if (reason == GuardrailReason::None && g.pull_if_spread_bps_gt > 0 &&
+            spread_bps > g.pull_if_spread_bps_gt &&
+            (a.open_buy_qty > 0 || a.open_sell_qty > 0)) {
+          reason = GuardrailReason::SpreadWiden;
+        }
 
-      if (reason != GuardrailReason::None) {
-        trips[trip_count++] = Trip{acct_id, reason};
-      }
-    }
-
-    for (uint32_t i = 0; i < trip_count; ++i) {
-      const AccountId acct_id = trips[i].acct;
-      const GuardrailReason reason = trips[i].reason;
-      Account& a = risk_.account(acct_id);
-      if (a.is_eliminated || !a.guardrail.enabled) continue;
-
-      const GuardrailRule rule = a.guardrail;
-      a.guardrail.last_trigger_ts_ns = sim_ts_ns_;
-      // Disarm one-shot stop/take-profit/panic guardrails after trip (spread-pull respects cooldown)
-      if (reason != GuardrailReason::SpreadWiden || rule.cooldown_ns == 0) {
-        risk_.disarm_guardrail(acct_id);
-      }
-
-      uint32_t canceled_cnt = 0;
-      if (rule.cancel_open_on_trip || reason == GuardrailReason::SpreadWiden) {
-        canceled_cnt = book_.batch_cancel(acct_id, SideFilter::Both, [&](const OrderNode& c) noexcept {
-          risk_.on_order_released(c.account_id, c.side, c.price, c.leaves_qty);
-        });
-      }
-
-      QtyLot exec_qty = 0;
-      if (reason != GuardrailReason::SpreadWiden && a.position_qty != 0 && rule.exit_ratio_ppm > 0) {
-        const QtyLot abs_pos = abs_i64(a.position_qty);
-        QtyLot exit_qty = mul_div_ceil(abs_pos, rule.exit_ratio_ppm, kRateScale);
-        exit_qty = std::min(exit_qty, abs_pos);
-        if (exit_qty > 0) {
-          NewOrderReq exit_req{};
-          exit_req.account_id = acct_id;
-          exit_req.side = (a.position_qty > 0) ? Side::Sell : Side::Buy;
-          exit_req.order_type = OrderType::Market;
-          exit_req.tif = TimeInForce::IOC;
-          exit_req.flags = static_cast<uint8_t>(OrderFlags::ReduceOnly);
-          exit_req.price = 0;
-          exit_req.qty = exit_qty;
-
-          const OrderId exit_oid = next_order_id_++;
-          const MatchResult mr = execute_order_internal(
-              exit_oid, exit_req, static_cast<uint8_t>(TradeFlags::GuardrailExit));
-          exec_qty = mr.filled_qty;
+        if (reason != GuardrailReason::None) {
+          trips[trip_count++] = Trip{acct_id, reason};
         }
       }
 
-      const uint64_t wall_now = steady_now_ns();
-      const uint64_t latency_ns =
-          (wall_entry_ns > 0 && wall_now >= wall_entry_ns) ? (wall_now - wall_entry_ns) : 0ULL;
-      if (latency_ns > max_guardrail_latency_ns_) {
-        max_guardrail_latency_ns_ = latency_ns;
+      if (trip_count == 0) break;
+      any_tripped = true;
+
+      for (uint32_t i = 0; i < trip_count; ++i) {
+        const AccountId acct_id = trips[i].acct;
+        const GuardrailReason reason = trips[i].reason;
+        Account& a = risk_.account(acct_id);
+        if (a.is_eliminated || !a.guardrail.enabled) continue;
+
+        const GuardrailRule rule = a.guardrail;
+        a.guardrail.has_triggered = true;
+        a.guardrail.last_trigger_ts_ns = sim_ts_ns_;
+        // Disarm one-shot stop/take-profit/panic guardrails after trip (spread-pull respects cooldown)
+        if (reason != GuardrailReason::SpreadWiden || rule.cooldown_ns == 0) {
+          risk_.disarm_guardrail(acct_id);
+        }
+
+        uint32_t canceled_cnt = 0;
+        if (rule.cancel_open_on_trip || reason == GuardrailReason::SpreadWiden) {
+          canceled_cnt = book_.batch_cancel(acct_id, SideFilter::Both, [&](const OrderNode& c) noexcept {
+            risk_.on_order_released(c.account_id, c.side, c.price, c.leaves_qty);
+          });
+        }
+
+        QtyLot exec_qty = 0;
+        if (reason != GuardrailReason::SpreadWiden && a.position_qty != 0 && rule.exit_ratio_ppm > 0) {
+          const QtyLot abs_pos = abs_i64(a.position_qty);
+          QtyLot exit_qty = mul_div_ceil(abs_pos, rule.exit_ratio_ppm, kRateScale);
+          exit_qty = std::min(exit_qty, abs_pos);
+          if (exit_qty > 0) {
+            NewOrderReq exit_req{};
+            exit_req.account_id = acct_id;
+            exit_req.side = (a.position_qty > 0) ? Side::Sell : Side::Buy;
+            exit_req.order_type = OrderType::Market;
+            exit_req.tif = TimeInForce::IOC;
+            exit_req.flags = static_cast<uint8_t>(OrderFlags::ReduceOnly);
+            exit_req.price = 0;
+            exit_req.qty = exit_qty;
+
+            const OrderId exit_oid = next_order_id_++;
+            const MatchResult mr = execute_order_internal(
+                exit_oid, exit_req, static_cast<uint8_t>(TradeFlags::GuardrailExit));
+            exec_qty = mr.filled_qty;
+          }
+        }
+
+        const uint64_t wall_now = steady_now_ns();
+        const uint64_t latency_ns =
+            (wall_entry_ns > 0 && wall_now >= wall_entry_ns) ? (wall_now - wall_entry_ns) : 0ULL;
+        if (latency_ns > max_guardrail_latency_ns_) {
+          max_guardrail_latency_ns_ = latency_ns;
+        }
+
+        ++total_guardrail_triggers_;
+        GuardrailTriggeredEvent ev{};
+        ev.seq_no = seq_no_;
+        ev.sim_ts_ns = sim_ts_ns_;
+        ev.account_id = acct_id;
+        ev.reason = reason;
+        ev.trigger_price = mark_price_;
+        ev.exec_qty = exec_qty;
+        ev.canceled_orders = canceled_cnt;
+        ev.trigger_latency_ns = latency_ns;
+
+        // Note: do NOT hash wall-clock trigger_latency_ns into deterministic state hash!
+        guardrail_hash_.update_pod(ev.account_id);
+        guardrail_hash_.update_pod(ev.reason);
+        guardrail_hash_.update_pod(ev.trigger_price);
+        guardrail_hash_.update_pod(ev.exec_qty);
+        guardrail_hash_.update_pod(ev.canceled_orders);
+
+        emit_event(MsgType::GuardrailTriggeredEvent, ev);
+        update_mark_price();
       }
-
-      ++total_guardrail_triggers_;
-      GuardrailTriggeredEvent ev{};
-      ev.seq_no = seq_no_;
-      ev.sim_ts_ns = sim_ts_ns_;
-      ev.account_id = acct_id;
-      ev.reason = reason;
-      ev.trigger_price = mark_price_;
-      ev.exec_qty = exec_qty;
-      ev.canceled_orders = canceled_cnt;
-      ev.trigger_latency_ns = latency_ns;
-
-      // Note: do NOT hash wall-clock trigger_latency_ns into deterministic state hash!
-      guardrail_hash_.update_pod(ev.account_id);
-      guardrail_hash_.update_pod(ev.reason);
-      guardrail_hash_.update_pod(ev.trigger_price);
-      guardrail_hash_.update_pod(ev.exec_qty);
-      guardrail_hash_.update_pod(ev.canceled_orders);
-
-      emit_event(MsgType::GuardrailTriggeredEvent, ev);
-      update_mark_price();
     }
 
     in_guardrail_eval_ = false;
+    return any_tripped;
   }
 
   // Deterministic O(log N) Liquidation Cascade Loop + Infinite Backstop Pool
   void run_liquidation_cascade(uint64_t wall_entry_ns) noexcept {
     uint32_t depth = 0;
+    uint32_t stale_skips = 0;
     AccountId target_acct = 0;
     Side pos_side = Side::Buy;
 
-    while (depth < cfg_.max_cascade_depth &&
+    while (depth < cfg_.max_cascade_depth && stale_skips < cfg_.max_accounts &&
            risk_.peek_triggered_liquidation(mark_price_, target_acct, pos_side)) {
       Account& a = risk_.account(target_acct);
 
-      // Step 1: Cancel all open orders for the liquidated account (drains liquidity further!)
+      // Step 1: Verify maintenance margin BEFORE canceling open orders (protects solvent accounts
+      // and avoids Head-of-Line deadlocking insolvent accounts behind a stale heap entry!)
+      if (!risk_.is_below_maintenance(target_acct, mark_price_)) {
+        risk_.update_liquidation_state(a);
+        // Ensure a non-liquidatable entry never loops indefinitely at heap top
+        if (!risk_.is_below_maintenance(target_acct, mark_price_)) {
+          AccountId next_top = 0;
+          Side next_side = Side::Buy;
+          if (risk_.peek_triggered_liquidation(mark_price_, next_top, next_side) &&
+              next_top == target_acct) {
+            risk_.remove_from_liq_heaps(target_acct);
+          }
+        }
+        ++stale_skips;
+        continue;
+      }
+
+      // Step 2: Cancel all open orders for the truly insolvent account (drains liquidity further!)
       book_.batch_cancel(target_acct, SideFilter::Both, [&](const OrderNode& c) noexcept {
         risk_.on_order_released(c.account_id, c.side, c.price, c.leaves_qty);
       });
-
-      // Step 2: Re-verify maintenance margin after canceling orders
-      if (!risk_.is_below_maintenance(target_acct, mark_price_)) {
-        risk_.update_liquidation_state(a);
-        break;
-      }
 
       ++depth;
       const QtyLot orig_pos_abs = abs_i64(a.position_qty);
@@ -1061,7 +1148,8 @@ private:
     if (!in_replay_cmd_ && journal_ != nullptr && journal_->is_running()) {
       if (type == MsgType::TradeEvent || type == MsgType::LiquidationEvent ||
           type == MsgType::ShockBroadcast || type == MsgType::GuardrailTriggeredEvent ||
-          type == MsgType::BookL2Snapshot || type == MsgType::TelemetryEvent) {
+          type == MsgType::BookL2Snapshot || type == MsgType::TelemetryEvent ||
+          type == MsgType::ExternalIndexBroadcast) {
         journal_->enqueue(seq_no_, sim_ts_ns_, static_cast<uint16_t>(type), &pod,
                           static_cast<uint32_t>(sizeof(T)));
       }
@@ -1104,6 +1192,7 @@ private:
   int32_t speed_ppm_ = kRateScale;
   SimTimeNs sim_ts_ns_ = 0;
   uint64_t last_wall_ns_ = 0;
+  uint64_t sim_wall_rem_ppm_ = 0;
 
   PriceTick last_trade_price_ = 0;
   PriceTick mark_price_ = 0;

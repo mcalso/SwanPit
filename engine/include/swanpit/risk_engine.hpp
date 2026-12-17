@@ -134,6 +134,7 @@ private:
 struct GuardrailRule {
   bool enabled = false;
   bool cancel_open_on_trip = true;
+  bool has_triggered = false;
   PriceTick stop_loss_tick = 0;
   PriceTick take_profit_tick = 0;
   int32_t panic_drop_bps_1s = 0;
@@ -194,6 +195,7 @@ public:
     short_liq_heap_.init(max_accounts_);
     armed_guardrails_ = std::make_unique<AccountId[]>(max_accounts_);
     guardrail_slot_ = std::make_unique<uint32_t[]>(max_accounts_);
+    registered_accounts_ = std::make_unique<AccountId[]>(max_accounts_);
     reset();
   }
 
@@ -214,23 +216,40 @@ public:
 
   bool register_account(const RegisterAccountReq& req) noexcept {
     if (req.account_id == 0 || req.account_id >= max_accounts_) return false;
+    if (req.initial_balance < 0) return false;
+    const uint32_t lev = req.max_leverage == 0 ? 1U : req.max_leverage;
+    if (lev > 100U) return false;
+    const int32_t imr = static_cast<int32_t>(kRateScale / lev);
+    // Reject mmr_ppm >= kRateScale (prevents SIGFPE division-by-zero in long liq price!)
+    if (req.mmr_ppm < 0 || req.mmr_ppm >= kRateScale) return false;
+    const int32_t mmr = req.mmr_ppm > 0 ? req.mmr_ppm : std::min<int32_t>(10'000, imr);
+    if (mmr >= kRateScale) return false;
+
     Account& a = accounts_[req.account_id];
     const bool was_registered = a.registered;
+    // Do not allow silent overwrite of an already-active account with open exposure/orders
+    if (was_registered && !a.is_eliminated &&
+        (a.position_qty != 0 || a.open_buy_qty > 0 || a.open_sell_qty > 0)) {
+      return false;
+    }
+
     a = Account{};
     a.account_id = req.account_id;
     a.registered = true;
     a.is_eliminated = false;
     a.role_flags = req.role_flags;
-    a.max_leverage = std::max<uint32_t>(1, req.max_leverage);
-    a.imr_ppm = static_cast<int32_t>(kRateScale / a.max_leverage);
-    a.mmr_ppm = req.mmr_ppm > 0 ? req.mmr_ppm : 10'000;
+    a.max_leverage = lev;
+    a.imr_ppm = imr;
+    a.mmr_ppm = mmr;
     a.maker_fee_ppm = req.maker_fee_ppm;
     a.taker_fee_ppm = req.taker_fee_ppm;
     a.wallet_balance = req.initial_balance;
     long_liq_heap_.remove(req.account_id);
     short_liq_heap_.remove(req.account_id);
     disarm_guardrail_list(req.account_id);
-    if (!was_registered) ++registered_count_;
+    if (!was_registered) {
+      registered_accounts_[registered_count_++] = req.account_id;
+    }
     return true;
   }
 
@@ -275,19 +294,29 @@ public:
     if (a.is_eliminated) {
       return RejectReason::AccountEliminated;
     }
-    if (req.qty <= 0 || (req.order_type == OrderType::Limit && req.price <= 0)) {
+    // External clients may NEVER submit internal LiquidationMarket orders.
+    if (req.order_type == OrderType::LiquidationMarket) {
+      return RejectReason::InvalidPriceOrQty;
+    }
+    if (req.qty <= 0 || req.qty > kMaxOrderQty) {
+      return RejectReason::InvalidPriceOrQty;
+    }
+    if (req.order_type == OrderType::Limit && (req.price <= 0 || req.price > kMaxOrderPrice)) {
       return RejectReason::InvalidPriceOrQty;
     }
 
-    // System liquidation orders bypass normal opening margin checks.
-    if (req.order_type == OrderType::LiquidationMarket) {
-      return RejectReason::None;
-    }
-
     const bool reduce_only = (req.flags & static_cast<uint8_t>(OrderFlags::ReduceOnly)) != 0;
+    // Account for ALREADY-RESTING same-side open orders so stacking ReduceOnly orders
+    // can never bypass initial margin or flip the position!
+    const __int128 buy_total_qty =
+        static_cast<__int128>(a.open_buy_qty) + static_cast<__int128>(req.qty);
+    const __int128 sell_total_qty =
+        static_cast<__int128>(a.open_sell_qty) + static_cast<__int128>(req.qty);
     const bool strictly_reducing =
-        (req.side == Side::Buy && a.position_qty < 0 && req.qty <= -a.position_qty) ||
-        (req.side == Side::Sell && a.position_qty > 0 && req.qty <= a.position_qty);
+        (req.side == Side::Buy && a.position_qty < 0 &&
+         buy_total_qty <= static_cast<__int128>(-a.position_qty)) ||
+        (req.side == Side::Sell && a.position_qty > 0 &&
+         sell_total_qty <= static_cast<__int128>(a.position_qty));
 
     if (reduce_only) {
       if (!strictly_reducing) {
@@ -296,25 +325,49 @@ public:
       return RejectReason::None;
     }
 
-    // Always allow orders that purely reduce current position exposure.
+    // Always allow orders that purely reduce current position exposure (including open orders).
     if (strictly_reducing) {
       return RejectReason::None;
     }
 
-    const PriceTick eff_price =
-        (req.order_type == OrderType::Limit && req.price > 0) ? req.price : ref_exec_price;
-    if (eff_price <= 0) {
+    const PriceTick valuation_price =
+        mark_price > 0 ? mark_price : (ref_exec_price > 0 ? ref_exec_price : req.price);
+    PriceTick eff_price = 0;
+    if (req.order_type == OrderType::Limit && req.price > 0) {
+      if (req.side == Side::Buy) {
+        eff_price = std::max(req.price, ref_exec_price);
+      } else {
+        // Conservative upper bound for Sell Limit: prevents $0.01 Sell Limit from matching
+        // $10,000 bids on 1,000,000x understated margin!
+        eff_price = std::max(req.price, std::max(ref_exec_price, valuation_price));
+      }
+    } else {
+      eff_price = std::max(ref_exec_price, valuation_price);
+    }
+    if (eff_price <= 0 || eff_price > kMaxOrderPrice || valuation_price <= 0) {
       return RejectReason::InvalidPriceOrQty;
     }
 
-    const PriceTick valuation_price = mark_price > 0 ? mark_price : eff_price;
+    QuoteAmount order_notional = 0;
+    if (!calc_notional_checked(eff_price, req.qty, order_notional)) {
+      return RejectReason::InvalidPriceOrQty;
+    }
+    QuoteAmount pos_notional = 0;
+    if (!calc_notional_checked(valuation_price, abs_i64(a.position_qty), pos_notional)) {
+      return RejectReason::InsufficientMargin;
+    }
+
+    const __int128 buy_add_128 = static_cast<__int128>(a.open_buy_notional) +
+                                 (req.side == Side::Buy ? static_cast<__int128>(order_notional) : 0);
+    const __int128 sell_add_128 = static_cast<__int128>(a.open_sell_notional) +
+                                  (req.side == Side::Sell ? static_cast<__int128>(order_notional) : 0);
+    if (buy_add_128 > kMaxSafeNotional || sell_add_128 > kMaxSafeNotional) {
+      return RejectReason::InsufficientMargin;
+    }
+    const QuoteAmount buy_add = static_cast<QuoteAmount>(buy_add_128);
+    const QuoteAmount sell_add = static_cast<QuoteAmount>(sell_add_128);
+
     const QuoteAmount equity = account_equity(a, valuation_price);
-    const QuoteAmount pos_notional = calc_notional(valuation_price, abs_i64(a.position_qty));
-    const QuoteAmount order_notional = calc_notional(eff_price, req.qty);
-
-    const QuoteAmount buy_add = a.open_buy_notional + (req.side == Side::Buy ? order_notional : 0);
-    const QuoteAmount sell_add = a.open_sell_notional + (req.side == Side::Sell ? order_notional : 0);
-
     const QuoteAmount signed_pos_notional = (a.position_qty >= 0) ? pos_notional : -pos_notional;
     const QuoteAmount worst_long = std::max<QuoteAmount>(0, signed_pos_notional + buy_add);
     const QuoteAmount worst_short = std::max<QuoteAmount>(0, -signed_pos_notional + sell_add);
@@ -435,36 +488,44 @@ public:
       short_liq_heap_.remove(a.account_id);
       const QtyLot q = a.position_qty;
       const QuoteAmount deficit = a.entry_notional - a.wallet_balance;
-      if (deficit <= 0) {
-        // Fully collateralized (>100% margin): cannot be liquidated at positive price
-        a.bankruptcy_price = 1;
-        a.liq_price = 1;
+      const __int128 num = static_cast<__int128>(deficit) * static_cast<__int128>(kRateScale) +
+                           static_cast<__int128>(kRateScale - 1);
+      const __int128 den =
+          static_cast<__int128>(q) * static_cast<__int128>(kRateScale - a.mmr_ppm);
+      if (num <= 0 || den <= 0 || num < den) {
+        // Fully collateralized (>100% margin): cannot trigger maintenance liquidation at any P >= 1.
+        // Do NOT insert into long_liq_heap_ (avoids canceling healthy open orders & HOL deadlock!).
+        a.bankruptcy_price = 0;
+        a.liq_price = 0;
+        long_liq_heap_.remove(a.account_id);
       } else {
-        const __int128 bp = static_cast<__int128>(deficit) / static_cast<__int128>(q);
+        const __int128 bp =
+            deficit > 0 ? (static_cast<__int128>(deficit) / static_cast<__int128>(q)) : 0;
         a.bankruptcy_price = std::max<PriceTick>(1, static_cast<PriceTick>(bp));
-
-        const __int128 num = static_cast<__int128>(deficit) * static_cast<__int128>(kRateScale);
-        const __int128 den =
-            static_cast<__int128>(q) * static_cast<__int128>(kRateScale - a.mmr_ppm);
-        const __int128 lp = (num + den - 1) / den; // ceil: conservative for long
+        // Exact integer threshold matching is_below_maintenance(P):
+        //   P*q - deficit <= ceil(P*q*mmr/R)  <=>  P <= floor((deficit*R + R - 1) / (q*(R - mmr)))
+        const __int128 lp = num / den;
         a.liq_price = std::max<PriceTick>(1, static_cast<PriceTick>(lp));
+        long_liq_heap_.upsert(a.account_id, a.liq_price);
       }
-      long_liq_heap_.upsert(a.account_id, a.liq_price);
     } else {
       long_liq_heap_.remove(a.account_id);
       const QtyLot q = -a.position_qty;
       const QuoteAmount cap = a.wallet_balance + a.entry_notional;
-      if (cap <= 0) {
+      const __int128 num = static_cast<__int128>(cap) * static_cast<__int128>(kRateScale) -
+                           static_cast<__int128>(kRateScale - 1);
+      const __int128 den =
+          static_cast<__int128>(q) * static_cast<__int128>(kRateScale + a.mmr_ppm);
+      if (num <= 0 || den <= 0) {
         a.bankruptcy_price = 1;
         a.liq_price = 1;
       } else {
-        const __int128 bp = static_cast<__int128>(cap) / static_cast<__int128>(q);
+        const __int128 bp =
+            cap > 0 ? (static_cast<__int128>(cap) / static_cast<__int128>(q)) : 1;
         a.bankruptcy_price = std::max<PriceTick>(1, static_cast<PriceTick>(bp));
-
-        const __int128 num = static_cast<__int128>(cap) * static_cast<__int128>(kRateScale);
-        const __int128 den =
-            static_cast<__int128>(q) * static_cast<__int128>(kRateScale + a.mmr_ppm);
-        const __int128 lp = num / den; // floor: conservative for short
+        // Exact integer threshold matching is_below_maintenance(P):
+        //   cap - P*q <= ceil(P*q*mmr/R)  <=>  P >= ceil((cap*R - R + 1) / (q*(R + mmr)))
+        const __int128 lp = (num + den - 1) / den;
         a.liq_price = std::max<PriceTick>(1, static_cast<PriceTick>(lp));
       }
       short_liq_heap_.upsert(a.account_id, a.liq_price);
@@ -597,6 +658,8 @@ public:
     g.pull_if_spread_bps_gt = req.pull_if_spread_bps_gt;
     g.exit_ratio_ppm = static_cast<int32_t>(clamp_i64(req.exit_ratio_ppm, 0, kRateScale));
     g.cooldown_ns = static_cast<uint64_t>(req.cooldown_ms) * 1'000'000ULL;
+    g.has_triggered = false;
+    g.last_trigger_ts_ns = 0;
 
     if (g.enabled) {
       arm_guardrail_list(req.account_id);
@@ -628,6 +691,14 @@ public:
     return insurance_surplus_quote_;
   }
   [[nodiscard]] uint32_t registered_account_count() const noexcept { return registered_count_; }
+  [[nodiscard]] AccountId registered_account_at(uint32_t idx) const noexcept {
+    return registered_accounts_[idx];
+  }
+
+  void remove_from_liq_heaps(AccountId acct_id) noexcept {
+    long_liq_heap_.remove(acct_id);
+    short_liq_heap_.remove(acct_id);
+  }
 
 private:
   void arm_guardrail_list(AccountId acct_id) noexcept {
@@ -658,6 +729,7 @@ private:
 
   std::unique_ptr<AccountId[]> armed_guardrails_;
   std::unique_ptr<uint32_t[]> guardrail_slot_;
+  std::unique_ptr<AccountId[]> registered_accounts_;
   uint32_t armed_guardrail_count_ = 0;
 
   QuoteAmount total_backstop_loss_quote_ = 0;

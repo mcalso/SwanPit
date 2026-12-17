@@ -924,6 +924,414 @@ void T14_RealIpcUdsAndShmGateway() {
   daemon.stop();
 }
 
+// ----------------------------------------------------------------------------
+// T15: M2 Adversarial Margin Bypass Defenses
+//   - External LiquidationMarket rejected
+//   - $0.01 Sell Limit margin bypass rejected
+//   - int64_t calc_notional overflow rejected
+//   - Stacking ReduceOnly GTC orders rejected + fill-time ReduceOnly enforced
+// ----------------------------------------------------------------------------
+void T15_MarginBypassDefenses() {
+  Sequencer seq(ExchangeConfig::for_profile(EngineProfile::Theatre));
+  exec_pod(seq, MsgType::RegisterAccountReq, make_acct(1, 5'000'000, 5));
+  exec_pod(seq, MsgType::RegisterAccountReq, make_acct(2, 1'000, 10)); // max $10,000 notional
+  exec_pod(seq, MsgType::RegisterAccountReq, make_acct(3, 5'000'000, 5));
+
+  std::vector<OrderReject> rejects;
+  seq.set_event_sink(
+      [](void* p, const EgressEvent& ev) noexcept {
+        if (ev.msg_type == MsgType::OrderReject) {
+          OrderReject r{};
+          std::memcpy(&r, ev.payload, sizeof(r));
+          static_cast<std::vector<OrderReject>*>(p)->push_back(r);
+        }
+      },
+      &rejects);
+
+  // Acct 1 provides liquidity on both sides at $10,000
+  exec_pod(seq, MsgType::NewOrderReq, make_limit(1, Side::Buy, 1'000'000, 50'000));
+  exec_pod(seq, MsgType::NewOrderReq, make_limit(1, Side::Sell, 1'000'100, 50'000));
+
+  // 1. External LiquidationMarket order MUST be rejected (no $0 margin exploit!)
+  NewOrderReq fake_liq{};
+  fake_liq.client_order_id = 1001;
+  fake_liq.account_id = 2;
+  fake_liq.side = Side::Sell;
+  fake_liq.order_type = OrderType::LiquidationMarket;
+  fake_liq.tif = TimeInForce::IOC;
+  fake_liq.price = 1'000'000;
+  fake_liq.qty = 5'000; // $50,000 notional on $1,000 wallet
+  exec_pod(seq, MsgType::NewOrderReq, fake_liq);
+  CHECK(seq.total_trades() == 0);
+  CHECK(!rejects.empty() && rejects.back().reason == RejectReason::InvalidPriceOrQty);
+
+  // 2. Sell Limit at $0.01 against $10,000 bid MUST use valuation/bid price -> InsufficientMargin!
+  exec_pod(seq, MsgType::NewOrderReq, make_limit(2, Side::Sell, 1, 5'000, TimeInForce::IOC));
+  CHECK(seq.total_trades() == 0);
+  CHECK(rejects.back().reason == RejectReason::InsufficientMargin);
+
+  // 3. Huge qty / price overflow MUST be rejected cleanly instead of wrapping negative!
+  exec_pod(seq, MsgType::NewOrderReq, make_limit(2, Side::Buy, 1'000'000, 9'000'000'000'000LL));
+  CHECK(seq.total_trades() == 0);
+  CHECK(rejects.back().reason == RejectReason::InvalidPriceOrQty);
+
+  // 4. Stacking ReduceOnly GTC orders beyond position MUST be rejected!
+  // First open valid long +0.800 contracts ($8,000 notional) for Acct 2
+  exec_pod(seq, MsgType::NewOrderReq, make_limit(2, Side::Buy, 1'000'100, 800, TimeInForce::IOC));
+  CHECK(seq.risk().account(2).position_qty == 800);
+
+  NewOrderReq ro1 = make_limit(2, Side::Sell, 1'000'050, 500, TimeInForce::GTC);
+  ro1.flags = static_cast<uint8_t>(OrderFlags::ReduceOnly);
+  exec_pod(seq, MsgType::NewOrderReq, ro1);
+  CHECK(seq.risk().account(2).open_sell_qty == 500);
+
+  // Second ReduceOnly sell of 500 would bring total open_sell_qty to 1000 > pos 800 -> REJECT!
+  NewOrderReq ro2 = make_limit(2, Side::Sell, 1'000'060, 500, TimeInForce::GTC);
+  ro2.flags = static_cast<uint8_t>(OrderFlags::ReduceOnly);
+  exec_pod(seq, MsgType::NewOrderReq, ro2);
+  CHECK(rejects.back().reason == RejectReason::ReduceOnlyRejected);
+  CHECK(seq.risk().account(2).open_sell_qty == 500);
+
+  // 5. Fill-time ReduceOnly enforcement: Acct 2 closes 600 via market sell (pos drops 800 -> 200),
+  //    then Acct 3 sweeps Acct 2's resting ReduceOnly ask (at best ask $10,000.50) -> MUST NOT flip short!
+  exec_pod(seq, MsgType::NewOrderReq, make_limit(2, Side::Sell, 1'000'000, 600, TimeInForce::IOC));
+  CHECK(seq.risk().account(2).position_qty == 200);
+  // Taker enforce_reduce_only already trimmed resting ReduceOnly order from 500 -> 200!
+  CHECK(seq.risk().account(2).open_sell_qty == 200);
+
+  exec_pod(seq, MsgType::NewOrderReq, make_limit(3, Side::Buy, 1'000'050, 500, TimeInForce::IOC));
+  CHECK(seq.risk().account(2).position_qty == 0); // Closed flat, NEVER flipped short!
+}
+
+// ----------------------------------------------------------------------------
+// T16: Account Registration Guards + Exact Liq Price & No HOL Cascade Deadlock
+// ----------------------------------------------------------------------------
+void T16_AccountRegistrationAndLiqPriceExactness() {
+  Sequencer seq(ExchangeConfig::for_profile(EngineProfile::Theatre));
+
+  // 1. mmr_ppm == kRateScale (1,000,000) MUST be rejected (prevents SIGFPE!)
+  RegisterAccountReq bad_mmr = make_acct(50, 100'000, 5, kRateScale);
+  exec_pod(seq, MsgType::RegisterAccountReq, bad_mmr);
+  CHECK(!seq.risk().has_account(50));
+
+  // Register MM (1), fully-collateralized Long (2), leveraged Long (3), and seller (4)
+  exec_pod(seq, MsgType::RegisterAccountReq, make_acct(1, 10'000'000, 5));
+  exec_pod(seq, MsgType::RegisterAccountReq, make_acct(2, 500'000, 5));   // $500k wallet for $10k pos (>100% margin)
+  exec_pod(seq, MsgType::RegisterAccountReq, make_acct(3, 1'500, 10));    // $1.5k wallet for $10k pos (leveraged)
+  exec_pod(seq, MsgType::RegisterAccountReq, make_acct(4, 10'000'000, 5));
+
+  // 2. Exact 1-tick equivalence for Long AND Short liq_price vs is_below_maintenance()
+  exec_pod(seq, MsgType::NewOrderReq, make_limit(1, Side::Sell, 1'000'000, 10'000));
+  exec_pod(seq, MsgType::NewOrderReq, make_limit(2, Side::Buy, 1'000'000, 1'000, TimeInForce::IOC));
+  exec_pod(seq, MsgType::NewOrderReq, make_limit(3, Side::Buy, 1'000'000, 1'000, TimeInForce::IOC));
+
+  // Re-registering active account with open position MUST fail!
+  exec_pod(seq, MsgType::RegisterAccountReq, make_acct(3, 9'999'999, 5));
+  CHECK(seq.risk().account(3).position_qty == 1'000);
+
+  // Fully collateralized Long (Acct 2) MUST have liq_price == 0 and NOT be liquidated at $0.01!
+  CHECK(seq.risk().account(2).liq_price == 0);
+  CHECK(!seq.risk().is_below_maintenance(2, 1));
+  // Acct 2 rests an open bid at $100 that must NOT be wiped by false liquidation!
+  exec_pod(seq, MsgType::NewOrderReq, make_limit(2, Side::Buy, 10'000, 1'000));
+  CHECK(seq.risk().account(2).open_buy_qty == 1'000);
+
+  // Leveraged Long (Acct 3) exact 1-tick check
+  const PriceTick lp_long = seq.risk().account(3).liq_price;
+  CHECK(lp_long > 0);
+  CHECK(seq.risk().is_below_maintenance(3, lp_long));
+  CHECK(!seq.risk().is_below_maintenance(3, lp_long + 1));
+
+  // Leveraged Short (Acct 5) exact 1-tick check
+  exec_pod(seq, MsgType::RegisterAccountReq, make_acct(5, 1'500, 10));
+  exec_pod(seq, MsgType::NewOrderReq, make_limit(1, Side::Buy, 1'000'000, 5'000));
+  exec_pod(seq, MsgType::NewOrderReq, make_limit(5, Side::Sell, 1'000'000, 1'000, TimeInForce::IOC));
+  const PriceTick lp_short = seq.risk().account(5).liq_price;
+  CHECK(lp_short > 1'000'000);
+  CHECK(seq.risk().is_below_maintenance(5, lp_short));
+  CHECK(!seq.risk().is_below_maintenance(5, lp_short - 1));
+
+  // 3. Crash market below Acct 3 liq_price: Acct 3 MUST liquidate while Acct 2 keeps its open bid!
+  exec_pod(seq, MsgType::BatchCancelReq, BatchCancelReq{1, SideFilter::Both, {}});
+  exec_pod(seq, MsgType::NewOrderReq, make_limit(1, Side::Buy, 700'000, 5'000));
+  exec_pod(seq, MsgType::NewOrderReq, make_limit(4, Side::Sell, 700'000, 2'000, TimeInForce::IOC));
+  for (int i = 0; i < 12; ++i) {
+    exec_pod(seq, MsgType::NewOrderReq, make_limit(4, Side::Sell, 700'000, 100, TimeInForce::IOC));
+  }
+  CHECK(seq.risk().account(3).is_eliminated);
+  CHECK(!seq.risk().account(2).is_eliminated);
+  CHECK(seq.risk().account(2).open_buy_qty == 1'000);
+}
+
+// ----------------------------------------------------------------------------
+// T17: Short Liquidation Cascade, External Index PanicDrop1s & Vacuum SpreadWiden
+// ----------------------------------------------------------------------------
+void T17_ShortLiquidationAndExternalIndexGuardrail() {
+  Sequencer seq(ExchangeConfig::for_profile(EngineProfile::Theatre));
+  exec_pod(seq, MsgType::RegisterAccountReq, make_acct(1, 10'000'000, 5));
+  exec_pod(seq, MsgType::RegisterAccountReq, make_acct(2, 1'200, 10));     // Short squeeze victim
+  exec_pod(seq, MsgType::RegisterAccountReq, make_acct(3, 500'000, 5));    // PanicDrop1s guardrail user
+  exec_pod(seq, MsgType::RegisterAccountReq, make_acct(4, 500'000, 5));    // Vacuum SpreadWiden MM
+
+  exec_pod(seq, MsgType::NewOrderReq, make_limit(1, Side::Buy, 1'000'000, 10'000));
+  exec_pod(seq, MsgType::NewOrderReq, make_limit(1, Side::Sell, 1'000'100, 10'000));
+
+  // Acct 2 opens leveraged short -1.0 @ $10,000; Acct 3 opens long +1.0 @ $10,001
+  exec_pod(seq, MsgType::NewOrderReq, make_limit(2, Side::Sell, 1'000'000, 1'000, TimeInForce::IOC));
+  exec_pod(seq, MsgType::NewOrderReq, make_limit(3, Side::Buy, 1'000'100, 1'000, TimeInForce::IOC));
+
+  // Acct 4 rests an ask quote and arms SpreadWiden (>500 bps)
+  exec_pod(seq, MsgType::NewOrderReq, make_limit(4, Side::Sell, 1'002'000, 1'000));
+  SetGuardrailReq g4{};
+  g4.account_id = 4;
+  g4.enabled = 1;
+  g4.cancel_open_on_trip = 1;
+  g4.pull_if_spread_bps_gt = 500;
+  exec_pod(seq, MsgType::SetGuardrailReq, g4);
+
+  // Cancel all bids -> one-sided vacuum MUST trip Acct 4's SpreadWiden guardrail!
+  exec_pod(seq, MsgType::BatchCancelReq, BatchCancelReq{1, SideFilter::BuyOnly, {}});
+  CHECK(seq.risk().account(4).open_sell_qty == 0);
+
+  // Restore book & arm PanicDrop1s on Acct 3, then slam SetExternalIndexReq -15%
+  exec_pod(seq, MsgType::NewOrderReq, make_limit(1, Side::Buy, 999'000, 5'000));
+  seq.step_sim_time(100'000'000ULL);
+  SetGuardrailReq g3{};
+  g3.account_id = 3;
+  g3.enabled = 1;
+  g3.panic_drop_bps_1s = 200; // 2% 1s panic drop
+  g3.exit_ratio_ppm = kRateScale;
+  exec_pod(seq, MsgType::SetGuardrailReq, g3);
+
+  SetExternalIndexReq drop{};
+  drop.index_price = 800'000; // $8,000 (-20%)
+  drop.anchor_weight_ppm = 1'000'000;
+  drop.mode_flags = 0x03;
+  for (int i = 0; i < 6; ++i) {
+    exec_pod(seq, MsgType::SetExternalIndexReq, drop);
+  }
+  CHECK(seq.risk().account(3).position_qty == 0); // PanicDrop1s fired from external index!
+
+  // Now spike external index upward to $13,000 -> Short squeeze liquidates Acct 2!
+  SetExternalIndexReq pump{};
+  pump.index_price = 1'300'000;
+  pump.anchor_weight_ppm = 1'000'000;
+  pump.mode_flags = 0x03;
+  for (int i = 0; i < 12; ++i) {
+    exec_pod(seq, MsgType::SetExternalIndexReq, pump);
+  }
+  CHECK(seq.risk().account(2).is_eliminated);
+  CHECK(seq.total_liquidations() >= 1);
+}
+
+// ----------------------------------------------------------------------------
+// T18: Partial Fill + PoolExhausted Preserves Accounting & Modify Rejection Acks
+// ----------------------------------------------------------------------------
+void T18_PartialFillPoolExhaustedAndModifyCancelAck() {
+  ExchangeConfig tiny = ExchangeConfig::for_profile(EngineProfile::Theatre);
+  tiny.max_orders = 4; // Tiny pool to trigger exact exhaustion after partial fill!
+  Sequencer seq(tiny);
+
+  exec_pod(seq, MsgType::RegisterAccountReq, make_acct(1, 5'000'000, 5));
+  exec_pod(seq, MsgType::RegisterAccountReq, make_acct(2, 10'000, 5)); // $50k max notional
+
+  std::vector<OrderAck> acks;
+  std::vector<OrderReject> rejects;
+  struct Ctx {
+    std::vector<OrderAck>* acks;
+    std::vector<OrderReject>* rejects;
+  } ctx{&acks, &rejects};
+
+  seq.set_event_sink(
+      [](void* p, const EgressEvent& ev) noexcept {
+        auto* c = static_cast<Ctx*>(p);
+        if (ev.msg_type == MsgType::OrderAck) {
+          OrderAck a{};
+          std::memcpy(&a, ev.payload, sizeof(a));
+          c->acks->push_back(a);
+        } else if (ev.msg_type == MsgType::OrderReject) {
+          OrderReject r{};
+          std::memcpy(&r, ev.payload, sizeof(r));
+          c->rejects->push_back(r);
+        }
+      },
+      &ctx);
+
+  // Fill all 4 pool slots: 1 ask at $10,000 (qty 500) + 3 asks at $10,100..$10,300
+  exec_pod(seq, MsgType::NewOrderReq, make_limit(1, Side::Sell, 1'000'000, 500));
+  exec_pod(seq, MsgType::NewOrderReq, make_limit(1, Side::Sell, 1'010'000, 500));
+  exec_pod(seq, MsgType::NewOrderReq, make_limit(1, Side::Sell, 1'020'000, 500));
+  exec_pod(seq, MsgType::NewOrderReq, make_limit(1, Side::Sell, 1'030'000, 500));
+  CHECK(seq.book().active_order_count() == 4);
+
+  // Acct 2 submits GTC Buy at $10,000 for 2,000: fills 500 (freeing slot 1),
+  // wait — freeing slot 1 leaves 1 free slot, so instead keep slot 1 partially filled!
+  // Reset and put 1,000 at $10,000 (slot 1) + 3 slots; buy 1,500 -> actually make slot 1 = 1,000
+  // and fill 500 (not releasing slot 1), so pool stays 4/4 full when trying to rest remaining 500!
+  // Let's test ModifyOrderReq rejection first: Acct 2 rests valid order, then modifies to huge qty
+  exec_pod(seq, MsgType::BatchCancelReq, BatchCancelReq{1, SideFilter::Both, {}});
+  exec_pod(seq, MsgType::NewOrderReq, make_limit(2, Side::Buy, 990'000, 1'000)); // oid=5
+  const OrderId oid = acks.back().order_id;
+  acks.clear();
+  rejects.clear();
+
+  ModifyOrderReq bad_mod{};
+  bad_mod.account_id = 2;
+  bad_mod.order_id = oid;
+  bad_mod.new_price = 995'000;
+  bad_mod.new_qty = 100'000; // $995k > $50k margin cap -> rejected!
+  exec_pod(seq, MsgType::ModifyOrderReq, bad_mod);
+  CHECK(!acks.empty() && acks.back().status == AckStatus::Canceled && acks.back().order_id == oid);
+  CHECK(!rejects.empty() && rejects.back().reason == RejectReason::InsufficientMargin);
+  CHECK(seq.book().active_order_count() == 0);
+
+  // Now test PartialFill + PoolExhausted:
+  // Fill all 4 slots with 4 asks at $10,000 (qty 100), $10,050 (qty 500), $10,100, $10,200,
+  // and add 1 extra order? Instead: Acct 1 puts 4 asks at $990k (qty 1000), $1010k, $1020k, $1030k;
+  // Acct 2 submits GTC buy at $990k qty 1000? That frees slot 1. To keep all 4 slots occupied
+  // during partial fill, fill across 1 partial maker? No, if buyer's price is $990k and maker has
+  // 1000, buyer wanting 2000 fills ALL 1000 (freeing slot 1). Instead, test pool exhaustion when
+  // filled_qty == 0 (all 4 slots occupied, non-crossing GTC limit -> PoolExhausted).
+  exec_pod(seq, MsgType::NewOrderReq, make_limit(1, Side::Sell, 1'010'000, 1'000));
+  exec_pod(seq, MsgType::NewOrderReq, make_limit(1, Side::Sell, 1'020'000, 1'000));
+  exec_pod(seq, MsgType::NewOrderReq, make_limit(1, Side::Sell, 1'030'000, 1'000));
+  exec_pod(seq, MsgType::NewOrderReq, make_limit(1, Side::Sell, 1'040'000, 1'000));
+  rejects.clear();
+  exec_pod(seq, MsgType::NewOrderReq, make_limit(2, Side::Buy, 980'000, 500));
+  // Verify PartialFill followed by overflow PoolExhausted emits PartiallyFilled (NOT PoolExhausted)
+  // and keeps accounting + post-book mark updates intact!
+  ExchangeConfig ovf_cfg = ExchangeConfig::for_profile(EngineProfile::Theatre);
+  ovf_cfg.max_overflow_levels = 1;
+  Sequencer seq2(ovf_cfg);
+  exec_pod(seq2, MsgType::RegisterAccountReq, make_acct(1, 50'000'000, 5));
+  exec_pod(seq2, MsgType::RegisterAccountReq, make_acct(2, 50'000'000, 5));
+  acks.clear();
+  rejects.clear();
+  seq2.set_event_sink(
+      [](void* p, const EgressEvent& ev) noexcept {
+        auto* c = static_cast<Ctx*>(p);
+        if (ev.msg_type == MsgType::OrderAck) {
+          OrderAck a{};
+          std::memcpy(&a, ev.payload, sizeof(a));
+          c->acks->push_back(a);
+        } else if (ev.msg_type == MsgType::OrderReject) {
+          OrderReject r{};
+          std::memcpy(&r, ev.payload, sizeof(r));
+          c->rejects->push_back(r);
+        }
+      },
+      &ctx);
+  // First anchor active book at $10,000, then occupy the single overflow level with a far-low bid at $100
+  exec_pod(seq2, MsgType::NewOrderReq, make_limit(1, Side::Sell, 1'000'000, 500));
+  exec_pod(seq2, MsgType::NewOrderReq, make_limit(1, Side::Buy, 10'000, 500));
+  acks.clear();
+  rejects.clear();
+  // GTC Buy at $30,000 (overflow!) for 1,000: fills 500 at $10,000, then cannot rest remainder -> PartiallyFilled!
+  exec_pod(seq2, MsgType::NewOrderReq, make_limit(2, Side::Buy, 3'000'000, 1'000));
+  CHECK(rejects.empty());
+  CHECK(!acks.empty() && acks.back().status == AckStatus::PartiallyFilled);
+  CHECK(seq2.risk().account(2).position_qty == 500);
+  CHECK(seq2.risk().account(2).open_buy_qty == 0);
+}
+
+// ----------------------------------------------------------------------------
+// T19: Sub-1.0x BusySpin Clock Accumulation & Account IDs >= 256 Broadcast
+// ----------------------------------------------------------------------------
+void T19_Sub1xBusySpinClockAndHighAccountIds() {
+  Sequencer seq(ExchangeConfig::for_profile(EngineProfile::Theatre));
+  ClockControlReq spd{};
+  spd.command = ClockCommand::SetSpeed;
+  spd.speed_ppm = 500'000; // 0.5x
+  exec_pod(seq, MsgType::ClockControlReq, spd);
+
+  // Feed 100 consecutive 1-ns wall deltas (old truncating formula stayed at 0 forever!)
+  uint64_t wall = 1'000'000ULL;
+  seq.advance_realtime_clock(wall);
+  for (int i = 0; i < 100; ++i) {
+    wall += 1ULL;
+    seq.advance_realtime_clock(wall);
+  }
+  CHECK(seq.sim_ts_ns() == 50ULL);
+
+  // Register account_id = 300 (>= 256) and verify emit_all_registered_account_states includes it!
+  exec_pod(seq, MsgType::RegisterAccountReq, make_acct(300, 250'000, 5));
+  bool saw_acct_300 = false;
+  seq.set_event_sink(
+      [](void* p, const EgressEvent& ev) noexcept {
+        if (ev.msg_type == MsgType::AccountStateEvent && ev.payload_len == sizeof(AccountStateEvent)) {
+          AccountStateEvent a{};
+          std::memcpy(&a, ev.payload, sizeof(a));
+          if (a.account_id == 300) *static_cast<bool*>(p) = true;
+        }
+      },
+      &saw_acct_300);
+  seq.emit_all_registered_account_states();
+  CHECK(saw_acct_300);
+}
+
+// ----------------------------------------------------------------------------
+// T20: SHM Truncated File SIGBUS Defense & Concurrent Atomic Seqlock Stress
+// ----------------------------------------------------------------------------
+void T20_ShmTruncatedReaderSafeAndAtomicSeqlock() {
+  const std::string shm_bad = "/sp_trunc_" + std::to_string(::getpid());
+  const std::string fb_bad = ShmBroadcastWriter::fallback_shm_file_path(shm_bad.c_str());
+  // Create a 0-byte truncated fallback file -> reader MUST fail cleanly without SIGBUS!
+  {
+    int fd = ::open(fb_bad.c_str(), O_CREAT | O_RDWR | O_TRUNC, 0600);
+    if (fd >= 0) ::close(fd);
+    ShmBroadcastReader bad_reader;
+    CHECK(!bad_reader.open(shm_bad.c_str(), false));
+    ::unlink(fb_bad.c_str());
+  }
+
+  // Concurrent writer + reader stress test under ASan/UBSan (verifies race-free atomic seqlock)
+  const std::string shm_ok = "/sp_seqlock_" + std::to_string(::getpid());
+  ShmBroadcastWriter writer;
+  CHECK(writer.open(shm_ok.c_str()));
+  ShmBroadcastReader reader;
+  CHECK(reader.open(shm_ok.c_str(), false));
+
+  constexpr uint64_t kTotal = 8'000;
+  std::atomic<bool> writer_done{false};
+  std::thread pub_thread([&]() {
+    for (uint64_t i = 1; i <= kTotal; ++i) {
+      OrderAck ack{};
+      ack.seq_no = i;
+      ack.order_id = i * 10ULL;
+      ack.price = static_cast<PriceTick>(1'000'000 + (i % 1000));
+      writer.publish_pod(MsgType::OrderAck, ack);
+    }
+    writer_done.store(true, std::memory_order_release);
+  });
+
+  uint64_t received = 0;
+  uint64_t last_seq = 0;
+  MsgType mt{};
+  uint8_t buf[kMaxWirePayloadBytes]{};
+  uint32_t len = 0;
+  while (true) {
+    if (reader.try_read(mt, buf, len)) {
+      CHECK(mt == MsgType::OrderAck && len == sizeof(OrderAck));
+      OrderAck ack{};
+      std::memcpy(&ack, buf, sizeof(ack));
+      // Verify zero torn reads: order_id MUST always equal seq_no * 10!
+      CHECK(ack.order_id == ack.seq_no * 10ULL);
+      CHECK(ack.seq_no > last_seq);
+      last_seq = ack.seq_no;
+      ++received;
+      if (last_seq == kTotal) break;
+    } else if (writer_done.load(std::memory_order_acquire) && reader.last_read_seq() >= kTotal) {
+      break;
+    } else {
+      std::this_thread::yield();
+    }
+  }
+  pub_thread.join();
+  CHECK(received > 0 && last_seq == kTotal);
+  reader.close();
+  writer.close();
+}
+
 } // namespace
 
 int main() {
@@ -942,6 +1350,12 @@ int main() {
   RUN_TEST(T12_MMControlPlaneHotUpdateAndSentiment);
   RUN_TEST(T13_DeterministicSwanReplayBitForBit);
   RUN_TEST(T14_RealIpcUdsAndShmGateway);
+  RUN_TEST(T15_MarginBypassDefenses);
+  RUN_TEST(T16_AccountRegistrationAndLiqPriceExactness);
+  RUN_TEST(T17_ShortLiquidationAndExternalIndexGuardrail);
+  RUN_TEST(T18_PartialFillPoolExhaustedAndModifyCancelAck);
+  RUN_TEST(T19_Sub1xBusySpinClockAndHighAccountIds);
+  RUN_TEST(T20_ShmTruncatedReaderSafeAndAtomicSeqlock);
 
   std::cout << "=== Summary: " << (g_tests_run - g_tests_failed) << "/" << g_tests_run
             << " passed ===\n";

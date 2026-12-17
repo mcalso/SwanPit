@@ -341,7 +341,11 @@ public:
   // Callbacks:
   //   on_trade(const OrderNode& maker, PriceTick exec_price, QtyLot exec_qty)
   //   on_stp_cancel(const OrderNode& canceled_maker)
-  template <typename OnTradeFn, typename OnStpCancelFn>
+  struct DefaultMakerCap {
+    QtyLot operator()(const OrderNode& maker) const noexcept { return maker.leaves_qty; }
+  };
+
+  template <typename OnTradeFn, typename OnStpCancelFn, typename MakerCapFn = DefaultMakerCap>
   MatchResult match_and_rest(OrderId order_id,
                              AccountId account_id,
                              Side side,
@@ -352,7 +356,8 @@ public:
                              uint8_t flags,
                              SimTimeNs sim_ts_ns,
                              OnTradeFn&& on_trade,
-                             OnStpCancelFn&& on_stp_cancel) noexcept {
+                             OnStpCancelFn&& on_stp_cancel,
+                             MakerCapFn&& maker_cap = DefaultMakerCap{}) noexcept {
     MatchResult res{};
     res.assigned_order_id = order_id;
     res.leaves_qty = qty;
@@ -418,6 +423,26 @@ public:
           continue;
         }
 
+        // Fill-time ReduceOnly enforcement for resting maker orders:
+        // guarantees a resting ReduceOnly order can never flip its owner's position.
+        if (maker.is_reduce_only()) {
+          const QtyLot allowed = maker_cap(maker);
+          if (allowed <= 0) {
+            on_stp_cancel(maker);
+            unlink_and_free_order(maker_idx);
+            maker_idx = next_maker_idx;
+            continue;
+          }
+          if (allowed < maker.leaves_qty) {
+            const QtyLot trim = maker.leaves_qty - allowed;
+            OrderNode trimmed = maker;
+            trimmed.leaves_qty = trim;
+            maker.leaves_qty = allowed;
+            subtract_level_qty(level_ref, trim);
+            on_stp_cancel(trimmed);
+          }
+        }
+
         const QtyLot fill_qty = std::min(remaining, maker.leaves_qty);
         remaining -= fill_qty;
         maker.leaves_qty -= fill_qty;
@@ -441,9 +466,18 @@ public:
     // Rest remaining quantity on the book if GTC or PostOnly Limit order
     if (remaining > 0 && type == OrderType::Limit &&
         (tif == TimeInForce::GTC || tif == TimeInForce::PostOnly)) {
+      // Dynamic O(1) window re-anchor when book is empty and price drifted outside active window
+      // (keeps LUNA $1.00 crashes on the fast bitmap path instead of overflow linked lists!)
+      if (active_order_count() == 0 &&
+          (limit_price < window_base_ ||
+           limit_price >= window_base_ + static_cast<PriceTick>(window_size_))) {
+        window_base_ = std::max<PriceTick>(1, limit_price - static_cast<PriceTick>(window_size_ / 2));
+      }
       const uint32_t node_idx = pool_.allocate();
       if (node_idx == kInvalidIdx) {
-        res.reject_reason = RejectReason::PoolExhausted;
+        if (res.filled_qty == 0) {
+          res.reject_reason = RejectReason::PoolExhausted;
+        }
         return res;
       }
       OrderNode& node = pool_.get(node_idx);
@@ -461,7 +495,9 @@ public:
 
       if (!insert_resting_order(node_idx)) {
         pool_.release(node_idx);
-        res.reject_reason = RejectReason::PoolExhausted;
+        if (res.filled_qty == 0) {
+          res.reject_reason = RejectReason::PoolExhausted;
+        }
         return res;
       }
       res.rested = true;
@@ -509,6 +545,45 @@ public:
       idx = next_idx;
     }
     return count;
+  }
+
+  // Enforces ReduceOnly invariants for an account's resting orders after a position reduction/flip.
+  template <typename OnReleaseFn>
+  uint32_t enforce_reduce_only(AccountId account_id,
+                               QtyLot position_qty,
+                               OnReleaseFn&& on_release) noexcept {
+    if (account_id >= max_accounts_) return 0;
+    uint32_t touched = 0;
+    QtyLot rem_budget = abs_i64(position_qty);
+    uint32_t idx = acct_order_heads_[account_id];
+    while (idx != kInvalidIdx) {
+      const uint32_t next_idx = pool_.acct_link(idx).next_idx;
+      OrderNode& node = pool_.get(idx);
+      if (node.is_reduce_only()) {
+        const bool reduces =
+            (position_qty > 0 && node.side == Side::Sell) ||
+            (position_qty < 0 && node.side == Side::Buy);
+        if (!reduces || rem_budget <= 0) {
+          OrderNode copy = node;
+          unlink_and_free_order(idx);
+          on_release(copy);
+          ++touched;
+        } else if (node.leaves_qty > rem_budget) {
+          const QtyLot excess = node.leaves_qty - rem_budget;
+          OrderNode copy = node;
+          copy.leaves_qty = excess;
+          node.leaves_qty = rem_budget;
+          subtract_level_qty(node.level_idx, excess);
+          on_release(copy);
+          rem_budget = 0;
+          ++touched;
+        } else {
+          rem_budget -= node.leaves_qty;
+        }
+      }
+      idx = next_idx;
+    }
+    return touched;
   }
 
   // O(1) in-place quantity reduction preserving time priority.

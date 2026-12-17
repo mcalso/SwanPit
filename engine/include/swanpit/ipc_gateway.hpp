@@ -27,6 +27,8 @@
 
 #include <atomic>
 #include <chrono>
+#include <cstdio>
+#include <mutex>
 #include <string>
 #include <thread>
 #include <vector>
@@ -80,6 +82,7 @@ public:
       : cfg_(cfg),
         sequencer_(cfg),
         ingress_ring_(65'536),
+        local_ingress_ring_(4'096),
         egress_ring_(65'536),
         journal_(32'768) {
     sequencer_.set_egress_ring(&egress_ring_);
@@ -116,11 +119,17 @@ public:
       }
     }
 
-    // Optional .swanreplay recorder
+    // Optional .swanreplay recorder (fail loudly if requested path cannot be opened!)
     if (!record_path.empty()) {
-      if (journal_.start(record_path, cfg_)) {
-        sequencer_.set_journal(&journal_);
+      ensure_parent_dir(record_path);
+      if (!journal_.start(record_path, cfg_)) {
+        std::fprintf(stderr, "[swanpit-exchange] Failed to open replay journal: %s\n",
+                     record_path.c_str());
+        close_listeners();
+        shm_writer_.close();
+        return false;
       }
+      sequencer_.set_journal(&journal_);
     }
 
     running_.store(true, std::memory_order_release);
@@ -141,8 +150,11 @@ public:
     shm_writer_.close();
   }
 
-  // Enqueues a command locally (e.g. bootstrap account setup before external clients connect).
-  bool enqueue_local(const IngressCommand& cmd) noexcept { return ingress_ring_.try_push(cmd); }
+  // Thread-safe local command injection (separate ring from gateway_io_loop to preserve SPSC!).
+  bool enqueue_local(const IngressCommand& cmd) noexcept {
+    std::lock_guard<std::mutex> lk(local_ingress_mu_);
+    return local_ingress_ring_.try_push(cmd);
+  }
 
   [[nodiscard]] bool is_running() const noexcept {
     return running_.load(std::memory_order_acquire);
@@ -236,6 +248,11 @@ private:
     IngressCommand cmd{};
     while (running_.load(std::memory_order_acquire)) {
       uint32_t processed = 0;
+      while (processed < 256 && local_ingress_ring_.try_pop(cmd)) {
+        sequencer_.advance_realtime_clock(steady_now_ns());
+        sequencer_.process_command(cmd, false);
+        ++processed;
+      }
       while (processed < 1024 && ingress_ring_.try_pop(cmd)) {
         sequencer_.advance_realtime_clock(steady_now_ns());
         sequencer_.process_command(cmd, false);
@@ -270,6 +287,7 @@ private:
 
 #if SWANPIT_USE_KQUEUE
     const int kq = ::kqueue();
+    if (kq < 0) return;
     auto register_fd = [&](int fd) {
       struct kevent ev {};
       EV_SET(&ev, fd, EVFILT_READ, EV_ADD | EV_ENABLE, 0, 0, nullptr);
@@ -280,6 +298,7 @@ private:
     struct kevent events[64];
 #else
     const int ep = ::epoll_create1(0);
+    if (ep < 0) return;
     auto register_fd = [&](int fd) {
       struct epoll_event ev {};
       ev.events = EPOLLIN;
@@ -314,15 +333,22 @@ private:
     };
 
     auto handle_client_read = [&](size_t idx) -> bool {
+      constexpr size_t kMaxClientRxBuf = 4U * 1024U * 1024U; // 4 MiB RX cap against OOM DoS
       ClientConn& c = clients[idx];
+      bool peer_closed = false;
       uint8_t tmp[4096];
-      while (true) {
+      while (c.rx_buf.size() < kMaxClientRxBuf) {
         const ssize_t n = ::recv(c.fd, tmp, sizeof(tmp), 0);
         if (n > 0) {
+          if (c.rx_buf.size() + static_cast<size_t>(n) > kMaxClientRxBuf) {
+            return false; // Abusive oversized RX buffer
+          }
           c.rx_buf.insert(c.rx_buf.end(), tmp, tmp + n);
         } else if (n == 0) {
-          return false; // EOF
+          peer_closed = true; // Drain any frames already buffered BEFORE closing!
+          break;
         } else {
+          if (errno == EINTR) continue;
           if (errno == EAGAIN || errno == EWOULDBLOCK) break;
           return false;
         }
@@ -359,11 +385,20 @@ private:
           if (hdr.payload_len > 0) {
             std::memcpy(cmd.payload, payload_ptr, hdr.payload_len);
           }
-          // Spin briefly if ingress ring is momentarily full
+          // Spin briefly if ingress ring is momentarily full; on persistent backpressure,
+          // retain unconsumed frame in rx_buf instead of silently dropping!
           int retries = 0;
-          while (!ingress_ring_.try_push(cmd) && running_.load(std::memory_order_relaxed) &&
-                 ++retries < 1000) {
+          bool pushed = false;
+          while (running_.load(std::memory_order_relaxed)) {
+            if (ingress_ring_.try_push(cmd)) {
+              pushed = true;
+              break;
+            }
+            if (++retries >= 1000) break;
             std::this_thread::yield();
+          }
+          if (!pushed) {
+            break;
           }
         }
         consumed += frame_len;
@@ -372,7 +407,7 @@ private:
       if (consumed > 0) {
         c.rx_buf.erase(c.rx_buf.begin(), c.rx_buf.begin() + static_cast<std::ptrdiff_t>(consumed));
       }
-      return true;
+      return !peer_closed;
     };
 
     auto flush_egress_to_shm_and_clients = [&]() {
@@ -414,6 +449,8 @@ private:
               c.fd, c.tx_buf.data() + c.tx_offset, c.tx_buf.size() - c.tx_offset);
           if (sent > 0) {
             c.tx_offset += static_cast<size_t>(sent);
+          } else if (sent < 0 && errno == EINTR) {
+            continue;
           } else if (sent < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
             break;
           } else {
@@ -443,6 +480,10 @@ private:
       timeout.tv_sec = 0;
       timeout.tv_nsec = (cfg_.poll_mode == PollMode::Eco) ? 500'000L : 0L; // 0.5ms eco, 0ns spin
       const int nev = ::kevent(kq, nullptr, 0, events, 64, &timeout);
+      if (nev < 0 && errno == EINTR) {
+        flush_egress_to_shm_and_clients();
+        continue;
+      }
       for (int i = 0; i < nev; ++i) {
         const int fd = static_cast<int>(events[i].ident);
         if (fd == uds_listen_fd_) {
@@ -452,7 +493,9 @@ private:
         } else {
           for (size_t ci = 0; ci < clients.size(); ++ci) {
             if (clients[ci].fd == fd) {
-              if ((events[i].flags & EV_EOF) != 0 || !handle_client_read(ci)) {
+              // Drain remaining buffered RX bytes BEFORE acting on EV_EOF!
+              const bool alive = handle_client_read(ci);
+              if (!alive || (events[i].flags & EV_EOF) != 0) {
                 remove_client_at(ci);
               }
               break;
@@ -463,6 +506,10 @@ private:
 #else
       const int timeout_ms = (cfg_.poll_mode == PollMode::Eco) ? 1 : 0;
       const int nev = ::epoll_wait(ep, events, 64, timeout_ms);
+      if (nev < 0 && errno == EINTR) {
+        flush_egress_to_shm_and_clients();
+        continue;
+      }
       for (int i = 0; i < nev; ++i) {
         const int fd = events[i].data.fd;
         if (fd == uds_listen_fd_) {
@@ -472,7 +519,8 @@ private:
         } else {
           for (size_t ci = 0; ci < clients.size(); ++ci) {
             if (clients[ci].fd == fd) {
-              if ((events[i].events & (EPOLLHUP | EPOLLERR)) != 0 || !handle_client_read(ci)) {
+              const bool alive = handle_client_read(ci);
+              if (!alive || (events[i].events & (EPOLLHUP | EPOLLERR)) != 0) {
                 remove_client_at(ci);
               }
               break;
@@ -499,6 +547,8 @@ private:
   ExchangeConfig cfg_{};
   Sequencer sequencer_;
   SpscRing<IngressCommand> ingress_ring_;
+  std::mutex local_ingress_mu_;
+  SpscRing<IngressCommand> local_ingress_ring_;
   SpscRing<EgressEvent> egress_ring_;
   AsyncJournalWriter journal_;
   ShmBroadcastWriter shm_writer_;
@@ -547,7 +597,13 @@ public:
     }
     set_nonblocking(fd_);
     if (!shm_name.empty()) {
-      shm_reader_.open(shm_name.c_str(), false);
+      if (shm_reader_.open(shm_name.c_str(), false)) {
+        // Unsubscribe from redundant UDS egress mirror (avoids pinning 2 MB server tx_buf)
+        SubscribeReq sub{};
+        sub.stream_mask = 0;
+        sub.account_filter = 0;
+        (void)send_pod(MsgType::SubscribeReq, sub);
+      }
     }
     return true;
   }
@@ -600,6 +656,8 @@ public:
       const ssize_t n = send_nonblocking(fd_, frame + sent_total, sizeof(frame) - sent_total);
       if (n > 0) {
         sent_total += static_cast<size_t>(n);
+      } else if (n < 0 && errno == EINTR) {
+        continue;
       } else if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
         std::this_thread::yield();
       } else {
@@ -628,23 +686,37 @@ public:
       const ssize_t n = ::recv(fd_, tmp, sizeof(tmp), 0);
       if (n > 0) {
         rx_buf_.insert(rx_buf_.end(), tmp, tmp + n);
+      } else if (n == 0) {
+        disconnect();
+        return false;
       } else {
-        break;
+        if (errno == EINTR) continue;
+        if (errno == EAGAIN || errno == EWOULDBLOCK) break;
+        disconnect();
+        return false;
       }
     }
     if (rx_buf_.size() < sizeof(WireHeader)) return false;
     WireHeader hdr{};
     std::memcpy(&hdr, rx_buf_.data(), sizeof(WireHeader));
-    if (hdr.magic != kWireMagic || hdr.payload_len > kMaxWirePayloadBytes) {
+    if (hdr.magic != kWireMagic || hdr.version != kWireVersion ||
+        hdr.payload_len > kMaxWirePayloadBytes) {
+      disconnect();
       return false;
     }
     const size_t frame_len = sizeof(WireHeader) + hdr.payload_len;
     if (rx_buf_.size() < frame_len) return false;
 
+    const uint8_t* payload_ptr = rx_buf_.data() + sizeof(WireHeader);
+    if (hdr.crc32 != 0 && compute_crc32(payload_ptr, hdr.payload_len) != hdr.crc32) {
+      disconnect();
+      return false;
+    }
+
     out_ev.msg_type = static_cast<MsgType>(hdr.msg_type);
     out_ev.payload_len = hdr.payload_len;
     if (hdr.payload_len > 0) {
-      std::memcpy(out_ev.payload, rx_buf_.data() + sizeof(WireHeader), hdr.payload_len);
+      std::memcpy(out_ev.payload, payload_ptr, hdr.payload_len);
     }
     rx_buf_.erase(rx_buf_.begin(), rx_buf_.begin() + static_cast<std::ptrdiff_t>(frame_len));
     return true;

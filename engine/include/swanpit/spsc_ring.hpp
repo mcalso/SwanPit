@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <cstring>
 #include <memory>
+#include <new>
 #include <string>
 
 #include <fcntl.h>
@@ -88,17 +89,23 @@ private:
 inline constexpr uint32_t kShmRingMagic = 0x53574D44U; // "SWMD"
 inline constexpr uint32_t kShmRingVersion = 1U;
 inline constexpr size_t kShmSlotCount = 4096; // Power of 2 (~3 MB total SHM)
+inline constexpr size_t kShmPayloadWords = (kMaxWirePayloadBytes + 7U) / 8U;
 
 struct alignas(64) ShmSlot {
   std::atomic<uint64_t> seq; // odd = writing, even = committed (seq == 2 * msg_seq)
-  uint16_t msg_type;
+  std::atomic<uint16_t> msg_type;
   uint16_t reserved;
-  uint32_t payload_len;
-  uint8_t payload[kMaxWirePayloadBytes];
+  std::atomic<uint32_t> payload_len;
+  std::atomic<uint64_t> payload_words[kShmPayloadWords];
 };
 
+static_assert(sizeof(std::atomic<uint64_t>) == 8 && std::atomic<uint64_t>::is_always_lock_free,
+              "ShmSlot requires 8-byte lock-free atomic<uint64_t>");
+static_assert(sizeof(std::atomic<uint32_t>) == 4 && sizeof(std::atomic<uint16_t>) == 2,
+              "ShmSlot atomic header fields must preserve exact wire layout");
+
 struct alignas(64) ShmBroadcastLayout {
-  uint32_t magic;
+  std::atomic<uint32_t> magic; // Published LAST with memory_order_release!
   uint32_t version;
   uint32_t slot_count;
   uint32_t slot_stride;
@@ -131,15 +138,15 @@ public:
     close();
     shm_name_ = shm_name != nullptr ? shm_name : "/swanpit_md_ring";
     use_file_fallback_ = false;
-    // Try POSIX shm_open first; if restricted by container/sandbox policy, fall back to
-    // file-backed MAP_SHARED mmap in /tmp (identical zero-copy cross-process ring semantics).
+    // Try POSIX shm_open first (0600 owner-only); if restricted by container/sandbox policy,
+    // fall back to file-backed MAP_SHARED mmap in /tmp (identical zero-copy semantics).
     ::shm_unlink(shm_name_.c_str());
-    fd_ = ::shm_open(shm_name_.c_str(), O_CREAT | O_RDWR, 0666);
+    fd_ = ::shm_open(shm_name_.c_str(), O_CREAT | O_RDWR, 0600);
     if (fd_ < 0 && (errno == EPERM || errno == EACCES)) {
       use_file_fallback_ = true;
       fallback_path_ = fallback_shm_file_path(shm_name_.c_str());
       ::unlink(fallback_path_.c_str());
-      fd_ = ::open(fallback_path_.c_str(), O_CREAT | O_RDWR | O_TRUNC, 0666);
+      fd_ = ::open(fallback_path_.c_str(), O_CREAT | O_RDWR | O_TRUNC, 0600);
     }
     if (fd_ < 0) {
       return false;
@@ -166,14 +173,22 @@ public:
       }
       return false;
     }
-    layout_ = static_cast<ShmBroadcastLayout*>(ptr);
-    std::memset(layout_, 0, total_size);
-    layout_->magic = kShmRingMagic;
+    // Zero raw storage BEFORE placement-new constructs std::atomic subobjects (zero UB!)
+    std::memset(ptr, 0, total_size);
+    layout_ = new (ptr) ShmBroadcastLayout{};
+    layout_->magic.store(0U, std::memory_order_relaxed);
     layout_->version = kShmRingVersion;
     layout_->slot_count = static_cast<uint32_t>(kShmSlotCount);
     layout_->slot_stride = static_cast<uint32_t>(sizeof(ShmSlot));
     layout_->created_ts_ns = steady_now_ns();
-    layout_->write_seq.store(0, std::memory_order_release);
+    layout_->write_seq.store(0, std::memory_order_relaxed);
+    for (size_t i = 0; i < kShmSlotCount; ++i) {
+      layout_->slots[i].seq.store(0, std::memory_order_relaxed);
+      layout_->slots[i].msg_type.store(0, std::memory_order_relaxed);
+      layout_->slots[i].payload_len.store(0, std::memory_order_relaxed);
+    }
+    // Publish magic LAST with release ordering so readers never observe half-initialized metadata!
+    layout_->magic.store(kShmRingMagic, std::memory_order_release);
     local_seq_ = 0;
     return true;
   }
@@ -207,17 +222,30 @@ public:
     }
     const uint64_t next_seq = ++local_seq_;
     ShmSlot& slot = layout_->slots[next_seq & (kShmSlotCount - 1)];
-    // Mark slot as actively being written (odd sequence)
-    slot.seq.store(next_seq * 2ULL - 1ULL, std::memory_order_release);
+    // Mark slot as actively being written (odd sequence) before touching payload words
+    slot.seq.store(next_seq * 2ULL - 1ULL, std::memory_order_relaxed);
     std::atomic_thread_fence(std::memory_order_release);
 
-    slot.msg_type = static_cast<uint16_t>(type);
-    slot.payload_len = payload_len;
+    slot.msg_type.store(static_cast<uint16_t>(type), std::memory_order_relaxed);
+    slot.payload_len.store(payload_len, std::memory_order_relaxed);
     if (payload_len > 0 && payload != nullptr) {
-      std::memcpy(slot.payload, payload, payload_len);
+      const auto* src = static_cast<const uint8_t*>(payload);
+      const size_t full_words = payload_len / 8U;
+      for (size_t i = 0; i < full_words; ++i) {
+        uint64_t w = 0;
+        std::memcpy(&w, src + i * 8U, 8U);
+        slot.payload_words[i].store(w, std::memory_order_relaxed);
+      }
+      const size_t rem = payload_len & 7U;
+      if (rem > 0) {
+        uint64_t w = 0;
+        std::memcpy(&w, src + full_words * 8U, rem);
+        slot.payload_words[full_words].store(w, std::memory_order_relaxed);
+      }
     }
 
-    // Commit slot (even sequence) and publish global write_seq
+    // Commit slot (even sequence) and publish global write_seq with release fence
+    std::atomic_thread_fence(std::memory_order_release);
     slot.seq.store(next_seq * 2ULL, std::memory_order_release);
     layout_->write_seq.store(next_seq, std::memory_order_release);
   }
@@ -256,6 +284,14 @@ public:
     if (fd_ < 0) {
       return false;
     }
+    // Verify file size BEFORE mmap to prevent SIGBUS if attaching during writer startup!
+    struct stat st {};
+    if (::fstat(fd_, &st) != 0 ||
+        st.st_size < static_cast<off_t>(sizeof(ShmBroadcastLayout))) {
+      ::close(fd_);
+      fd_ = -1;
+      return false;
+    }
     void* ptr = ::mmap(nullptr, sizeof(ShmBroadcastLayout), PROT_READ, MAP_SHARED, fd_, 0);
     if (ptr == MAP_FAILED) {
       ::close(fd_);
@@ -263,8 +299,10 @@ public:
       return false;
     }
     const auto* candidate = static_cast<const ShmBroadcastLayout*>(ptr);
-    if (candidate->magic != kShmRingMagic || candidate->version != kShmRingVersion ||
-        candidate->slot_count != kShmSlotCount) {
+    if (candidate->magic.load(std::memory_order_acquire) != kShmRingMagic ||
+        candidate->version != kShmRingVersion ||
+        candidate->slot_count != kShmSlotCount ||
+        candidate->slot_stride != sizeof(ShmSlot)) {
       ::munmap(ptr, sizeof(ShmBroadcastLayout));
       ::close(fd_);
       fd_ = -1;
@@ -312,13 +350,16 @@ public:
         continue;
       }
 
-      const uint16_t type_raw = slot.msg_type;
-      const uint32_t len = slot.payload_len;
+      // C++20 race-free atomic seqlock read into local scratch buffer before validating s2 == s1
+      const uint16_t type_raw = slot.msg_type.load(std::memory_order_relaxed);
+      const uint32_t len = slot.payload_len.load(std::memory_order_relaxed);
       if (len > kMaxWirePayloadBytes) {
         continue;
       }
-      if (len > 0 && out_buf != nullptr) {
-        std::memcpy(out_buf, slot.payload, len);
+      uint64_t scratch[kShmPayloadWords];
+      const size_t words = (len + 7U) / 8U;
+      for (size_t i = 0; i < words; ++i) {
+        scratch[i] = slot.payload_words[i].load(std::memory_order_relaxed);
       }
       std::atomic_thread_fence(std::memory_order_acquire);
 
@@ -328,6 +369,9 @@ public:
         continue;
       }
 
+      if (len > 0 && out_buf != nullptr) {
+        std::memcpy(out_buf, scratch, len);
+      }
       out_type = static_cast<MsgType>(type_raw);
       out_len = len;
       read_seq_ = next_seq;

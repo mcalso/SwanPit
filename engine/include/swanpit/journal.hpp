@@ -105,6 +105,7 @@ public:
     std::fflush(file_);
     written_records_.store(0, std::memory_order_relaxed);
     dropped_records_.store(0, std::memory_order_relaxed);
+    write_errors_.store(0, std::memory_order_relaxed);
     running_.store(true, std::memory_order_release);
     writer_thread_ = std::thread(&AsyncJournalWriter::writer_loop, this);
     return true;
@@ -156,6 +157,9 @@ public:
   [[nodiscard]] uint64_t dropped_records() const noexcept {
     return dropped_records_.load(std::memory_order_relaxed);
   }
+  [[nodiscard]] uint64_t write_errors() const noexcept {
+    return write_errors_.load(std::memory_order_relaxed);
+  }
 
 private:
   void writer_loop() {
@@ -184,9 +188,14 @@ private:
 
   void write_record(const JournalRecord& rec) noexcept {
     if (file_ == nullptr) return;
-    std::fwrite(&rec.hdr, sizeof(rec.hdr), 1, file_);
-    if (rec.hdr.payload_len > 0) {
-      std::fwrite(rec.payload, rec.hdr.payload_len, 1, file_);
+    const bool hdr_ok = (std::fwrite(&rec.hdr, sizeof(rec.hdr), 1, file_) == 1);
+    bool body_ok = true;
+    if (hdr_ok && rec.hdr.payload_len > 0) {
+      body_ok = (std::fwrite(rec.payload, rec.hdr.payload_len, 1, file_) == 1);
+    }
+    if (!hdr_ok || !body_ok) {
+      write_errors_.fetch_add(1, std::memory_order_relaxed);
+      return;
     }
     written_records_.fetch_add(1, std::memory_order_relaxed);
   }
@@ -196,6 +205,7 @@ private:
   std::atomic<bool> running_{false};
   std::atomic<uint64_t> written_records_{0};
   std::atomic<uint64_t> dropped_records_{0};
+  std::atomic<uint64_t> write_errors_{0};
   std::thread writer_thread_;
 };
 

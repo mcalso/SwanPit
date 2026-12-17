@@ -34,7 +34,7 @@ public:
   static constexpr size_t kDepthBuckets = 300;
   static constexpr size_t kPendingMarkoutCap = 65'536; // Power of 2
   static constexpr size_t kOfiRingCap = 4'096;         // Power of 2
-  static constexpr size_t kPriceHistCap = 2'048;       // Power of 2
+  static constexpr size_t kPriceHistCap = 8'192;       // Power of 2 (handles >8k ticks/s bursts)
 
   explicit TelemetryEngine(uint32_t max_accounts = 4'096) { init(max_accounts); }
 
@@ -200,9 +200,21 @@ public:
   // Returns signed 1-second price change in basis points (positive = up, negative = drop).
   [[nodiscard]] int32_t price_move_bps_1s(SimTimeNs now_ns, PriceTick now_price) const noexcept {
     if (now_price <= 0 || ph_head_ == ph_tail_) return 0;
-    const PriceTick ref_price = price_hist_[ph_head_ & (kPriceHistCap - 1)].price;
-    if (ref_price <= 0) return 0;
-    return static_cast<int32_t>(mul_div_trunc(now_price - ref_price, 10'000, ref_price));
+    uint64_t idx = ph_head_;
+    while (ph_tail_ - idx > 1) {
+      const PriceSample& next_s = price_hist_[(idx + 1) & (kPriceHistCap - 1)];
+      if (now_ns > next_s.ts_ns + kNs1s) {
+        ++idx;
+      } else {
+        break;
+      }
+    }
+    const PriceSample& ref = price_hist_[idx & (kPriceHistCap - 1)];
+    if (ref.price <= 0) return 0;
+    // Ignore stale reference samples older than 2s (e.g. across long idle pauses)
+    if (now_ns > ref.ts_ns + 2ULL * kNs1s) return 0;
+    const int64_t bps = mul_div_trunc(now_price - ref.price, 10'000, ref.price);
+    return static_cast<int32_t>(clamp_i64(bps, -100'000'000LL, 100'000'000LL));
   }
 
   [[nodiscard]] int32_t ofi_ppm() const noexcept { return cached_ofi_ppm_; }

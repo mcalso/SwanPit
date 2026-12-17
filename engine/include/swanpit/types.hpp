@@ -125,9 +125,33 @@ struct ExchangeConfig {
   return b;
 }
 
+inline constexpr PriceTick kMaxOrderPrice = 1'000'000'000'000LL;         // $10B per contract cap
+inline constexpr QtyLot kMaxOrderQty = 1'000'000'000'000LL;              // 1B contracts cap
+inline constexpr QuoteAmount kMaxSafeNotional = 4'000'000'000'000'000'000LL; // < INT64_MAX / 2
+
 [[nodiscard]] inline QuoteAmount calc_notional(PriceTick price, QtyLot qty) noexcept {
   const __int128 prod = static_cast<__int128>(price) * static_cast<__int128>(qty);
   return static_cast<QuoteAmount>(prod);
+}
+
+[[nodiscard]] inline bool calc_notional_checked(PriceTick price,
+                                                QtyLot qty,
+                                                QuoteAmount& out) noexcept {
+  if (price < 0 || qty < 0) return false;
+  const __int128 prod = static_cast<__int128>(price) * static_cast<__int128>(qty);
+  if (prod > static_cast<__int128>(kMaxSafeNotional)) {
+    return false;
+  }
+  out = static_cast<QuoteAmount>(prod);
+  return true;
+}
+
+[[nodiscard]] inline int64_t mul_div_round(int64_t a, int64_t b, int64_t d) noexcept {
+  assert(d > 0);
+  const __int128 num = static_cast<__int128>(a) * static_cast<__int128>(b);
+  const __int128 den = static_cast<__int128>(d);
+  const __int128 half = den / 2;
+  return static_cast<int64_t>(num >= 0 ? (num + half) / den : (num - half) / den);
 }
 
 // Exact mathematical floor((a * b) / d) for d > 0.
@@ -186,7 +210,7 @@ struct Fnv1a64 {
   }
 
   template <typename T>
-  void update_pod(const T& val) noexcept {
+  void update_pod(T val) noexcept {
     static_assert(std::is_trivially_copyable_v<T>);
     update(&val, sizeof(T));
   }
