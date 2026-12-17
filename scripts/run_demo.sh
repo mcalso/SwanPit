@@ -71,7 +71,15 @@ CLEANED_UP=0
 
 cleanup() {
   if [[ "$CLEANED_UP" -eq 1 ]]; then
-    return
+    # Second Ctrl+C: force kill immediately!
+    if [[ ${#PIDS[@]} -gt 0 ]]; then
+      for pid in "${PIDS[@]}"; do
+        if [[ -n "$pid" ]] && kill -0 "$pid" 2>/dev/null; then
+          kill -KILL "$pid" 2>/dev/null || true
+        fi
+      done
+    fi
+    exit 130
   fi
   CLEANED_UP=1
   echo ""
@@ -79,14 +87,35 @@ cleanup() {
   if [[ ${#PIDS[@]} -gt 0 ]]; then
     for pid in "${PIDS[@]}"; do
       if [[ -n "$pid" ]] && kill -0 "$pid" 2>/dev/null; then
-        kill -INT "$pid" 2>/dev/null || true
+        # Use SIGTERM (never ignored by backgrounded subshells in POSIX bash)
+        kill -TERM "$pid" 2>/dev/null || true
+      fi
+    done
+    # Wait up to 2.0s for graceful shutdown, then force-kill any straggler
+    for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
+      any_alive=0
+      for pid in "${PIDS[@]}"; do
+        if [[ -n "$pid" ]] && kill -0 "$pid" 2>/dev/null; then
+          any_alive=1
+          break
+        fi
+      done
+      if [[ "$any_alive" -eq 0 ]]; then
+        break
+      fi
+      sleep 0.1
+    done
+    for pid in "${PIDS[@]}"; do
+      if [[ -n "$pid" ]] && kill -0 "$pid" 2>/dev/null; then
+        kill -KILL "$pid" 2>/dev/null || true
       fi
     done
   fi
   wait 2>/dev/null || true
   echo ">>> Done."
 }
-trap cleanup EXIT INT TERM
+trap cleanup EXIT
+trap 'cleanup; exit 130' INT TERM
 
 EX_ARGS=(--eco --profile theatre --uds "$UDS_PATH" --shm "$SHM_NAME")
 SWARM_ARGS=(--provider "$PROVIDER" --clock "$CLOCK" --uds "$UDS_PATH" --shm "$SHM_NAME" --ws-port "$PORT")

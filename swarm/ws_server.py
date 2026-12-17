@@ -100,12 +100,24 @@ class SwanPitWSServer:
             try:
                 w.write(_ws_encode_frame(0x8, b""))
                 w.close()
-            except OSError:
+                if w.transport is not None:
+                    w.transport.abort()
+            except Exception:
                 pass
         self._clients.clear()
         if self._server is not None:
             self._server.close()
-            await self._server.wait_closed()
+            # Python 3.12+: wait_closed() blocks until all active client handlers finish;
+            # abort any lingering keep-alive / WS sockets and bound the wait cleanly.
+            if hasattr(self._server, "abort_clients"):
+                try:
+                    self._server.abort_clients()
+                except Exception:
+                    pass
+            try:
+                await asyncio.wait_for(self._server.wait_closed(), timeout=1.0)
+            except asyncio.TimeoutError:
+                pass
             self._server = None
 
     @property

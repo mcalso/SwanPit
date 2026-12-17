@@ -213,8 +213,14 @@ class SwarmRuntime:
             self._cog_file = None
         await self.scheduler.stop()
         if self.enable_ws:
-            await self.ws_server.stop()
-        await self.client.close()
+            try:
+                await asyncio.wait_for(self.ws_server.stop(), timeout=1.5)
+            except asyncio.TimeoutError:
+                pass
+        try:
+            await asyncio.wait_for(self.client.close(), timeout=1.0)
+        except asyncio.TimeoutError:
+            pass
 
     async def _ensure_human_whale_account(self) -> None:
         if self._human_registered:
