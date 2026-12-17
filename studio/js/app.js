@@ -1,4 +1,5 @@
 import { CumulativeDepthChart, DepthHeatmapChart, KlineChart } from "./charts.js";
+import { applyDomI18n, onLangChange, setLang, t, trStageLabel } from "./i18n.js";
 import { ReplayController } from "./replay.js";
 
 const INITIAL_DESKS = [
@@ -20,8 +21,12 @@ const state = {
   mode: "live", // live | replay
   depthView: "curve", // curve | heatmap
   ws: null,
+  connState: "connecting", // connecting | live | reconnecting | replay
   paused: false,
   clockMode: "REALTIME",
+  replayPlaying: false,
+  lastSpreadBps: 0,
+  lastEventArc: null,
   simBaseNs: null,
   lastSimTsNs: 0,
   tradeCount: 0,
@@ -69,13 +74,71 @@ function resetVisualState() {
   $("tabWire").innerHTML = "";
   $("bookAsks").innerHTML = "";
   $("bookBids").innerHTML = "";
-  $("tradeCountBadge").textContent = "0 FILLS";
-  $("liqCounterBadge").textContent = "0 LIQS";
-  $("deceptionBadge").textContent = "0 DECEPTIONS";
+  $("tradeCountBadge").textContent = `${state.tradeCount} ${t("fillsSuffix")}`;
+  $("liqCounterBadge").textContent = `${state.liqCount} ${t("liqsSuffix")}`;
+  $("deceptionBadge").textContent = `${state.deceptionCount} ${t("deceptionsSuffix")}`;
   $("thoughtCount").textContent = "0";
-  $("peakEvapBadge").textContent = "PEAK EVAP 0.0%";
+  $("peakEvapBadge").textContent = `${t("peakEvapPrefix")} 0.0%`;
+  state.lastSpreadBps = 0;
+  state.lastEventArc = null;
+  if ($("eventArcBar")) $("eventArcBar").classList.add("hidden");
   updateSentimentBar(0);
   renderLeaderboard();
+  refreshDynamicI18n();
+}
+
+function renderEventArc(data) {
+  const bar = $("eventArcBar");
+  if (!bar) return;
+  if (!data || !data.active) {
+    bar.classList.add("hidden");
+    return;
+  }
+  bar.classList.remove("hidden");
+  const resolved = !data.has_next;
+  bar.classList.toggle("arc-resolved", resolved);
+  const curLbl = trStageLabel(data.stage_label);
+  const nextLbl = trStageLabel(data.next_label);
+  if (resolved) {
+    $("arcStatusText").textContent = `${t("arcStage")} ${data.stage_idx}/${data.total_stages} · ${curLbl} ✓`;
+    $("btnArcNext").classList.add("hidden");
+    $("btnArcCancel").textContent = t("arcClose");
+  } else {
+    $("arcStatusText").textContent = `${t("arcStage")} ${data.stage_idx}/${data.total_stages}: ${curLbl} → ${nextLbl} (${Number(data.next_in_s || 0).toFixed(0)}s)`;
+    $("btnArcNext").classList.remove("hidden");
+    $("btnArcNext").textContent = `${nextLbl} ▶`;
+    $("btnArcCancel").textContent = t("arcHold");
+  }
+}
+
+function refreshDynamicI18n() {
+  const connMap = {
+    connecting: "connConnecting",
+    live: "connLive",
+    reconnecting: "connReconnecting",
+    replay: "connReplay",
+  };
+  $("connPill").textContent = t(connMap[state.connState] || "connConnecting");
+
+  if (state.mode === "replay") {
+    $("clockModePill").textContent = t("clockDeterministic");
+  } else {
+    $("clockModePill").textContent = t(state.clockMode === "ELASTIC_BARRIER" ? "clockBarrier" : "clockRealtime");
+  }
+  $("btnClockPause").textContent = t(state.paused ? "btnResume" : "btnPause");
+  $("btnClockModeToggle").textContent = t(state.clockMode === "ELASTIC_BARRIER" ? "btnRealtime" : "btnBarrier");
+  $("btnReplayPlay").textContent = t(state.replayPlaying ? "btnPause" : "btnPlay");
+  $("bookSpreadMid").textContent = `${t("spreadLabel")} ${state.lastSpreadBps.toFixed(2)} bps`;
+  $("tradeCountBadge").textContent = `${state.tradeCount} ${t("fillsSuffix")}`;
+  $("liqCounterBadge").textContent = `${state.liqCount} ${t("liqsSuffix")}`;
+  $("deceptionBadge").textContent = `${state.deceptionCount} ${t("deceptionsSuffix")}`;
+  $("peakEvapBadge").textContent = `${t("peakEvapPrefix")} ${state.peakEvapPct.toFixed(1)}%`;
+  updateSentimentBar(state.crowdSentiment);
+  renderLeaderboard();
+  renderEventArc(state.lastEventArc);
+  kline.render(true);
+  if (state.depthView === "curve") depthCurve.render(true);
+  else heatmap.render(true);
 }
 
 function formatSimTime(ns) {
@@ -131,8 +194,9 @@ function renderBook(snap) {
     .join("");
 
   const mid = snap.mid_price || snap.mark_price || 0;
+  state.lastSpreadBps = snap.spread_bps || 0;
   $("bookMidPrice").textContent = `$${mid.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
-  $("bookSpreadMid").textContent = `SPREAD ${(snap.spread_bps || 0).toFixed(2)} bps`;
+  $("bookSpreadMid").textContent = `${t("spreadLabel")} ${state.lastSpreadBps.toFixed(2)} bps`;
   const obi = snap.obi || 0;
   const obiEl = $("obiBadge");
   obiEl.textContent = `OBI ${obi >= 0 ? "+" : ""}${obi.toFixed(2)}`;
@@ -149,8 +213,8 @@ function renderLeaderboard() {
     .map((r) => {
       const pnlCls = r.pnl_pct >= 0 ? "up" : "down";
       const stHtml = r.eliminated
-        ? `<span class="st-dead">LIQ</span>`
-        : `<span class="st-alive">LIVE</span>`;
+        ? `<span class="st-dead">${t("stDead")}</span>`
+        : `<span class="st-alive">${t("stAlive")}</span>`;
       const eqStr =
         r.equity_usd >= 1_000_000
           ? `$${(r.equity_usd / 1_000_000).toFixed(2)}M`
@@ -170,7 +234,7 @@ function renderLeaderboard() {
 function updateSentimentBar(sent) {
   state.crowdSentiment = Math.max(-1, Math.min(1, sent));
   const el = $("sentimentReadout");
-  el.textContent = `SENT ${sent >= 0 ? "+" : ""}${sent.toFixed(2)}`;
+  el.textContent = `${t("sentPrefix")} ${sent >= 0 ? "+" : ""}${sent.toFixed(2)}`;
   el.className = `mono ${sent < -0.25 ? "down" : sent > 0.25 ? "up" : ""}`;
   const bar = $("sentimentBar");
   const pct = Math.abs(state.crowdSentiment) * 50;
@@ -236,7 +300,7 @@ function ingestEvent(type, data, isFastForward = false) {
     const evap = data.liq_evap_pct || 0;
     if (evap > state.peakEvapPct) {
       state.peakEvapPct = evap;
-      $("peakEvapBadge").textContent = `PEAK EVAP ${state.peakEvapPct.toFixed(1)}%`;
+      $("peakEvapBadge").textContent = `${t("peakEvapPrefix")} ${state.peakEvapPct.toFixed(1)}%`;
     }
     const evapEl = $("kpiEvap");
     evapEl.textContent = `${evap.toFixed(1)}%`;
@@ -251,12 +315,12 @@ function ingestEvent(type, data, isFastForward = false) {
     if (c) {
       $("ohlcReadout").textContent = `O ${c.open.toFixed(1)} H ${c.high.toFixed(1)} L ${c.low.toFixed(1)} C ${c.close.toFixed(1)}`;
     }
-    $("tradeCountBadge").textContent = `${state.tradeCount} FILLS`;
+    $("tradeCountBadge").textContent = `${state.tradeCount} ${t("fillsSuffix")}`;
     if (!isFastForward) {
       const row = document.createElement("div");
       const cls = data.side === "buy" ? "up" : "down";
       row.className = "tape-row";
-      row.innerHTML = `<span class="muted">${formatSimTime(data.sim_ts_ns)}</span><span class="${cls}">${data.price.toFixed(2)}</span><span>${data.qty.toFixed(2)}</span><span class="${cls}">${data.side.toUpperCase()}</span>`;
+      row.innerHTML = `<span class="muted">${formatSimTime(data.sim_ts_ns)}</span><span class="${cls}">${data.price.toFixed(2)}</span><span>${data.qty.toFixed(2)}</span><span class="${cls}">${data.side === "buy" ? t("sideBuy") : t("sideSell")}</span>`;
       prependLimited($("tapeList"), row, 65);
     }
     return;
@@ -264,7 +328,7 @@ function ingestEvent(type, data, isFastForward = false) {
 
   if (type === "liquidation") {
     state.liqCount += 1;
-    $("liqCounterBadge").textContent = `${state.liqCount} LIQS`;
+    $("liqCounterBadge").textContent = `${state.liqCount} ${t("liqsSuffix")}`;
     kline.addMarker(data.sim_ts_ns, "liquidation", data.exec_price, `LIQ ${data.agent_id}`);
     const bs = data.total_backstop_usd || 0;
     const bsEl = $("kpiBackstop");
@@ -350,25 +414,8 @@ function ingestEvent(type, data, isFastForward = false) {
   }
 
   if (type === "event_arc") {
-    const bar = $("eventArcBar");
-    if (!bar) return;
-    if (!data.active) {
-      bar.classList.add("hidden");
-      return;
-    }
-    bar.classList.remove("hidden");
-    const resolved = !data.has_next;
-    bar.classList.toggle("arc-resolved", resolved);
-    if (resolved) {
-      $("arcStatusText").textContent = `STAGE ${data.stage_idx}/${data.total_stages} · ${data.stage_label} ✓`;
-      $("btnArcNext").classList.add("hidden");
-      $("btnArcCancel").textContent = "CLOSE ×";
-    } else {
-      $("arcStatusText").textContent = `STAGE ${data.stage_idx}/${data.total_stages}: ${data.stage_label} → ${data.next_label} (${Number(data.next_in_s || 0).toFixed(0)}s)`;
-      $("btnArcNext").classList.remove("hidden");
-      $("btnArcNext").textContent = `${data.next_label} ▶`;
-      $("btnArcCancel").textContent = "HOLD ×";
-    }
+    state.lastEventArc = data;
+    renderEventArc(data);
     return;
   }
 
@@ -408,7 +455,7 @@ function ingestEvent(type, data, isFastForward = false) {
 
   if (type === "deception_highlight") {
     state.deceptionCount += 1;
-    $("deceptionBadge").textContent = `${state.deceptionCount} DECEPTIONS`;
+    $("deceptionBadge").textContent = `${state.deceptionCount} ${t("deceptionsSuffix")}`;
     const card = document.createElement("div");
     card.className = "feed-card deception-card";
     card.innerHTML = `<div class="card-meta"><span class="card-author warn">⚡ TWO-FACED DECEPTION: ${data.agent_id}</span><span>ACTUAL ${(data.actual_side || "").toUpperCase()}</span></div><div class="card-body"></div>`;
@@ -442,8 +489,9 @@ function connectLiveWS() {
   state.ws = ws;
 
   ws.onopen = () => {
+    state.connState = "live";
     const pill = $("connPill");
-    pill.textContent = "LIVE IPC";
+    pill.textContent = t("connLive");
     pill.className = "pill pill-live";
   };
 
@@ -457,8 +505,9 @@ function connectLiveWS() {
 
   ws.onclose = () => {
     if (state.mode === "live") {
+      state.connState = "reconnecting";
       const pill = $("connPill");
-      pill.textContent = "RECONNECTING";
+      pill.textContent = t("connReconnecting");
       pill.className = "pill pill-warn";
       setTimeout(() => {
         if (state.mode === "live") connectLiveWS();
@@ -479,7 +528,8 @@ const replayCtrl = new ReplayController({
   onReset: () => resetVisualState(),
   onEvent: (type, data, isFF) => ingestEvent(type, data, isFF),
   onStatus: ({ playing, ratio, elapsedSec, durationSec }) => {
-    $("btnReplayPlay").textContent = playing ? "PAUSE" : "PLAY";
+    state.replayPlaying = playing;
+    $("btnReplayPlay").textContent = t(playing ? "btnPause" : "btnPlay");
     $("replayScrubber").value = String(Math.round(ratio * 1000));
     $("replayTimeLabel").textContent = `${elapsedSec.toFixed(1)}s / ${durationSec.toFixed(1)}s`;
     if (replayCtrl.bundle && replayCtrl.bundle.events.length) {
@@ -548,12 +598,14 @@ function switchMode(newMode) {
       state.ws.close();
       state.ws = null;
     }
-    $("connPill").textContent = "REPLAY MODE";
+    state.connState = "replay";
+    $("connPill").textContent = t("connReplay");
     $("connPill").className = "pill pill-neutral";
-    $("clockModePill").textContent = "DETERMINISTIC";
+    $("clockModePill").textContent = t("clockDeterministic");
     resetVisualState();
     populateReplaySelector(true);
   } else {
+    state.connState = "connecting";
     replayCtrl.pause();
     resetVisualState();
     connectLiveWS();
@@ -578,6 +630,11 @@ function buildLocalAutopsyFallback() {
 // ---------------- UI Event Listeners ----------------
 
 function bindEvents() {
+  document.querySelectorAll(".lang-btn[data-lang]").forEach((btn) => {
+    btn.onclick = () => setLang(btn.dataset.lang);
+  });
+  onLangChange(() => refreshDynamicI18n());
+
   $("btnModeLive").onclick = () => switchMode("live");
   $("btnModeReplay").onclick = () => switchMode("replay");
 
@@ -685,15 +742,15 @@ function bindEvents() {
   // Clock Controls
   $("btnClockPause").onclick = () => {
     state.paused = !state.paused;
-    $("btnClockPause").textContent = state.paused ? "RESUME" : "PAUSE";
+    $("btnClockPause").textContent = t(state.paused ? "btnResume" : "btnPause");
     sendGodCmd({ cmd: "clock_control", action: state.paused ? "pause" : "resume" });
   };
 
   $("btnClockModeToggle").onclick = () => {
     const next = state.clockMode === "REALTIME" ? "barrier" : "realtime";
     state.clockMode = next === "barrier" ? "ELASTIC_BARRIER" : "REALTIME";
-    $("clockModePill").textContent = state.clockMode;
-    $("btnClockModeToggle").textContent = next === "barrier" ? "REALTIME" : "BARRIER";
+    $("clockModePill").textContent = t(next === "barrier" ? "clockBarrier" : "clockRealtime");
+    $("btnClockModeToggle").textContent = t(next === "barrier" ? "btnRealtime" : "btnBarrier");
     sendGodCmd({ cmd: "clock_control", action: "mode", mode: next });
   };
 
@@ -742,9 +799,9 @@ function bindEvents() {
   $("btnCloseAutopsy").onclick = () => $("autopsyModal").classList.add("hidden");
   $("btnCopyAutopsy").onclick = () => {
     navigator.clipboard?.writeText(state.lastAutopsyMarkdown);
-    $("btnCopyAutopsy").textContent = "COPIED!";
+    $("btnCopyAutopsy").textContent = t("btnCopied");
     setTimeout(() => {
-      $("btnCopyAutopsy").textContent = "COPY MD";
+      $("btnCopyAutopsy").textContent = t("btnCopyMd");
     }, 1200);
   };
   $("btnDownloadAutopsy").onclick = () => {
@@ -774,6 +831,7 @@ function startRenderLoop() {
 }
 
 async function boot() {
+  applyDomI18n();
   resetVisualState();
   bindEvents();
   startRenderLoop();

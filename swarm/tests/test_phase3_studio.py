@@ -74,7 +74,7 @@ class TestPhase3StudioAndReplay(unittest.TestCase):
                 self.assertIn("text/html", ct)
                 self.assertIn(b"SWAN<span>PIT</span>", body)
 
-                for asset in ("/styles.css", "/js/app.js", "/js/charts.js", "/js/replay.js"):
+                for asset in ("/styles.css", "/js/i18n.js", "/js/app.js", "/js/charts.js", "/js/replay.js"):
                     st, _ct, body = await asyncio.to_thread(_get, asset)
                     self.assertEqual(st, 200, f"Failed asset {asset}")
                     self.assertGreater(len(body), 200)
@@ -106,7 +106,7 @@ class TestPhase3StudioAndReplay(unittest.TestCase):
         node_bin = "/opt/homebrew/bin/node"
         if not os.path.exists(node_bin):
             node_bin = "node"
-        for js_file in ("charts.js", "replay.js", "app.js"):
+        for js_file in ("i18n.js", "charts.js", "replay.js", "app.js"):
             path = os.path.join(REPO_ROOT, "studio", "js", js_file)
             res = subprocess.run(
                 [node_bin, "--check", path], capture_output=True, text=True, check=False

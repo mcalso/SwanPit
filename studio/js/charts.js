@@ -7,6 +7,8 @@
  *  3. DepthHeatmapChart: Optional time x price L2 depth heatmap view.
  */
 
+import { t } from "./i18n.js";
+
 function fmtTimeSec(totalSec) {
   const s = Math.max(0, totalSec);
   const mins = Math.floor(s / 60);
@@ -473,7 +475,7 @@ export class KlineChart {
     if (candles.length === 0) {
       ctx.fillStyle = "#475569";
       ctx.font = "11px JetBrains Mono, monospace";
-      ctx.fillText("Waiting for endogenous fills from swanpit-exchange...", 16, H / 2);
+      ctx.fillText(t("canvasWaitFills"), 16, H / 2);
       ctx.restore();
       this._dirty = false;
       return;
@@ -586,7 +588,7 @@ export class KlineChart {
             ? "rgba(245, 158, 11, 0.16)"
             : "rgba(56, 189, 248, 0.14)";
         const textCol = isBull ? "#10b981" : isAudit ? "#f59e0b" : "#38bdf8";
-        const tag = m.label || (isBull ? "RESUME" : isAudit ? "AUDIT" : "WIRE");
+        const tag = isBull ? t("wireResumeTag") : isAudit ? t("wireAuditTag") : t("wireShockTag");
 
         ctx.save();
         ctx.strokeStyle = strokeCol;
@@ -845,7 +847,7 @@ export class CumulativeDepthChart {
     if (!snap || (!snap.mid_price && !snap.mark_price)) {
       ctx.fillStyle = "#475569";
       ctx.font = "10.5px JetBrains Mono, monospace";
-      ctx.fillText("Waiting for L2 order book depth...", 14, H / 2);
+      ctx.fillText(t("canvasWaitDepth"), 14, H / 2);
       ctx.restore();
       this._dirty = false;
       return;
@@ -959,7 +961,7 @@ export class CumulativeDepthChart {
       ctx.fillRect(padL, padT, midX - padL, plotH);
       ctx.fillStyle = "#fb7185";
       ctx.font = "bold 10.5px JetBrains Mono, monospace";
-      ctx.fillText("⚠ BID VACUUM (0 DEPTH)", padL + 16, padT + plotH * 0.54);
+      ctx.fillText(t("canvasBidVacuum"), padL + 16, padT + plotH * 0.54);
     }
 
     // Draw Right Crimson Ask Mountain (step area)
@@ -1005,7 +1007,7 @@ export class CumulativeDepthChart {
       ctx.fillRect(midX, padT, W - padR - midX, plotH);
       ctx.fillStyle = "#fb7185";
       ctx.font = "bold 10.5px JetBrains Mono, monospace";
-      ctx.fillText("⚠ ASK VACUUM (0 DEPTH)", midX + 16, padT + plotH * 0.54);
+      ctx.fillText(t("canvasAskVacuum"), midX + 16, padT + plotH * 0.54);
     }
 
     // Bottom X-axis price ticks (5 symmetric labels centered on MID)
@@ -1014,28 +1016,28 @@ export class CumulativeDepthChart {
     const ticks = [
       { p: minP + maxDist * 0.1, lbl: `$${(minP + maxDist * 0.1).toFixed(0)}` },
       { p: minP + maxDist * 0.55, lbl: `$${(minP + maxDist * 0.55).toFixed(0)}` },
-      { p: mid, lbl: `MID $${mid.toFixed(1)}`, hi: true },
+      { p: mid, lbl: `${t("canvasMid")} $${mid.toFixed(1)}`, hi: true },
       { p: maxP - maxDist * 0.55, lbl: `$${(maxP - maxDist * 0.55).toFixed(0)}` },
       { p: maxP - maxDist * 0.1, lbl: `$${(maxP - maxDist * 0.1).toFixed(0)}` },
     ];
-    for (const t of ticks) {
-      const tx = xOf(t.p);
-      ctx.fillStyle = t.hi ? "#e2e8f0" : "#64748b";
-      const tw = ctx.measureText(t.lbl).width;
-      ctx.fillText(t.lbl, Math.max(padL, Math.min(W - padR - tw, tx - tw / 2)), H - 5);
+    for (const tk of ticks) {
+      const tx = xOf(tk.p);
+      ctx.fillStyle = tk.hi ? "#e2e8f0" : "#64748b";
+      const tw = ctx.measureText(tk.lbl).width;
+      ctx.fillText(tk.lbl, Math.max(padL, Math.min(W - padR - tw, tx - tw / 2)), H - 5);
     }
 
     // Legend & Live Evacuation Warning Banner
     ctx.font = "9.5px JetBrains Mono, monospace";
     ctx.fillStyle = "#10b981";
-    ctx.fillText(`BIDS ${cumB.toFixed(1)} lots ($${((cumB * mid) / 1000).toFixed(0)}k)`, padL + 6, 12);
-    const askTxt = `ASKS ${cumA.toFixed(1)} lots ($${((cumA * mid) / 1000).toFixed(0)}k)`;
+    ctx.fillText(`${t("canvasBids")} ${cumB.toFixed(1)} ${t("canvasLots")} ($${((cumB * mid) / 1000).toFixed(0)}k)`, padL + 6, 12);
+    const askTxt = `${t("canvasAsks")} ${cumA.toFixed(1)} ${t("canvasLots")} ($${((cumA * mid) / 1000).toFixed(0)}k)`;
     ctx.fillStyle = "#f43f5e";
     ctx.fillText(askTxt, W - padR - ctx.measureText(askTxt).width - 4, 12);
 
     const evap = snap.liq_evap_pct || 0;
     if (evap >= 25) {
-      const warnTxt = `⚡ LIQUIDITY EVAPORATED ${evap.toFixed(0)}%`;
+      const warnTxt = `${t("canvasLiqEvap")} ${evap.toFixed(0)}%`;
       const wt = ctx.measureText(warnTxt).width + 12;
       const wx = midX - wt / 2;
       ctx.fillStyle = evap >= 60 ? "rgba(244, 63, 94, 0.25)" : "rgba(245, 158, 11, 0.22)";
@@ -1068,7 +1070,7 @@ export class CumulativeDepthChart {
       ctx.stroke();
       ctx.restore();
 
-      const tip = `${isBidSide ? "BID" : "ASK"} @ $${hp.toFixed(1)} · Cum ${matchCum.toFixed(1)} lots ($${((matchCum * hp) / 1000).toFixed(0)}k)`;
+      const tip = `${isBidSide ? t("canvasBid") : t("canvasAsk")} @ $${hp.toFixed(1)} · ${t("canvasCum")} ${matchCum.toFixed(1)} ${t("canvasLots")} ($${((matchCum * hp) / 1000).toFixed(0)}k)`;
       const tw = ctx.measureText(tip).width + 12;
       const tx = Math.min(W - padR - tw - 4, Math.max(padL + 4, this.hoverX - tw / 2));
       ctx.fillStyle = "rgba(11, 16, 24, 0.94)";
