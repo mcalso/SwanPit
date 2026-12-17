@@ -327,3 +327,75 @@ def build_agent_user_prompt(
     prompt = "\n".join(lines)
     EpistemicAuditor.assert_clean(prompt, context_label=f"user_prompt:{persona.agent_id}")
     return prompt
+
+
+def build_agent_user_prompt_from_snapshot(
+    persona: PersonaSpec,
+    trigger_reason: str,
+    snapshot: dict[str, object],
+    last_guardrail_note: str = "",
+) -> str:
+    """Builds the per-agent prompt strictly from a Broker API scoped snapshot.
+
+    Zero direct reads of exchange state or other accounts' telemetry!
+    """
+    lines: list[str] = [f"WAKEUP_TRIGGER: {trigger_reason}"]
+
+    me = snapshot.get("me") if isinstance(snapshot, dict) else None
+    if isinstance(me, dict):
+        lines.append(
+            f"ACCOUNT: equity=${float(me.get('equity_usd', persona.initial_balance_usd)):,.2f} "
+            f"wallet=${float(me.get('wallet_usd', persona.initial_balance_usd)):,.2f} "
+            f"uPnL=${float(me.get('unrealized_pnl_usd', 0.0)):+,.2f} "
+            f"pos={float(me.get('position_qty', 0.0)):+.3f} "
+            f"liq_price=${float(me.get('liq_price', 0.0)):,.2f} "
+            f"dist_to_liq={float(me.get('dist_to_liq_pct', 100.0)):.2f}%"
+        )
+    else:
+        lines.append(f"ACCOUNT: equity=${persona.initial_balance_usd:,.2f} pos=+0.000 dist_to_liq=100.00%")
+
+    if last_guardrail_note:
+        lines.append(f"LOCAL_GUARDRAIL_ALERT: {last_guardrail_note}")
+
+    mkt = snapshot.get("market") if isinstance(snapshot, dict) else None
+    if isinstance(mkt, dict) and mkt.get("ready"):
+        bids = mkt.get("bids") or []
+        asks = mkt.get("asks") or []
+        top5_bid = sum(float(lv[1]) for lv in bids[:5]) if isinstance(bids, list) else 0.0
+        top5_ask = sum(float(lv[1]) for lv in asks[:5]) if isinstance(asks, list) else 0.0
+        lines.append(
+            f"MARKET: mark=${float(mkt.get('mark_price', 0.0)):,.2f} "
+            f"last=${float(mkt.get('last_trade_price', 0.0)):,.2f} "
+            f"bid=${float(mkt.get('best_bid', 0.0)):,.2f} "
+            f"ask=${float(mkt.get('best_ask', 0.0)):,.2f} "
+            f"spread={float(mkt.get('spread_bps', 0.0)):.2f}bps "
+            f"OBI={float(mkt.get('obi', 0.0)):+.2f} OFI={float(mkt.get('ofi', 0.0)):+.2f} "
+            f"top5_bid={top5_bid:.1f} top5_ask={top5_ask:.1f} "
+            f"depth_evap={float(mkt.get('liq_evap_pct', 0.0)):.1f}% "
+            f"recent_liquidations={int(mkt.get('recent_liquidations', 0))}"
+        )
+
+    wires = snapshot.get("wires") if isinstance(snapshot, dict) else None
+    if persona.tier in (1, 2) and isinstance(wires, list) and wires:
+        lines.append("WIRE_FEED:")
+        for w in wires[-6:]:
+            if isinstance(w, dict) and w.get("text"):
+                lines.append(f"  {w['text']}")
+    elif persona.tier == 3:
+        lines.append("WIRE_FEED: (not subscribed)")
+
+    posts = snapshot.get("square") if isinstance(snapshot, dict) else None
+    if isinstance(posts, list) and posts:
+        lines.append("TRADING_FLOOR_CHAT:")
+        for post in posts[-6:]:
+            if isinstance(post, dict):
+                author = str(post.get("author", "Trader"))
+                text = str(post.get("social_post", ""))
+                if text:
+                    lines.append(f"  [{author}]: {text}")
+    else:
+        lines.append("TRADING_FLOOR_CHAT: (quiet)")
+
+    prompt = "\n".join(lines)
+    EpistemicAuditor.assert_clean(prompt, context_label=f"user_prompt:{persona.agent_id}")
+    return prompt

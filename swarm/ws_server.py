@@ -19,6 +19,7 @@ import time
 import urllib.parse
 from typing import Any, Awaitable, Callable, Optional
 
+from .broker import AgentBrokerGateway, BrokerError
 from .replay_reader import list_replay_files, load_replay_bundle, resolve_replay_path
 
 _WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
@@ -73,6 +74,7 @@ class SwanPitWSServer:
         studio_dir: str = _DEFAULT_STUDIO_DIR,
         replays_dir: str = _DEFAULT_REPLAYS_DIR,
         live_mode: bool = True,
+        broker: Optional[AgentBrokerGateway] = None,
     ) -> None:
         self.host = host
         self.port = port
@@ -81,6 +83,7 @@ class SwanPitWSServer:
         self.studio_dir = studio_dir
         self.replays_dir = replays_dir
         self.live_mode = live_mode
+        self.broker = broker
         self.session_id = f"sp-{int(time.time() * 1000)}"
 
         self._server: Optional[asyncio.base_events.Server] = None
@@ -175,8 +178,16 @@ class SwanPitWSServer:
                 await self._serve_websocket(reader, writer, ws_key)
                 return
 
-            # Otherwise serve Studio HTTP static assets & REST replay APIs
-            await self._serve_http(writer, method, target)
+            body_bytes = b""
+            content_len = int(headers.get("content-length", "0") or "0")
+            if content_len > 0:
+                if content_len > 65_536:
+                    await self._send_http(writer, "413 Payload Too Large", "application/json", b'{"error":"Body too large"}')
+                    return
+                body_bytes = await reader.readexactly(content_len)
+
+            # Serve Studio HTTP static assets, REST replay APIs, and /v1/* Agent Broker Gateway
+            await self._serve_http(writer, method, target, headers, body_bytes)
         except (asyncio.IncompleteReadError, ConnectionError, OSError, asyncio.CancelledError):
             pass
         finally:
@@ -232,24 +243,38 @@ class SwanPitWSServer:
                         writer.write(_ws_encode_frame(0x1, raw))
                         await writer.drain()
 
-    async def _serve_http(self, writer: asyncio.StreamWriter, method: str, target: str) -> None:
-        if method != "GET":
-            await self._send_http(writer, "405 Method Not Allowed", "text/plain", b"Method Not Allowed")
-            return
-
+    async def _serve_http(
+        self,
+        writer: asyncio.StreamWriter,
+        method: str,
+        target: str,
+        headers: dict[str, str],
+        body_bytes: bytes,
+    ) -> None:
         parsed = urllib.parse.urlsplit(target)
         path = parsed.path
         query = urllib.parse.parse_qs(parsed.query)
 
+        # ---- Per-Account Isolated Broker API Gateway (/v1/*) ----
+        if path.startswith("/v1/"):
+            await self._serve_broker_api(writer, method, path, query, headers, body_bytes)
+            return
+
+        if method != "GET":
+            await self._send_http(writer, "405 Method Not Allowed", "text/plain", b"Method Not Allowed")
+            return
+
         if path == "/api/health":
-            body = json.dumps(
-                {
-                    "status": "ok",
-                    "live_mode": self.live_mode,
-                    "ws_clients": self.client_count,
-                    "session_id": self.session_id,
-                }
-            ).encode("utf-8")
+            payload: dict[str, Any] = {
+                "status": "ok",
+                "live_mode": self.live_mode,
+                "ws_clients": self.client_count,
+                "session_id": self.session_id,
+                "broker_enabled": self.broker is not None,
+            }
+            if self.broker is not None:
+                payload["broker"] = self.broker.stats()
+            body = json.dumps(payload).encode("utf-8")
             await self._send_http(writer, "200 OK", "application/json; charset=utf-8", body)
             return
 
@@ -296,6 +321,129 @@ class SwanPitWSServer:
         with open(file_path, "rb") as fh:
             data = fh.read()
         await self._send_http(writer, "200 OK", ctype, data)
+
+    async def _serve_broker_api(
+        self,
+        writer: asyncio.StreamWriter,
+        method: str,
+        path: str,
+        query: dict[str, list[str]],
+        headers: dict[str, str],
+        body_bytes: bytes,
+    ) -> None:
+        status_text_map = {
+            200: "200 OK",
+            400: "400 Bad Request",
+            401: "401 Unauthorized",
+            403: "403 Forbidden",
+            404: "404 Not Found",
+            405: "405 Method Not Allowed",
+            409: "409 Conflict",
+            503: "503 Service Unavailable",
+        }
+        if self.broker is None:
+            await self._send_http(
+                writer,
+                "503 Service Unavailable",
+                "application/json; charset=utf-8",
+                b'{"error":"Broker API unavailable in offline replay mode"}',
+            )
+            return
+
+        auth = headers.get("authorization") or headers.get("x-api-key")
+        req_json: dict[str, Any] = {}
+        if body_bytes:
+            try:
+                parsed_body = json.loads(body_bytes.decode("utf-8"))
+                if isinstance(parsed_body, dict):
+                    req_json = parsed_body
+            except json.JSONDecodeError:
+                await self._send_http(
+                    writer,
+                    "400 Bad Request",
+                    "application/json; charset=utf-8",
+                    b'{"error":"Invalid JSON request body"}',
+                )
+                return
+
+        try:
+            res: dict[str, Any]
+            if method == "GET" and path == "/v1/me":
+                res = self.broker.get_my_account(auth)
+            elif method == "GET" and path == "/v1/market":
+                res = self.broker.get_public_market(auth)
+            elif method == "GET" and path == "/v1/wire":
+                res = self.broker.get_wire_feed(auth, respect_delay=True)
+            elif method == "GET" and path == "/v1/square":
+                limit = int((query.get("limit") or ["6"])[0])
+                res = self.broker.get_square(auth, limit=limit)
+            elif method == "GET" and path == "/v1/snapshot":
+                res = self.broker.get_scoped_snapshot(auth, respect_wire_delay=True)
+            elif method == "POST" and path == "/v1/arena/register":
+                res = await self.broker.register_external_agent(
+                    agent_id=str(req_json.get("agent_id", "")),
+                    tier=int(req_json.get("tier", 2)),
+                    initial_balance_usd=int(req_json.get("initial_balance_usd", 500_000)),
+                    max_leverage=int(req_json.get("max_leverage", 5)),
+                )
+            elif method == "POST" and path == "/v1/orders":
+                # NOTE: Any client-supplied account_id in req_json is completely ignored!
+                res = await self.broker.submit_order(
+                    auth,
+                    side=str(req_json.get("side", "")),
+                    order_type=str(req_json.get("order_type", "market")),
+                    qty=req_json.get("qty"),
+                    size_pct=req_json.get("size_pct"),
+                    price=req_json.get("price"),
+                    price_offset_bps=float(req_json.get("price_offset_bps", 0.0)),
+                    reduce_only=bool(req_json.get("reduce_only", False)),
+                )
+            elif method == "POST" and path == "/v1/cancel_all":
+                res = await self.broker.cancel_all(auth)
+            elif method == "POST" and path == "/v1/guardrail":
+                res = await self.broker.set_guardrail(
+                    auth,
+                    stop_loss_tick=int(req_json.get("stop_loss_tick", 0)),
+                    take_profit_tick=int(req_json.get("take_profit_tick", 0)),
+                    panic_drop_bps_1s=int(req_json.get("panic_drop_bps_1s", 0)),
+                    pull_if_spread_bps_gt=int(req_json.get("pull_if_spread_bps_gt", 0)),
+                    exit_ratio_ppm=int(round(float(req_json.get("exit_ratio", 1.0)) * 1_000_000)),
+                    cooldown_ms=int(req_json.get("cooldown_ms", 1000)),
+                )
+            elif method == "POST" and path == "/v1/mm/params":
+                res = await self.broker.update_mm_params(
+                    auth,
+                    regime_mode=str(req_json.get("regime_mode", "NORMAL")),
+                    base_spread_bps_x100=int(round(float(req_json.get("base_spread_bps", 2.5)) * 100)),
+                    spread_mult_ppm=int(round(float(req_json.get("spread_mult", 1.0)) * 1_000_000)),
+                    inventory_skew_gamma_ppm=int(round(float(req_json.get("gamma", 0.15)) * 1_000_000)),
+                    depth_scale_ppm=int(round(float(req_json.get("depth_scale", 1.0)) * 1_000_000)),
+                    toxicity_threshold_ppm=int(round(float(req_json.get("toxicity_threshold", 0.7)) * 1_000_000)),
+                )
+            elif method == "POST" and path == "/v1/square":
+                res = await self.broker.post_square(
+                    auth,
+                    text=str(req_json.get("text", "")),
+                    sentiment=float(req_json.get("sentiment", 0.0)),
+                )
+            else:
+                await self._send_http(
+                    writer,
+                    "404 Not Found",
+                    "application/json; charset=utf-8",
+                    b'{"error":"Unknown /v1 broker route or method"}',
+                )
+                return
+
+            payload = json.dumps(res, ensure_ascii=False).encode("utf-8")
+            await self._send_http(writer, "200 OK", "application/json; charset=utf-8", payload)
+        except BrokerError as exc:
+            st_line = status_text_map.get(exc.status_code, f"{exc.status_code} Error")
+            err = json.dumps({"error": exc.message, "status": exc.status_code}, ensure_ascii=False).encode("utf-8")
+            await self._send_http(writer, st_line, "application/json; charset=utf-8", err)
+        except (ValueError, TypeError) as exc:
+            err = json.dumps({"error": str(exc), "status": 400}, ensure_ascii=False).encode("utf-8")
+            await self._send_http(writer, "400 Bad Request", "application/json; charset=utf-8", err)
 
     @staticmethod
     async def _send_http(

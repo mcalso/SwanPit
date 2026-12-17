@@ -483,17 +483,26 @@ html, body {
   flex-wrap: wrap;
 }
 
+.arc-list {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  max-height: 76px;
+  overflow-y: auto;
+}
+
 .arc-bar {
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 6px;
-  padding: 3px 7px;
+  padding: 2.5px 7px;
   border-radius: 3px;
   background: rgba(245, 158, 11, 0.08);
   border: 1px solid rgba(245, 158, 11, 0.35);
-  font-size: 9.5px;
+  font-size: 9.2px;
   color: #fde68a;
+  flex-shrink: 0;
 }
 .arc-bar.arc-resolved {
   background: rgba(16, 185, 129, 0.1);
@@ -509,6 +518,9 @@ html, body {
   display: inline-flex;
   gap: 4px;
   flex-shrink: 0;
+}
+.chip.arc-active {
+  box-shadow: 0 0 0 1px rgba(245, 158, 11, 0.8);
 }
 
 .input-row { flex-wrap: nowrap; }

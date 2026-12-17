@@ -28,9 +28,10 @@ from .client.wire import (
     TradeEvent,
     UpdateMMParamsReq,
 )
+from .broker import AgentBrokerGateway, AgentScaffoldClient
 from .isolation import AmbientNoiseFeed, NewsWireFormatter, WireBulletin
 from .llm_router import LLMRouter
-from .personas.catalog import PersonaSpec, build_agent_user_prompt
+from .personas.catalog import PersonaSpec, build_agent_user_prompt, build_agent_user_prompt_from_snapshot
 from .social_bus import MarketSquareBus
 from .validator import ValidatedDecision, validate_decision
 
@@ -92,6 +93,14 @@ class SwarmScheduler:
         self.peak_liq_evap_pct: float = 0.0
         self.peak_spread_bps: float = 0.0
         self.manual_mm_override_until_ns: int = 0
+        self.ongoing_crises_provider: Optional[Callable[[], list[WireBulletin]]] = None
+
+        # Hard Per-Account API_KEY Broker Gateway + thin per-agent scaffolds
+        self.broker = AgentBrokerGateway(self)
+        issued_keys = self.broker.issue_builtin_credentials()
+        self.scaffolds: dict[str, AgentScaffoldClient] = {
+            aid: AgentScaffoldClient(self.broker, key) for aid, key in issued_keys.items()
+        }
 
         self._sim_ts_ns: int = 0
         self._barrier_seq: int = 0
@@ -101,6 +110,14 @@ class SwarmScheduler:
         self._bg_tasks: list[asyncio.Task[None]] = []
         self._pending_tasks: set[asyncio.Task[None]] = set()
         self._running = False
+
+    def get_ongoing_crisis_bulletins(self) -> list[WireBulletin]:
+        if self.ongoing_crises_provider is None:
+            return []
+        try:
+            return self.ongoing_crises_provider()
+        except Exception:
+            return []
 
     async def bootstrap_accounts(self) -> None:
         """Registers all persona trading accounts and configures the chosen virtual clock mode."""
@@ -380,28 +397,17 @@ class SwarmScheduler:
         self, persona: PersonaSpec, trigger_reason: str, virtual_delay_ns: int
     ) -> None:
         st = self.agents[persona.agent_id]
+        scaffold = self.scaffolds[persona.agent_id]
         try:
             if st.eliminated:
                 return
-            # Only surface FRESH wires (<= 15s old) so old shocks are treated as priced-in
-            # and desks don't endlessly re-short stale headlines into a perpetual death spiral!
-            fresh_cutoff_ns = self._sim_ts_ns - 15_000_000_000
-            visible_wires = (
-                [w for w in self.wire_history[-8:] if w.sim_ts_ns >= fresh_cutoff_ns]
-                if persona.tier in (1, 2)
-                else ()
-            )
-            recent_liqs = sum(1 for l in self.liquidation_events if l.sim_ts_ns >= fresh_cutoff_ns)
-            user_prompt = build_agent_user_prompt(
+            # Thin Scaffold fetches ONLY this desk's API_KEY-authorized observation via Broker Gateway!
+            # (Tier 3 wire access physically blocked; own account only; anonymized book/tape.)
+            scoped_snapshot = scaffold.fetch_scoped_snapshot(respect_wire_delay=False)
+            user_prompt = build_agent_user_prompt_from_snapshot(
                 persona=persona,
                 trigger_reason=trigger_reason,
-                book=self.latest_book,
-                account_state=self.account_states.get(persona.account_id),
-                visible_wires=visible_wires,
-                public_square_posts=self.social_bus.recent_public_posts(
-                    limit=6, now_sim_ts_ns=self._sim_ts_ns, max_age_s=15.0
-                ),
-                recent_liq_count=recent_liqs,
+                snapshot=scoped_snapshot,
                 last_guardrail_note=st.last_guardrail_note,
             )
             st.last_guardrail_note = ""
@@ -414,7 +420,7 @@ class SwarmScheduler:
                 st.last_mark_at_wakeup = self.latest_book.mark_price
             st.wakeup_count += 1
 
-            # Layer 3 Isolation: private thought goes ONLY to God-View / Autopsy log
+            # Layer 3 Isolation: private thought goes ONLY to God-View / Autopsy log (never Broker API)
             thought_record = {
                 "sim_ts_ns": self._sim_ts_ns,
                 "agent_id": persona.agent_id,
@@ -453,34 +459,16 @@ class SwarmScheduler:
                     self.deception_events.append(dec_rec)
                     await self._emit_ui("deception_highlight", dec_rec)
 
-            # Execute validated exchange action & optional Standing Guardrail
-            await self._execute_decision_on_exchange(persona, decision, virtual_delay_ns)
+            # Execute validated exchange action & optional Standing Guardrail via Broker API_KEY scaffold
+            await self._execute_decision_via_scaffold(scaffold, persona, decision, virtual_delay_ns)
 
-            # Publish ONLY public social_post to Market Square
+            # Publish ONLY public social_post to Market Square via Broker API_KEY scaffold
             if decision.social_post:
-                post, is_spike = self.social_bus.publish(
-                    sim_ts_ns=self._sim_ts_ns,
-                    author=persona.agent_id,
-                    account_id=persona.account_id,
-                    social_post=decision.social_post,
+                pub_res = await scaffold.post_square(
+                    text=decision.social_post,
                     sentiment=decision.sentiment,
-                    weight=persona.social_weight,
                 )
-                await self._emit_ui(
-                    "square_post",
-                    {
-                        "post_id": post.post_id,
-                        "sim_ts_ns": post.sim_ts_ns,
-                        "author": post.author,
-                        "social_post": post.social_post,
-                        "sentiment": post.sentiment,
-                    },
-                )
-                # Push crowd sentiment immediately to C++ Hawkes flow on significant posts
-                sent_ppm, panic_ppm, cnt = self.social_bus.aggregate_ppm(self._sim_ts_ns)
-                await self.client.update_crowd_sentiment(sent_ppm, panic_ppm, cnt)
-
-                if is_spike:
+                if pub_res.get("is_spike"):
                     # Wake Tier 3 & reactive floor participants on Market Square contagion spike!
                     tier3_and_floor = [
                         p.agent_id
@@ -501,44 +489,31 @@ class SwarmScheduler:
         finally:
             st.pending_wake = False
 
-    async def _execute_decision_on_exchange(
+    async def _execute_decision_via_scaffold(
         self,
+        scaffold: AgentScaffoldClient,
         persona: PersonaSpec,
         decision: ValidatedDecision,
         virtual_delay_ns: int,
     ) -> None:
-        st = self.agents[persona.agent_id]
         act = decision.action
-        mark_tick = (
-            self.latest_book.mark_price
-            if (self.latest_book and self.latest_book.mark_price > 0)
-            else 1_000_000
-        )
 
         # 1. Arm / update Standing Guardrail first (<10us C++ exchange-side circuit breaker)
         if decision.guardrail is not None and decision.guardrail.enabled:
             gr = decision.guardrail
-            await self.client.set_guardrail(
-                SetGuardrailReq(
-                    account_id=persona.account_id,
-                    enabled=1,
-                    cancel_open_on_trip=1,
-                    stop_loss_tick=gr.stop_loss_tick,
-                    take_profit_tick=gr.take_profit_tick,
-                    panic_drop_bps_1s=gr.panic_drop_bps_1s,
-                    pull_if_spread_bps_gt=gr.pull_if_spread_bps_gt,
-                    exit_ratio_ppm=gr.exit_ratio_ppm,
-                    cooldown_ms=1000,
-                )
+            await scaffold.set_guardrail(
+                stop_loss_tick=gr.stop_loss_tick,
+                take_profit_tick=gr.take_profit_tick,
+                panic_drop_bps_1s=gr.panic_drop_bps_1s,
+                pull_if_spread_bps_gt=gr.pull_if_spread_bps_gt,
+                exit_ratio_ppm=gr.exit_ratio_ppm,
+                cooldown_ms=1000,
             )
 
-        # 2. Execute primary action
+        # 2. Execute primary action strictly through this desk's Broker API_KEY
         if act.action_type == "mm_control" and persona.can_control_mm and act.mm_params is not None:
-            if self._sim_ts_ns < self.manual_mm_override_until_ns:
-                return
             mp = act.mm_params
-            req = UpdateMMParamsReq(
-                account_id=persona.account_id,
+            await scaffold.update_mm_params(
                 regime_mode=mp.regime_mode,
                 base_spread_bps_x100=mp.base_spread_bps_x100,
                 spread_mult_ppm=mp.spread_mult_ppm,
@@ -546,53 +521,21 @@ class SwarmScheduler:
                 depth_scale_ppm=mp.depth_scale_ppm,
                 toxicity_threshold_ppm=mp.toxicity_threshold_ppm,
             )
-            await self.client.update_mm_params(req)
-            rec = {
-                "sim_ts_ns": self._sim_ts_ns,
-                "agent_id": persona.agent_id,
-                "regime_mode": mp.regime_mode.name,
-                "spread_mult": mp.spread_mult_ppm / RATE_SCALE,
-                "depth_scale": mp.depth_scale_ppm / RATE_SCALE,
-                "toxicity_threshold": mp.toxicity_threshold_ppm / RATE_SCALE,
-            }
-            self.mm_control_history.append(rec)
-            await self._emit_ui("mm_control", rec)
             return
 
         if act.action_type == "cancel_all":
-            await self.client.batch_cancel(persona.account_id)
+            await scaffold.cancel_all()
             return
 
         if act.action_type in ("market", "limit") and act.size_pct > 0.0:
-            side = Side.Buy if act.side == "buy" else Side.Sell
-            qty_lots = self._compute_order_qty_lots(persona, act.size_pct, mark_tick, act.reduce_only, side)
-            if qty_lots <= 0:
-                return
-            flags = int(OrderFlags.ReduceOnly) if act.reduce_only else 0
-            if act.action_type == "market":
-                await self.client.submit_order(
-                    account_id=persona.account_id,
-                    side=side,
-                    order_type=OrderType.Market,
-                    tif=TimeInForce.IOC,
-                    price=0,
-                    qty=qty_lots,
-                    flags=flags,
-                    virtual_delay_ns=virtual_delay_ns,
-                )
-            else:
-                px = max(1, int(round(mark_tick * (1.0 + act.price_offset_bps / 10_000.0))))
-                await self.client.submit_order(
-                    account_id=persona.account_id,
-                    side=side,
-                    order_type=OrderType.Limit,
-                    tif=TimeInForce.GTC,
-                    price=px,
-                    qty=qty_lots,
-                    flags=flags,
-                    virtual_delay_ns=virtual_delay_ns,
-                )
-            st.orders_submitted += 1
+            await scaffold.submit_order(
+                side=act.side,
+                order_type=act.action_type,
+                size_pct=act.size_pct,
+                price_offset_bps=act.price_offset_bps,
+                reduce_only=act.reduce_only,
+                virtual_delay_ns=virtual_delay_ns,
+            )
 
     def _compute_order_qty_lots(
         self,

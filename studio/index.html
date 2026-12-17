@@ -147,16 +147,9 @@
                 <button class="chip chip-red" data-arc="custodian_halt" data-i18n="arcCustodianHalt" data-i18n-title="arcCustodianHaltTip" title="Stage 1: Halt → Stage 2: Audit (12s) → Stage 3: Withdrawals Resumed (24s)">Custodian Halt</button>
                 <button class="chip chip-red" data-arc="stablecoin_depeg" data-i18n="arcStablecoinDepeg" data-i18n-title="arcStablecoinDepegTip" title="Stage 1: Depeg $0.91 → Stage 2: Backstop (12s) → Stage 3: Peg Restored (24s)">Stablecoin Depeg</button>
                 <button class="chip chip-red" data-arc="bridge_exploit" data-i18n="arcBridgeExploit" data-i18n-title="arcBridgeExploitTip" title="Stage 1: Exploit → Stage 2: Contained (12s) → Stage 3: Funds Recovered (24s)">Bridge Exploit</button>
-                <button class="chip chip-green" data-shock="RESOLVED: Major prime custodian officially RESUMES all withdrawals with full 100% liquidity and settlement restored" data-i18n="presetWithdrawalsResumed" data-i18n-title="presetWithdrawalsResumedTip" title="Immediately announce withdrawals resumed">Withdrawals Resumed</button>
                 <button class="chip chip-green" data-shock="FLASH: Spot perpetual ETF approval confirmed with immediate institutional inflow surge" data-i18n="presetEtfApproved">ETF Approved</button>
               </div>
-              <div id="eventArcBar" class="arc-bar hidden mono">
-                <span id="arcStatusText" class="arc-status">STAGE 1/3 · HALTED</span>
-                <div class="arc-actions">
-                  <button id="btnArcNext" class="chip chip-green">NEXT STAGE ▶</button>
-                  <button id="btnArcCancel" class="chip" data-i18n="arcHold">HOLD ×</button>
-                </div>
-              </div>
+              <div id="eventArcList" class="arc-list hidden mono"></div>
               <div class="input-row">
                 <input id="shockInput" type="text" data-i18n-placeholder="shockPlaceholder" placeholder="Type custom breaking financial wire headline..." />
                 <button id="btnInjectShock" class="btn btn-red" data-i18n="btnInjectWire">INJECT WIRE</button>

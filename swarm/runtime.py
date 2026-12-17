@@ -6,6 +6,7 @@ import asyncio
 import json
 import os
 import signal
+import time
 from typing import Any, Optional, TextIO
 
 from .autopsy import generate_crash_autopsy
@@ -31,6 +32,7 @@ from .client.wire import (
     TradeEvent,
     UpdateMMParamsReq,
 )
+from .isolation import NewsWireFormatter, WireBulletin
 from .llm_router import LLMRouter
 from .personas.catalog import get_default_personas
 from .social_bus import MarketSquareBus
@@ -148,12 +150,6 @@ class SwarmRuntime:
         )
         self.social_bus = MarketSquareBus()
         self.enable_ws = enable_ws
-        self.ws_server = SwanPitWSServer(
-            host=ws_host,
-            port=ws_port,
-            snapshot_hz=25.0,
-            command_handler=self.handle_god_command,
-        )
         self.scheduler = SwarmScheduler(
             client=self.client,
             personas=self.personas,
@@ -165,11 +161,19 @@ class SwarmRuntime:
             ambient_noise_interval_s=ambient_noise_interval_s,
             on_broadcast=self._broadcast_ui,
         )
+        self.scheduler.ongoing_crises_provider = self._get_ongoing_crisis_bulletins
+        self.ws_server = SwanPitWSServer(
+            host=ws_host,
+            port=ws_port,
+            snapshot_hz=25.0,
+            command_handler=self.handle_god_command,
+            broker=self.scheduler.broker,
+        )
         self._god_shock_id = 1
         self._human_registered = False
         self._record_cog_path = record_cog_path
         self._cog_file: Optional[TextIO] = None
-        self._active_arc: Optional[dict[str, Any]] = None
+        self._active_arcs: dict[str, dict[str, Any]] = {}
         self._arc_task: Optional[asyncio.Task[None]] = None
 
     async def start(self, enable_ambient_noise: bool = True) -> bool:
@@ -379,30 +383,56 @@ class SwarmRuntime:
             auto_adv = bool(cmd.get("auto_advance", True))
             if hasattr(self.router, "_demo"):
                 self.router._demo._whale_deceived = False
-            self._active_arc = {
+            first_stage = spec["stages"][0]
+            self._god_shock_id += 1
+            shock_id = self._god_shock_id
+            self._active_arcs[arc_id] = {
                 "arc_id": arc_id,
                 "name": spec["name"],
                 "stages": spec["stages"],
                 "current_idx": 0,
                 "started_sim_ns": self.scheduler._sim_ts_ns,
                 "auto_advance": auto_adv,
+                "resolved_at_wall": None,
+                "last_wire_id": shock_id,
             }
-            first_stage = spec["stages"][0]
-            self._god_shock_id += 1
-            await self.client.inject_shock(self._god_shock_id, first_stage["headline"])
-            await self._broadcast_arc_state()
-            return {"type": "cmd_ack", "cmd": "start_event_arc", "arc_id": arc_id, "stage": 0}
+            await self.client.inject_shock(shock_id, first_stage["headline"])
+            await self._broadcast_arc_states()
+            return {
+                "type": "cmd_ack",
+                "cmd": "start_event_arc",
+                "arc_id": arc_id,
+                "stage": 0,
+                "active_arc_count": len(self._active_arcs),
+            }
 
         if action == "advance_event_arc":
-            if not self._active_arc:
-                return {"type": "cmd_ack", "cmd": "advance_event_arc", "active": False}
-            await self._advance_active_arc()
-            return {"type": "cmd_ack", "cmd": "advance_event_arc", "active": self._active_arc is not None}
+            arc_id = str(cmd.get("arc_id", "")).strip().lower()
+            if not arc_id and self._active_arcs:
+                arc_id = next(iter(self._active_arcs.keys()))
+            if arc_id not in self._active_arcs:
+                return {"type": "cmd_ack", "cmd": "advance_event_arc", "arc_id": arc_id, "active": False}
+            await self._advance_arc(arc_id)
+            return {
+                "type": "cmd_ack",
+                "cmd": "advance_event_arc",
+                "arc_id": arc_id,
+                "active": arc_id in self._active_arcs,
+            }
 
         if action == "cancel_event_arc":
-            self._active_arc = None
-            await self._broadcast_arc_state()
-            return {"type": "cmd_ack", "cmd": "cancel_event_arc", "active": False}
+            arc_id = str(cmd.get("arc_id", "")).strip().lower()
+            if arc_id:
+                self._active_arcs.pop(arc_id, None)
+            else:
+                self._active_arcs.clear()
+            await self._broadcast_arc_states()
+            return {
+                "type": "cmd_ack",
+                "cmd": "cancel_event_arc",
+                "arc_id": arc_id,
+                "active_arc_count": len(self._active_arcs),
+            }
 
         if action == "human_whale_order":
             await self._ensure_human_whale_account()
@@ -489,20 +519,63 @@ class SwarmRuntime:
                         for w in self.scheduler.wire_history[-20:]
                     ],
                     "deception_events": self.scheduler.deception_events[-10:],
+                    "active_arcs": self._build_arc_payloads(),
                 },
             }
 
         return {"type": "cmd_error", "error": f"Unknown command: {action}"}
 
-    async def _advance_active_arc(self) -> None:
-        arc = self._active_arc
+    def _get_ongoing_crisis_bulletins(self) -> list[WireBulletin]:
+        """Provides anonymized reminders of still-unresolved crises when multiple crises overlap."""
+        out: list[WireBulletin] = []
+        for arc in self._active_arcs.values():
+            idx = arc["current_idx"]
+            stage = arc["stages"][idx]
+            if stage["polarity"] == "bear":
+                out.append(
+                    NewsWireFormatter.format_bulletin(
+                        wire_id=int(arc.get("last_wire_id", 0)),
+                        sim_ts_ns=int(arc["started_sim_ns"]),
+                        raw_headline=f"ONGOING: {stage['headline']}",
+                    )
+                )
+        return out
+
+    def _build_arc_payloads(self) -> list[dict[str, Any]]:
+        payloads: list[dict[str, Any]] = []
+        for arc in self._active_arcs.values():
+            idx = arc["current_idx"]
+            stages = arc["stages"]
+            cur = stages[idx]
+            has_next = idx + 1 < len(stages)
+            next_stage = stages[idx + 1] if has_next else None
+            elapsed_s = max(0.0, (self.scheduler._sim_ts_ns - arc["started_sim_ns"]) / 1e9)
+            next_in_s = max(0.0, next_stage["delay_s"] - elapsed_s) if next_stage else 0.0
+            payloads.append(
+                {
+                    "arc_id": arc["arc_id"],
+                    "name": arc["name"],
+                    "stage_idx": idx + 1,
+                    "total_stages": len(stages),
+                    "stage_label": cur["label"],
+                    "polarity": cur["polarity"],
+                    "has_next": has_next,
+                    "next_label": next_stage["label"] if next_stage else "",
+                    "next_in_s": round(next_in_s, 1),
+                    "auto_advance": arc["auto_advance"],
+                }
+            )
+        return payloads
+
+    async def _advance_arc(self, arc_id: str) -> None:
+        arc = self._active_arcs.get(arc_id)
         if not arc:
             return
         next_idx = arc["current_idx"] + 1
         stages = arc["stages"]
         if next_idx >= len(stages):
-            self._active_arc = None
-            await self._broadcast_arc_state()
+            self._active_arcs.pop(arc_id, None)
+            await self._broadcast_arc_states()
             return
         arc["current_idx"] = next_idx
         stage = stages[next_idx]
@@ -510,60 +583,47 @@ class SwarmRuntime:
         if elapsed_s < stage["delay_s"]:
             arc["started_sim_ns"] = self.scheduler._sim_ts_ns - int(stage["delay_s"] * 1e9)
         self._god_shock_id += 1
-        await self.client.inject_shock(self._god_shock_id, stage["headline"])
-        await self._broadcast_arc_state()
+        arc["last_wire_id"] = self._god_shock_id
         if next_idx >= len(stages) - 1:
-            self._active_arc = None
+            arc["resolved_at_wall"] = time.monotonic()
+        await self.client.inject_shock(self._god_shock_id, stage["headline"])
+        await self._broadcast_arc_states()
 
-    async def _broadcast_arc_state(self) -> None:
-        arc = self._active_arc
-        if not arc:
-            await self._broadcast_ui("event_arc", {"active": False})
-            return
-        idx = arc["current_idx"]
-        stages = arc["stages"]
-        cur = stages[idx]
-        has_next = idx + 1 < len(stages)
-        next_stage = stages[idx + 1] if has_next else None
-        elapsed_s = max(0.0, (self.scheduler._sim_ts_ns - arc["started_sim_ns"]) / 1e9)
-        next_in_s = max(0.0, next_stage["delay_s"] - elapsed_s) if next_stage else 0.0
-        await self._broadcast_ui(
-            "event_arc",
-            {
-                "active": True,
-                "arc_id": arc["arc_id"],
-                "name": arc["name"],
-                "stage_idx": idx + 1,
-                "total_stages": len(stages),
-                "stage_label": cur["label"],
-                "polarity": cur["polarity"],
-                "has_next": has_next,
-                "next_label": next_stage["label"] if next_stage else "",
-                "next_in_s": round(next_in_s, 1),
-                "auto_advance": arc["auto_advance"],
-            },
-        )
+    async def _broadcast_arc_states(self) -> None:
+        await self._broadcast_ui("event_arcs", {"arcs": self._build_arc_payloads()})
 
     async def _event_arc_loop(self) -> None:
         tick = 0
         try:
             while True:
                 await asyncio.sleep(0.25)
-                arc = self._active_arc
-                if not arc:
+                if not self._active_arcs:
                     continue
-                stages = arc["stages"]
-                next_idx = arc["current_idx"] + 1
-                if next_idx >= len(stages):
-                    self._active_arc = None
-                    continue
-                elapsed_s = max(0.0, (self.scheduler._sim_ts_ns - arc["started_sim_ns"]) / 1e9)
-                if arc["auto_advance"] and elapsed_s >= stages[next_idx]["delay_s"]:
-                    await self._advance_active_arc()
-                else:
+                now_wall = time.monotonic()
+                to_advance: list[str] = []
+                to_expire: list[str] = []
+                for arc_id, arc in list(self._active_arcs.items()):
+                    stages = arc["stages"]
+                    next_idx = arc["current_idx"] + 1
+                    if next_idx >= len(stages):
+                        res_at = arc.get("resolved_at_wall")
+                        if res_at is not None and (now_wall - res_at) >= 5.0:
+                            to_expire.append(arc_id)
+                        continue
+                    elapsed_s = max(0.0, (self.scheduler._sim_ts_ns - arc["started_sim_ns"]) / 1e9)
+                    if arc["auto_advance"] and elapsed_s >= stages[next_idx]["delay_s"]:
+                        to_advance.append(arc_id)
+
+                for arc_id in to_expire:
+                    self._active_arcs.pop(arc_id, None)
+                for arc_id in to_advance:
+                    await self._advance_arc(arc_id)
+                if to_expire and not to_advance:
+                    await self._broadcast_arc_states()
+                elif self._active_arcs and not to_advance:
                     tick += 1
                     if tick % 2 == 0:
-                        await self._broadcast_arc_state()
+                        await self._broadcast_arc_states()
         except asyncio.CancelledError:
             return
 

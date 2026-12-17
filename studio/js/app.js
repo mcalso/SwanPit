@@ -1,5 +1,5 @@
 import { CumulativeDepthChart, DepthHeatmapChart, KlineChart } from "./charts.js";
-import { applyDomI18n, onLangChange, setLang, t, trStageLabel } from "./i18n.js";
+import { applyDomI18n, onLangChange, setLang, t, trArcName, trStageLabel } from "./i18n.js";
 import { ReplayController } from "./replay.js";
 
 const INITIAL_DESKS = [
@@ -27,7 +27,7 @@ const state = {
   clockMode: "REALTIME",
   replayPlaying: false,
   lastSpreadBps: 0,
-  lastEventArc: null,
+  activeArcs: [],
   simBaseNs: null,
   lastSimTsNs: 0,
   tradeCount: 0,
@@ -81,35 +81,49 @@ function resetVisualState() {
   $("thoughtCount").textContent = "0";
   $("peakEvapBadge").textContent = `${t("peakEvapPrefix")} 0.0%`;
   state.lastSpreadBps = 0;
-  state.lastEventArc = null;
-  if ($("eventArcBar")) $("eventArcBar").classList.add("hidden");
+  state.activeArcs = [];
+  renderEventArcs([]);
   updateSentimentBar(0);
   renderLeaderboard();
   refreshDynamicI18n();
 }
 
-function renderEventArc(data) {
-  const bar = $("eventArcBar");
-  if (!bar) return;
-  if (!data || !data.active) {
-    bar.classList.add("hidden");
+function renderEventArcs(arcs) {
+  const listEl = $("eventArcList");
+  const items = Array.isArray(arcs) ? arcs : [];
+  const activeIds = new Set(items.filter((a) => a.has_next).map((a) => a.arc_id));
+  document.querySelectorAll("[data-arc]").forEach((btn) => {
+    btn.classList.toggle("arc-active", activeIds.has(btn.dataset.arc));
+  });
+  if (!listEl) return;
+  if (!items.length) {
+    listEl.innerHTML = "";
+    listEl.classList.add("hidden");
     return;
   }
-  bar.classList.remove("hidden");
-  const resolved = !data.has_next;
-  bar.classList.toggle("arc-resolved", resolved);
-  const curLbl = trStageLabel(data.stage_label);
-  const nextLbl = trStageLabel(data.next_label);
-  if (resolved) {
-    $("arcStatusText").textContent = `${t("arcStage")} ${data.stage_idx}/${data.total_stages} · ${curLbl} ✓`;
-    $("btnArcNext").classList.add("hidden");
-    $("btnArcCancel").textContent = t("arcClose");
-  } else {
-    $("arcStatusText").textContent = `${t("arcStage")} ${data.stage_idx}/${data.total_stages}: ${curLbl} → ${nextLbl} (${Number(data.next_in_s || 0).toFixed(0)}s)`;
-    $("btnArcNext").classList.remove("hidden");
-    $("btnArcNext").textContent = `${nextLbl} ▶`;
-    $("btnArcCancel").textContent = t("arcHold");
-  }
+  listEl.classList.remove("hidden");
+  listEl.innerHTML = items
+    .map((data) => {
+      const resolved = !data.has_next;
+      const arcTitle = trArcName(data.arc_id, data.name);
+      const curLbl = trStageLabel(data.stage_label);
+      const nextLbl = trStageLabel(data.next_label);
+      const statusText = resolved
+        ? `[${arcTitle}] ${t("arcStage")} ${data.stage_idx}/${data.total_stages} · ${curLbl} ✓`
+        : `[${arcTitle}] ${data.stage_idx}/${data.total_stages}: ${curLbl} → ${nextLbl} (${Number(data.next_in_s || 0).toFixed(0)}s)`;
+      const nextBtn = resolved
+        ? ""
+        : `<button class="chip chip-green" data-arc-next="${data.arc_id}">${nextLbl} ▶</button>`;
+      const cancelLbl = resolved ? t("arcClose") : t("arcHold");
+      return `<div class="arc-bar ${resolved ? "arc-resolved" : ""}">
+        <span class="arc-status">${statusText}</span>
+        <div class="arc-actions">
+          ${nextBtn}
+          <button class="chip" data-arc-cancel="${data.arc_id}">${cancelLbl}</button>
+        </div>
+      </div>`;
+    })
+    .join("");
 }
 
 function refreshDynamicI18n() {
@@ -136,7 +150,7 @@ function refreshDynamicI18n() {
   $("peakEvapBadge").textContent = `${t("peakEvapPrefix")} ${state.peakEvapPct.toFixed(1)}%`;
   updateSentimentBar(state.crowdSentiment);
   renderLeaderboard();
-  renderEventArc(state.lastEventArc);
+  renderEventArcs(state.activeArcs);
   kline.render(true);
   if (state.depthView === "curve") depthCurve.render(true);
   else heatmap.render(true);
@@ -288,7 +302,11 @@ function ingestEvent(type, data, isFastForward = false) {
     }
     renderLeaderboard();
     for (const p of data.recent_posts || []) ingestEvent("square_post", p, true);
-    for (const t of data.recent_thoughts || []) ingestEvent("agent_thought", t, true);
+    for (const th of data.recent_thoughts || []) ingestEvent("agent_thought", th, true);
+    if (Array.isArray(data.active_arcs)) {
+      state.activeArcs = data.active_arcs;
+      renderEventArcs(state.activeArcs);
+    }
     for (const w of data.recent_wires || []) ingestEvent("wire_bulletin", w, true);
     return;
   }
@@ -424,9 +442,9 @@ function ingestEvent(type, data, isFastForward = false) {
     return;
   }
 
-  if (type === "event_arc") {
-    state.lastEventArc = data;
-    renderEventArc(data);
+  if (type === "event_arcs") {
+    state.activeArcs = Array.isArray(data.arcs) ? data.arcs : [];
+    renderEventArcs(state.activeArcs);
     return;
   }
 
@@ -722,20 +740,24 @@ function bindEvents() {
     };
   });
 
-  // Staged Black Swan Arcs (Halt -> Audit -> Resumed) + Standalone Presets & Custom Injection
+  // Staged Black Swan Arcs (concurrent pool: Halt + Exploit + Depeg can all run simultaneously!)
   document.querySelectorAll("[data-arc]").forEach((btn) => {
     btn.onclick = () => {
       sendGodCmd({ cmd: "start_event_arc", arc_id: btn.dataset.arc, auto_advance: true });
     };
   });
 
-  if ($("btnArcNext")) {
-    $("btnArcNext").onclick = () => sendGodCmd({ cmd: "advance_event_arc" });
-  }
-  if ($("btnArcCancel")) {
-    $("btnArcCancel").onclick = () => {
-      sendGodCmd({ cmd: "cancel_event_arc" });
-      $("eventArcBar").classList.add("hidden");
+  if ($("eventArcList")) {
+    $("eventArcList").onclick = (e) => {
+      const nextBtn = e.target.closest("[data-arc-next]");
+      if (nextBtn) {
+        sendGodCmd({ cmd: "advance_event_arc", arc_id: nextBtn.dataset.arcNext });
+        return;
+      }
+      const cancelBtn = e.target.closest("[data-arc-cancel]");
+      if (cancelBtn) {
+        sendGodCmd({ cmd: "cancel_event_arc", arc_id: cancelBtn.dataset.arcCancel });
+      }
     };
   }
 

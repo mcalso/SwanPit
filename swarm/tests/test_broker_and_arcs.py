@@ -1,0 +1,244 @@
+"""End-to-end verification of Per-Account Broker API Gateway isolation and concurrent event arcs."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import unittest
+import urllib.error
+import urllib.request
+
+REPO_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
+if REPO_ROOT not in sys.path:
+    sys.path.insert(0, REPO_ROOT)
+
+from swarm.client.wire import ClockMode
+from swarm.llm_router import DemoCognitiveEngine
+from swarm.runtime import SwarmRuntime
+
+EXCHANGE_BIN = os.path.join(REPO_ROOT, "build", "swanpit-exchange")
+BOTS_BIN = os.path.join(REPO_ROOT, "build", "swanpit-bots")
+
+
+def _http_json(
+    url: str,
+    method: str = "GET",
+    body: dict | None = None,
+    api_key: str | None = None,
+) -> tuple[int, dict]:
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    headers = {"Accept": "application/json"}
+    data = None
+    if body is not None:
+        data = json.dumps(body).encode("utf-8")
+        headers["Content-Type"] = "application/json"
+    if api_key is not None:
+        headers["Authorization"] = f"Bearer {api_key}"
+    req = urllib.request.Request(url, data=data, headers=headers, method=method)
+    try:
+        with opener.open(req, timeout=4.0) as resp:
+            return resp.status, json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as err:
+        raw = err.read().decode("utf-8")
+        err.close()
+        try:
+            payload = json.loads(raw)
+        except json.JSONDecodeError:
+            payload = {"raw": raw}
+        return err.code, payload
+
+
+class TestBrokerAndConcurrentArcs(unittest.TestCase):
+    def test_01_broker_isolation_external_arena_and_concurrent_arcs(self) -> None:
+        self.assertTrue(os.path.isfile(EXCHANGE_BIN), "Build swanpit-exchange first")
+        self.assertTrue(os.path.isfile(BOTS_BIN), "Build swanpit-bots first")
+
+        async def _run() -> None:
+            with tempfile.TemporaryDirectory(prefix="sp_broker_") as tmp:
+                uds = os.path.join(tmp, "ex.sock")
+                shm = f"/sp_broker_{os.getpid()}"
+                ex_proc = subprocess.Popen(
+                    [EXCHANGE_BIN, "--eco", "--profile", "theatre", "--uds", uds, "--shm", shm],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                )
+                bots_proc = subprocess.Popen(
+                    [BOTS_BIN, "--eco", "--uds", uds, "--shm", shm],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                )
+                runtime = SwarmRuntime(
+                    uds_path=uds,
+                    shm_name=shm,
+                    provider="demo",
+                    clock_mode=ClockMode.RealtimeTheatre,
+                    ws_host="127.0.0.1",
+                    ws_port=0,
+                    enable_ws=True,
+                    ambient_noise_interval_s=0.0,
+                )
+                try:
+                    await asyncio.sleep(0.35)
+                    ok = await runtime.start(enable_ambient_noise=False)
+                    self.assertTrue(ok, "SwarmRuntime failed to connect to exchange")
+                    await asyncio.sleep(0.4)
+
+                    base = f"http://127.0.0.1:{runtime.ws_server.bound_port}"
+                    broker = runtime.scheduler.broker
+
+                    # 1. Health reports broker stats WITHOUT leaking any API keys
+                    st, health = await asyncio.to_thread(_http_json, f"{base}/api/health")
+                    self.assertEqual(st, 200)
+                    self.assertTrue(health["broker_enabled"])
+                    self.assertEqual(health["broker"]["active_tokens"], 6)
+                    self.assertNotIn("sk-sp-", json.dumps(health))
+
+                    # 2. Unauthenticated request -> 401 Unauthorized
+                    st, _ = await asyncio.to_thread(_http_json, f"{base}/v1/me")
+                    self.assertEqual(st, 401)
+                    st, _ = await asyncio.to_thread(_http_json, f"{base}/v1/me", api_key="sk-fake-key")
+                    self.assertEqual(st, 401)
+
+                    mm_key = broker.get_key_for_agent("MM-Chief")
+                    whale_key = broker.get_key_for_agent("Whale-Predator")
+                    degen_key = broker.get_key_for_agent("Degen-15x")
+                    self.assertIsNotNone(mm_key)
+                    self.assertIsNotNone(whale_key)
+                    self.assertIsNotNone(degen_key)
+
+                    # 3. Tier 3 physical wire block: Degen-15x calling /v1/wire -> 403 Forbidden!
+                    st, err = await asyncio.to_thread(_http_json, f"{base}/v1/wire", api_key=degen_key)
+                    self.assertEqual(st, 403, f"Expected 403 for Tier 3 /v1/wire, got {st}: {err}")
+
+                    # 4. Hard RBAC: Whale-Predator calling /v1/mm/params -> 403 Forbidden!
+                    st, err = await asyncio.to_thread(
+                        _http_json,
+                        f"{base}/v1/mm/params",
+                        method="POST",
+                        body={"regime_mode": "PULL_ALL_BIDS"},
+                        api_key=whale_key,
+                    )
+                    self.assertEqual(st, 403, f"Expected 403 for non-MM /v1/mm/params, got {st}: {err}")
+
+                    # MM-Chief calling /v1/mm/params -> 200 OK!
+                    st, mm_res = await asyncio.to_thread(
+                        _http_json,
+                        f"{base}/v1/mm/params",
+                        method="POST",
+                        body={"regime_mode": "DEFENSIVE_WIDEN", "spread_mult": 1.6},
+                        api_key=mm_key,
+                    )
+                    self.assertEqual(st, 200)
+                    self.assertEqual(mm_res["account_id"], 10)
+
+                    # 5. Anti-spoof: Whale-Predator passing account_id=10 STILL executes as acct 30!
+                    st, me = await asyncio.to_thread(_http_json, f"{base}/v1/me", api_key=whale_key)
+                    self.assertEqual(st, 200)
+                    self.assertEqual(me["account_id"], 30)
+
+                    st, ord_res = await asyncio.to_thread(
+                        _http_json,
+                        f"{base}/v1/orders",
+                        method="POST",
+                        body={"account_id": 10, "side": "buy", "order_type": "market", "qty": 2.0},
+                        api_key=whale_key,
+                    )
+                    self.assertEqual(st, 200)
+                    self.assertEqual(ord_res["account_id"], 30)
+                    self.assertTrue(ord_res["accepted"])
+
+                    # 6. Public market strips maker_acct / taker_acct and never exposes private thoughts
+                    st, mkt = await asyncio.to_thread(_http_json, f"{base}/v1/market", api_key=degen_key)
+                    self.assertEqual(st, 200)
+                    self.assertTrue(mkt["ready"])
+                    mkt_dump = json.dumps(mkt)
+                    self.assertNotIn("maker_acct", mkt_dump)
+                    self.assertNotIn("taker_acct", mkt_dump)
+                    self.assertNotIn("private_thought", mkt_dump)
+
+                    # 7. External Arena agent enrollment & isolated live trading
+                    st, reg = await asyncio.to_thread(
+                        _http_json,
+                        f"{base}/v1/arena/register",
+                        method="POST",
+                        body={"agent_id": "External-Alpha", "tier": 3, "initial_balance_usd": 300_000, "max_leverage": 4},
+                    )
+                    self.assertEqual(st, 200)
+                    ext_key = reg["api_key"]
+                    self.assertGreaterEqual(reg["account_id"], 200)
+                    self.assertFalse(reg["wire_access"])
+                    self.assertFalse(reg["can_control_mm"])
+
+                    # External T3 agent blocked from /v1/wire & /v1/mm/params, allowed /v1/snapshot & /v1/orders
+                    st, _ = await asyncio.to_thread(_http_json, f"{base}/v1/wire", api_key=ext_key)
+                    self.assertEqual(st, 403)
+                    st, _ = await asyncio.to_thread(
+                        _http_json, f"{base}/v1/mm/params", method="POST", body={"regime_mode": "PULL_ALL"}, api_key=ext_key
+                    )
+                    self.assertEqual(st, 403)
+                    st, snap = await asyncio.to_thread(_http_json, f"{base}/v1/snapshot", api_key=ext_key)
+                    self.assertEqual(st, 200)
+                    self.assertEqual(snap["me"]["agent_id"], "External-Alpha")
+                    self.assertEqual(snap["wires"], [])
+                    st, ext_ord = await asyncio.to_thread(
+                        _http_json,
+                        f"{base}/v1/orders",
+                        method="POST",
+                        body={"side": "sell", "order_type": "market", "qty": 1.5},
+                        api_key=ext_key,
+                    )
+                    self.assertEqual(st, 200)
+                    self.assertEqual(ext_ord["account_id"], reg["account_id"])
+
+                    # 8. Concurrent Multi-Stage Black Swan Event Arcs (NO overwrite!)
+                    ack1 = await runtime.handle_god_command(
+                        {"cmd": "start_event_arc", "arc_id": "custodian_halt", "auto_advance": False}
+                    )
+                    ack2 = await runtime.handle_god_command(
+                        {"cmd": "start_event_arc", "arc_id": "bridge_exploit", "auto_advance": False}
+                    )
+                    self.assertEqual(ack1["active_arc_count"], 1)
+                    self.assertEqual(ack2["active_arc_count"], 2)
+                    self.assertIn("custodian_halt", runtime._active_arcs)
+                    self.assertIn("bridge_exploit", runtime._active_arcs)
+
+                    # Advancing custodian_halt must NOT disturb bridge_exploit!
+                    await runtime.handle_god_command({"cmd": "advance_event_arc", "arc_id": "custodian_halt"})
+                    self.assertEqual(runtime._active_arcs["custodian_halt"]["current_idx"], 1)
+                    self.assertEqual(runtime._active_arcs["bridge_exploit"]["current_idx"], 0)
+
+                    # Compound crisis scoring: resolving one while another is ONGOING tempers euphoria!
+                    compound_wire = (
+                        "ONGOING: BREAKING: Critical cross-chain bridge exploit drains $420M from liquidity pools\n"
+                        "RESOLVED: Major prime custodian officially RESUMES all withdrawals with full 100% liquidity"
+                    )
+                    solo_resolved = (
+                        "RESOLVED: Major prime custodian officially RESUMES all withdrawals with full 100% liquidity"
+                    )
+                    self.assertLess(
+                        DemoCognitiveEngine._score_text(compound_wire),
+                        DemoCognitiveEngine._score_text(solo_resolved) * 0.5,
+                    )
+
+                    # Canceling custodian_halt leaves bridge_exploit intact!
+                    await runtime.handle_god_command({"cmd": "cancel_event_arc", "arc_id": "custodian_halt"})
+                    self.assertNotIn("custodian_halt", runtime._active_arcs)
+                    self.assertIn("bridge_exploit", runtime._active_arcs)
+                finally:
+                    await runtime.stop()
+                    for p in (bots_proc, ex_proc):
+                        p.terminate()
+                        try:
+                            p.wait(timeout=2.0)
+                        except subprocess.TimeoutExpired:
+                            p.kill()
+
+        asyncio.run(_run())
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

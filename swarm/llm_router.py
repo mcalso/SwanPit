@@ -639,12 +639,16 @@ class DemoCognitiveEngine:
 
     @classmethod
     def _score_text(cls, text: str) -> float:
-        # Lines are chronological (oldest -> newest); most recent non-neutral update dominates
-        # so "Withdrawals Resumed" immediately overrides an earlier "Withdrawals Halted"!
+        # Lines are chronological (oldest -> newest); most recent non-neutral update dominates.
+        # If another crisis is still marked ONGOING concurrently, temper bullish relief bias!
         lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
+        has_ongoing_bear = any("ongoing:" in ln.lower() and cls._score_line(ln) < 0 for ln in lines)
         for ln in reversed(lines):
             sc = cls._score_line(ln)
             if sc != 0.0:
+                if sc > 0.0 and has_ongoing_bear:
+                    # One crisis resolved/stabilized while another is still active -> cautious partial relief
+                    return round(sc * 0.35, 2)
                 return sc
         return 0.0
 

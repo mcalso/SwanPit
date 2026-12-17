@@ -194,7 +194,7 @@ const DICT = {
     shockPlaceholder: "输入自定义突发金融快讯标题（中英文均可）...",
     btnInjectWire: "注入快讯",
     arcStage: "阶段",
-    arcHold: "保持停提 ×",
+    arcHold: "保持现状 ×",
     arcClose: "关闭 ×",
 
     hdrControls: "巨鲸下场与引擎控制",
@@ -263,6 +263,18 @@ const DICT = {
   },
 };
 
+const ARC_NAME_ZH = {
+  custodian_halt: "暂停提币",
+  stablecoin_depeg: "稳定币脱锚",
+  bridge_exploit: "跨链桥被盗",
+};
+
+const ARC_NAME_EN = {
+  custodian_halt: "Custodian",
+  stablecoin_depeg: "Stablecoin",
+  bridge_exploit: "Bridge",
+};
+
 const STAGE_LABEL_ZH = {
   HALTED: "暂停提币",
   "AUDIT UPDATE": "审计进展",
@@ -298,6 +310,11 @@ export function t(key) {
 export function trStageLabel(label) {
   if (currentLang !== "zh") return label;
   return STAGE_LABEL_ZH[String(label || "").toUpperCase()] || label;
+}
+
+export function trArcName(arcId, fallbackName = "") {
+  const map = currentLang === "zh" ? ARC_NAME_ZH : ARC_NAME_EN;
+  return map[String(arcId || "").toLowerCase()] || fallbackName || arcId;
 }
 
 export function onLangChange(cb) {
