@@ -427,7 +427,7 @@ class AgentBrokerGateway:
         )
 
         if qty is not None:
-            qty_f = max(0.0, min(150.0, float(qty)))
+            qty_f = max(0.0, min(500.0, float(qty)))
             if qty_f <= 0.0:
                 raise BrokerError(400, "qty must be > 0")
             qty_lots = max(QTY_SCALE // 10, int(round(qty_f * QTY_SCALE)))
@@ -631,8 +631,12 @@ class AgentBrokerGateway:
             equity_usd = float(cred.initial_balance_usd)
 
         mark_usd = max(1.0, mark_tick / PRICE_SCALE)
-        target_notional_usd = equity_usd * cred.max_leverage * 0.65 * size_pct
-        contracts = min(target_notional_usd / mark_usd, 150.0)
+        # Calibrated institutional order sizing: normal desks sweep 1-2 levels (20-110 lots),
+        # large whale desks sweep 3-4 levels (up to 180 lots) without single-handedly zeroing a 750-lot book.
+        target_notional_usd = equity_usd * cred.max_leverage * 0.35 * size_pct
+        contracts = target_notional_usd / mark_usd
+        max_wave = 180.0 if cred.initial_balance_usd >= 3_000_000 else 110.0
+        contracts = min(contracts, max_wave)
         return max(QTY_SCALE // 2, int(round(contracts * QTY_SCALE)))
 
 

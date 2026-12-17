@@ -3,7 +3,7 @@ import { applyDomI18n, getLang, onLangChange, setLang, t, trArcName, trStageLabe
 import { ReplayController } from "./replay.js";
 
 const INITIAL_DESKS = [
-  { agent_id: "MM-Chief", account_id: 10, tier: 1, initial: 5_000_000 },
+  { agent_id: "MM-Chief", account_id: 10, tier: 1, initial: 30_000_000 },
   { agent_id: "Whale-Predator", account_id: 30, tier: 1, initial: 4_000_000 },
   { agent_id: "News-Arb", account_id: 31, tier: 1, initial: 1_200_000 },
   { agent_id: "Contrarian-Fund", account_id: 32, tier: 1, initial: 2_500_000 },
@@ -941,10 +941,10 @@ function bindEvents() {
     if (e.key === "Enter") $("btnInjectShock").click();
   });
 
-  // Human Whale Anonymous Orders
-  $("btnWhaleDump").onclick = () => sendGodCmd({ cmd: "human_whale_order", side: "sell", qty: 80 });
-  $("btnWhaleNuke").onclick = () => sendGodCmd({ cmd: "human_whale_order", side: "sell", qty: 180 });
-  $("btnWhalePump").onclick = () => sendGodCmd({ cmd: "human_whale_order", side: "buy", qty: 80 });
+  // Human Whale Anonymous Orders (calibrated to deep ~$7.5M/side institutional book)
+  $("btnWhaleDump").onclick = () => sendGodCmd({ cmd: "human_whale_order", side: "sell", qty: 200 });
+  $("btnWhaleNuke").onclick = () => sendGodCmd({ cmd: "human_whale_order", side: "sell", qty: 500 });
+  $("btnWhalePump").onclick = () => sendGodCmd({ cmd: "human_whale_order", side: "buy", qty: 200 });
 
   // Clock Controls
   $("btnClockPause").onclick = () => {

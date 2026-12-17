@@ -232,7 +232,7 @@ class SwarmRuntime:
         # Registered anonymously as a regular exchange account — AI desks can NEVER detect human origin
         await self.client.register_account(
             account_id=HUMAN_WHALE_ACCOUNT_ID,
-            initial_balance_quote=6_000_000 * QUOTE_SCALE,
+            initial_balance_quote=25_000_000 * QUOTE_SCALE,
             max_leverage=4,
             mmr_ppm=10_000,
             maker_fee_ppm=-50,

@@ -86,11 +86,11 @@ int main(int argc, char** argv) {
     client.send_pod(MsgType::RegisterAccountReq, req);
   };
 
-  register_acct(10, 5'000'000, 5, static_cast<uint8_t>(AccountRoleFlags::MarketMaker));
-  register_acct(11, 3'000'000, 5, static_cast<uint8_t>(AccountRoleFlags::MarketMaker));
-  register_acct(20, 2'000'000, 5, static_cast<uint8_t>(AccountRoleFlags::BotFlow));
-  register_acct(21, 1'500'000, 5, static_cast<uint8_t>(AccountRoleFlags::BotFlow));
-  register_acct(22, 1'500'000, 5, static_cast<uint8_t>(AccountRoleFlags::BotFlow));
+  register_acct(10, 30'000'000, 5, static_cast<uint8_t>(AccountRoleFlags::MarketMaker));
+  register_acct(11, 20'000'000, 5, static_cast<uint8_t>(AccountRoleFlags::MarketMaker));
+  register_acct(20, 10'000'000, 5, static_cast<uint8_t>(AccountRoleFlags::BotFlow));
+  register_acct(21, 10'000'000, 5, static_cast<uint8_t>(AccountRoleFlags::BotFlow));
+  register_acct(22, 10'000'000, 5, static_cast<uint8_t>(AccountRoleFlags::BotFlow));
 
   // Suppress noisy UDS echo if SHM broadcast is attached
   if (client.has_shm()) {
@@ -101,30 +101,39 @@ int main(int argc, char** argv) {
 
   MMConfig mm1_cfg{};
   mm1_cfg.account_id = 10;
-  mm1_cfg.base_spread_bps_x100 = 200; // 2.0 bps tight institutional primary MM
-  mm1_cfg.level_step_bps_x100 = 200;  // 2.0 bps ladder step
+  mm1_cfg.base_spread_bps_x100 = 200;    // 2.0 bps tight institutional primary MM
+  mm1_cfg.level_step_bps_x100 = 180;     // 1.8 bps ladder step
   mm1_cfg.num_levels = 8;
-  mm1_cfg.base_level_qty = 6'000;     // 6 lots at touch, grows deeper (~$900k/side)
+  mm1_cfg.base_level_qty = 35'000;       // 35 lots (~$350k) at touch, ~476 lots (~$4.76M) per side
+  mm1_cfg.max_inventory_qty = 2'500'000; // 2,500 lots soft inventory cap
 
   MMConfig mm2_cfg{};
   mm2_cfg.account_id = 11;
-  mm2_cfg.base_spread_bps_x100 = 550; // 5.5 bps secondary deeper passive liquidity cushion
-  mm2_cfg.level_step_bps_x100 = 350;
+  mm2_cfg.base_spread_bps_x100 = 500;    // 5.0 bps secondary deeper passive liquidity cushion
+  mm2_cfg.level_step_bps_x100 = 300;
   mm2_cfg.num_levels = 6;
-  mm2_cfg.base_level_qty = 5'000;
+  mm2_cfg.base_level_qty = 32'000;       // ~288 lots (~$2.88M) deeper passive cushion -> ~$7.5M/side total
+  mm2_cfg.max_inventory_qty = 2'000'000; // 2,000 lots soft inventory cap
   mm2_cfg.toxicity_threshold_ppm = 650'000;
-  mm2_cfg.allow_auto_bid_pull = false; // Widens defensively during shocks rather than leaving 0-bid vacuum
+  mm2_cfg.allow_auto_bid_pull = false;   // Widens defensively during shocks rather than leaving 0-bid vacuum
 
   MarketMakerBot mm1(mm1_cfg);
   MarketMakerBot mm2(mm2_cfg);
 
   HawkesConfig hk_cfg{};
   hk_cfg.account_id = 20;
+  hk_cfg.min_order_qty = 3'500;          // 3.5 lots retail baseline
+  hk_cfg.max_order_qty = 36'000;         // 36 lots heavy-tailed bursts (~1 touch level)
   hk_cfg.rng_seed = seed;
   HawkesFlowBot hawkes(hk_cfg);
 
-  MeanReversionBot mean_rev(MeanReversionConfig{});
-  MomentumChaserBot momentum(MomentumConfig{});
+  MeanReversionConfig mr_cfg{};
+  mr_cfg.order_qty = 8'000;              // 8 lots gentle calm-regime fade
+  MeanReversionBot mean_rev(mr_cfg);
+
+  MomentumConfig mom_cfg{};
+  mom_cfg.order_qty = 20'000;            // 20 lots breakout chaser
+  MomentumChaserBot momentum(mom_cfg);
 
   auto send_bc = [&](const BatchCancelReq& r) { client.send_pod(MsgType::BatchCancelReq, r); };
   auto send_ord = [&](const NewOrderReq& r) { client.send_pod(MsgType::NewOrderReq, r); };

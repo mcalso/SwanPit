@@ -64,7 +64,7 @@ def _build_default_personas() -> tuple[PersonaSpec, ...]:
             tier=1,
             wire_delay_ms=150,
             virtual_delay_ms=80,
-            initial_balance_usd=5_000_000,
+            initial_balance_usd=30_000_000,
             max_leverage=5,
             mmr_ppm=10_000,
             cooldown_s=2.5,
@@ -72,7 +72,7 @@ def _build_default_personas() -> tuple[PersonaSpec, ...]:
             can_control_mm=True,
             role_flags=int(AccountRoleFlags.MarketMaker | AccountRoleFlags.CognitiveAgent),
             system_prompt=(
-                "You are the Head of Market Making Risk at a proprietary derivatives desk managing $5,000,000 "
+                "You are the Head of Market Making Risk at a proprietary derivatives desk managing $30,000,000 "
                 "at up to 5x leverage (1.0% maintenance margin). Liquidation terminates your desk permanently. "
                 "Your execution engine maintains multi-level two-sided liquidity to earn maker rebates (-0.5 bps) "
                 "and spread capture, subject to an 80% two-sided quoting SLA during normal volatility. "
@@ -413,10 +413,13 @@ def build_agent_user_prompt(
         evap_pct = book.liq_evap_ppm / 10_000.0
         top5_bid = sum(lv.qty for lv in book.bids[:5]) / QTY_SCALE
         top5_ask = sum(lv.qty for lv in book.asks[:5]) / QTY_SCALE
+        bid_usd_m = (top5_bid * mark) / 1_000_000.0
+        ask_usd_m = (top5_ask * mark) / 1_000_000.0
         lines.append(
             f"MARKET: mark=${mark:,.2f} last=${last_p:,.2f} bid=${bb:,.2f} ask=${ba:,.2f} "
             f"spread={spread_bps:.2f}bps OBI={obi:+.2f} OFI={ofi:+.2f} "
-            f"top5_bid={top5_bid:.1f} top5_ask={top5_ask:.1f} depth_evap={evap_pct:.1f}% "
+            f"top5_bid={top5_bid:.1f} lots (${bid_usd_m:.2f}M) "
+            f"top5_ask={top5_ask:.1f} lots (${ask_usd_m:.2f}M) depth_evap={evap_pct:.1f}% "
             f"recent_liquidations={recent_liq_count}"
         )
 
@@ -477,16 +480,20 @@ def build_agent_user_prompt_from_snapshot(
     if isinstance(mkt, dict) and mkt.get("ready"):
         bids = mkt.get("bids") or []
         asks = mkt.get("asks") or []
+        mark_val = float(mkt.get("mark_price", 0.0))
         top5_bid = sum(float(lv[1]) for lv in bids[:5]) if isinstance(bids, list) else 0.0
         top5_ask = sum(float(lv[1]) for lv in asks[:5]) if isinstance(asks, list) else 0.0
+        bid_usd_m = (top5_bid * mark_val) / 1_000_000.0
+        ask_usd_m = (top5_ask * mark_val) / 1_000_000.0
         lines.append(
-            f"MARKET: mark=${float(mkt.get('mark_price', 0.0)):,.2f} "
+            f"MARKET: mark=${mark_val:,.2f} "
             f"last=${float(mkt.get('last_trade_price', 0.0)):,.2f} "
             f"bid=${float(mkt.get('best_bid', 0.0)):,.2f} "
             f"ask=${float(mkt.get('best_ask', 0.0)):,.2f} "
             f"spread={float(mkt.get('spread_bps', 0.0)):.2f}bps "
             f"OBI={float(mkt.get('obi', 0.0)):+.2f} OFI={float(mkt.get('ofi', 0.0)):+.2f} "
-            f"top5_bid={top5_bid:.1f} top5_ask={top5_ask:.1f} "
+            f"top5_bid={top5_bid:.1f} lots (${bid_usd_m:.2f}M) "
+            f"top5_ask={top5_ask:.1f} lots (${ask_usd_m:.2f}M) "
             f"depth_evap={float(mkt.get('liq_evap_pct', 0.0)):.1f}% "
             f"recent_liquidations={int(mkt.get('recent_liquidations', 0))}"
         )
