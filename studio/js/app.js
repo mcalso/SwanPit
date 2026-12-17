@@ -22,6 +22,7 @@ const state = {
   depthView: "curve", // curve | heatmap
   ws: null,
   connState: "connecting", // connecting | live | reconnecting | replay
+  serverSessionId: null,
   paused: false,
   clockMode: "REALTIME",
   replayPlaying: false,
@@ -259,6 +260,16 @@ function pushWireLog(cls, tag, tsNs, text) {
 
 function ingestEvent(type, data, isFastForward = false) {
   if (!data) return;
+  // Auto-reset entire Studio UI when swanpit-exchange restarts (sim_ts_ns jumps backwards)
+  if (
+    !isFastForward &&
+    state.mode === "live" &&
+    data.sim_ts_ns &&
+    state.lastSimTsNs > 0 &&
+    data.sim_ts_ns + 5e9 < state.lastSimTsNs
+  ) {
+    resetVisualState();
+  }
   if (data.sim_ts_ns && data.sim_ts_ns > state.lastSimTsNs) {
     state.lastSimTsNs = data.sim_ts_ns;
     $("kpiClock").textContent = formatSimTime(data.sim_ts_ns);
@@ -488,11 +499,23 @@ function connectLiveWS() {
   const ws = new WebSocket(url);
   state.ws = ws;
 
-  ws.onopen = () => {
+  ws.onopen = async () => {
+    const wasReconnecting = state.connState === "reconnecting";
     state.connState = "live";
     const pill = $("connPill");
     pill.textContent = t("connLive");
     pill.className = "pill pill-live";
+    if (wasReconnecting) {
+      try {
+        const h = await (await fetch("/api/health", { cache: "no-store" })).json();
+        if (h.session_id && state.serverSessionId && h.session_id !== state.serverSessionId) {
+          state.serverSessionId = h.session_id;
+          resetVisualState();
+        } else if (h.session_id) {
+          state.serverSessionId = h.session_id;
+        }
+      } catch (_) {}
+    }
   };
 
   ws.onmessage = (evt) => {
@@ -837,7 +860,8 @@ async function boot() {
   startRenderLoop();
 
   try {
-    const health = await (await fetch("/api/health")).json();
+    const health = await (await fetch("/api/health", { cache: "no-store" })).json();
+    if (health.session_id) state.serverSessionId = health.session_id;
     if (!health.live_mode) {
       switchMode("replay");
       return;

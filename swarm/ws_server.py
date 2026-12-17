@@ -81,6 +81,7 @@ class SwanPitWSServer:
         self.studio_dir = studio_dir
         self.replays_dir = replays_dir
         self.live_mode = live_mode
+        self.session_id = f"sp-{int(time.time() * 1000)}"
 
         self._server: Optional[asyncio.base_events.Server] = None
         self._clients: set[asyncio.StreamWriter] = set()
@@ -230,7 +231,12 @@ class SwanPitWSServer:
 
         if path == "/api/health":
             body = json.dumps(
-                {"status": "ok", "live_mode": self.live_mode, "ws_clients": self.client_count}
+                {
+                    "status": "ok",
+                    "live_mode": self.live_mode,
+                    "ws_clients": self.client_count,
+                    "session_id": self.session_id,
+                }
             ).encode("utf-8")
             await self._send_http(writer, "200 OK", "application/json; charset=utf-8", body)
             return
@@ -287,7 +293,7 @@ class SwanPitWSServer:
             f"HTTP/1.1 {status}\r\n"
             f"Content-Type: {content_type}\r\n"
             f"Content-Length: {len(body)}\r\n"
-            "Cache-Control: no-cache\r\n"
+            "Cache-Control: no-store, no-cache, must-revalidate\r\n"
             "Connection: close\r\n\r\n"
         ).encode("ascii")
         writer.write(hdr + body)

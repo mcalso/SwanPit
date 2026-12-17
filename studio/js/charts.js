@@ -395,6 +395,10 @@ export class KlineChart {
     const px = Number(trade.price);
     if (!Number.isFinite(px) || px <= 0) return;
     const ts = trade.sim_ts_ns || 0;
+    // Detect exchange restart (sim_ts_ns jumped backwards) so chart never freezes on stale session
+    if (ts > 0 && this.latestTsNs > 0 && ts + 5e9 < this.latestTsNs) {
+      this.reset();
+    }
     if (this.baseTsNs === null && ts > 0) this.baseTsNs = ts;
     if (ts > this.latestTsNs) this.latestTsNs = ts;
 
@@ -414,6 +418,9 @@ export class KlineChart {
     const px = Number(markPrice);
     if (!Number.isFinite(px) || px <= 0) return;
     const ts = simTsNs || 0;
+    if (ts > 0 && this.latestTsNs > 0 && ts + 5e9 < this.latestTsNs) {
+      this.reset();
+    }
     if (this.baseTsNs === null && ts > 0) this.baseTsNs = ts;
     if (ts > this.latestTsNs) this.latestTsNs = ts;
 
