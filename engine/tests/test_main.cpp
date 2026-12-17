@@ -1332,6 +1332,214 @@ void T20_ShmTruncatedReaderSafeAndAtomicSeqlock() {
   writer.close();
 }
 
+// ----------------------------------------------------------------------------
+// T21: MarketMakerBot PostOnly Anti-Crossing Clamp & LUNA $1.00 Ladder Depth
+// ----------------------------------------------------------------------------
+void T21_MarketMakerPostOnlyClampAndLunaLowPrice() {
+  MMConfig cfg{};
+  cfg.account_id = 10;
+  cfg.base_spread_bps_x100 = 200;
+  cfg.level_step_bps_x100 = 180;
+  cfg.num_levels = 8;
+  cfg.base_level_qty = 10'000;
+  MarketMakerBot mm(cfg);
+
+  // 1. Stale 3rd-party crossing GTC bid at $10,500 while ref_mid = $10,000:
+  //    MM asks MUST clamp >= snap.best_bid + 1 so ZERO PostOnlyWouldCross rejects occur!
+  BookL2Snapshot snap{};
+  snap.sim_ts_ns = 1'000'000'000ULL;
+  snap.last_trade_price = 1'000'000;
+  snap.mark_price = 1'000'000;
+  snap.mid_price = 1'000'000;
+  snap.best_bid = 1'050'000;
+  snap.best_ask = 1'051'000;
+
+  std::vector<NewOrderReq> orders;
+  mm.on_book_snapshot(
+      snap, [](const BatchCancelReq&) {}, [&](const NewOrderReq& o) { orders.push_back(o); });
+  CHECK(!orders.empty());
+  for (const auto& o : orders) {
+    if (o.side == Side::Buy) CHECK(o.price < snap.best_ask);
+    if (o.side == Side::Sell) CHECK(o.price > snap.best_bid);
+  }
+
+  // 2. LUNA $1.00 (100 ticks): 1-tick trade bounce MUST NOT trigger PullAll,
+  //    ladder levels MUST have distinct ticks, and lot size scales up for dollar depth!
+  MarketMakerBot mm_luna(cfg);
+  for (int i = 0; i < 20; ++i) {
+    TradeEvent te{};
+    te.price = (i % 2 == 0) ? 100 : 101; // 1-tick bounce at $1.00
+    mm_luna.on_trade(te);
+  }
+  BookL2Snapshot luna_snap{};
+  luna_snap.sim_ts_ns = 2'000'000'000ULL;
+  luna_snap.last_trade_price = 100;
+  luna_snap.mark_price = 100;
+  luna_snap.mid_price = 100;
+  luna_snap.best_bid = 99;
+  luna_snap.best_ask = 101;
+  orders.clear();
+  mm_luna.on_book_snapshot(
+      luna_snap, [](const BatchCancelReq&) {}, [&](const NewOrderReq& o) { orders.push_back(o); });
+  CHECK(mm_luna.effective_regime() == MMRegimeMode::Normal);
+  CHECK(mm_luna.toxicity_pull_count() == 0);
+
+  std::vector<PriceTick> ask_prices;
+  for (const auto& o : orders) {
+    if (o.side == Side::Sell) {
+      ask_prices.push_back(o.price);
+      CHECK(o.qty > cfg.base_level_qty); // Notional scaling active at $1.00!
+    }
+  }
+  CHECK(ask_prices.size() == 8);
+  for (size_t i = 1; i < ask_prices.size(); ++i) {
+    CHECK(ask_prices[i] > ask_prices[i - 1]); // Strictly distinct price ticks!
+  }
+}
+
+// ----------------------------------------------------------------------------
+// T22: MarketMakerBot Scheme B Vol Scaling, Fractional Unwind & Params Guard
+// ----------------------------------------------------------------------------
+void T22_MarketMakerSchemeBVolScalingAndFractionalUnwind() {
+  MMConfig cfg{};
+  cfg.account_id = 10;
+  cfg.inventory_skew_gamma_ppm = 150'000;
+  cfg.depth_scale_ppm = kRateScale;
+  MarketMakerBot mm(cfg);
+
+  // 1. 5-minute historical bar range of 500 bps (5% crash bar) -> DefensiveWiden, NOT PullAll!
+  SetExternalIndexReq ext{};
+  ext.index_price = 800'000;
+  ext.anchor_weight_ppm = 850'000;
+  ext.volatility_bps = 500;
+  ext.mode_flags = 0x03;
+  mm.on_external_index(ext);
+
+  BookL2Snapshot snap{};
+  snap.sim_ts_ns = 1'000'000'000ULL;
+  snap.last_trade_price = 805'000;
+  snap.mark_price = 802'000;
+  snap.mid_price = 802'000;
+  snap.best_bid = 801'500;
+  snap.best_ask = 802'500;
+
+  size_t quoted = 0;
+  mm.on_book_snapshot(
+      snap, [](const BatchCancelReq&) {}, [&](const NewOrderReq&) { ++quoted; });
+  CHECK(mm.effective_regime() == MMRegimeMode::DefensiveWiden);
+  CHECK(mm.toxicity_pull_count() == 0);
+  CHECK(quoted > 0);
+
+  // 2. Partial UpdateMMParamsReq with 0 gamma & 0 depth_scale_ppm MUST preserve prior values!
+  UpdateMMParamsReq upd{};
+  upd.account_id = 10;
+  upd.regime_mode = MMRegimeMode::AggressiveUnwind;
+  upd.inventory_skew_gamma_ppm = 0;
+  upd.depth_scale_ppm = 0;
+  mm.on_params_update(upd);
+  CHECK(mm.config().inventory_skew_gamma_ppm == 150'000);
+  CHECK(mm.config().depth_scale_ppm == kRateScale);
+
+  // 3. AggressiveUnwind on fractional 0.300 lot position MUST clamp qty == 300 (<= abs_pos)!
+  mm.set_position_qty(300);
+  NewOrderReq unwind_ord{};
+  bool got_unwind = false;
+  snap.sim_ts_ns = 2'000'000'000ULL;
+  mm.on_book_snapshot(
+      snap,
+      [](const BatchCancelReq&) {},
+      [&](const NewOrderReq& o) {
+        unwind_ord = o;
+        got_unwind = true;
+      });
+  CHECK(got_unwind);
+  CHECK(unwind_ord.qty == 300);
+  CHECK(unwind_ord.side == Side::Sell);
+}
+
+// ----------------------------------------------------------------------------
+// T23: HawkesFlowBot Self-Excitation Under Heavy External Flow (No Starvation)
+// ----------------------------------------------------------------------------
+void T23_HawkesSelfExcitationUnderHeavyFlow() {
+  HawkesConfig cfg{};
+  cfg.account_id = 20;
+  cfg.base_rate_hz = 4.0;
+  cfg.excitation_alpha = 2.0;
+  cfg.decay_beta = 3.0;
+  cfg.rng_seed = 42;
+
+  HawkesFlowBot calm_bot(cfg);
+  HawkesFlowBot busy_bot(cfg);
+
+  BookL2Snapshot snap{};
+  snap.best_bid = 999'900;
+  snap.best_ask = 1'000'100;
+  snap.mid_price = 1'000'000;
+
+  uint32_t calm_fires = 0;
+  uint32_t busy_fires = 0;
+  for (uint64_t step = 1; step <= 200; ++step) {
+    const SimTimeNs ts = step * 30'000'000ULL; // 30ms snapshots (6s total)
+    // Heavy external trades arrive right BEFORE every snapshot on busy_bot!
+    busy_bot.on_external_trade(ts - 1'000'000ULL);
+    busy_bot.on_external_trade(ts - 500'000ULL);
+    if (calm_bot.step(ts, snap, [](const NewOrderReq&) {})) ++calm_fires;
+    if (busy_bot.step(ts, snap, [](const NewOrderReq&) {})) ++busy_fires;
+  }
+  // Excited flow MUST fire MORE often than calm baseline (old bug starved busy_bot to near-0!)
+  CHECK(busy_fires > calm_fires);
+  CHECK(busy_fires >= 40);
+}
+
+// ----------------------------------------------------------------------------
+// T24: MeanReversionBot Fork Anchor Sync & One-Sided Scheme B Arbitrage
+// ----------------------------------------------------------------------------
+void T24_MeanReversionForkAnchorAndOneSidedArb() {
+  MeanReversionConfig cfg{};
+  cfg.account_id = 21;
+  cfg.order_qty = 10'000;
+  MeanReversionBot bot(cfg);
+
+  // 1. Seed calm anchor at $10,000, then enter Scheme B crashing to $2,500
+  BookL2Snapshot s0{};
+  s0.mid_price = 1'000'000;
+  s0.best_bid = 999'900;
+  s0.best_ask = 1'000'100;
+  bot.step(100'000'000ULL, s0, [](const NewOrderReq&) {});
+
+  SetExternalIndexReq ext{};
+  ext.index_price = 250'000; // $2,500
+  ext.anchor_weight_ppm = 850'000;
+  ext.mode_flags = 0x03;
+  bot.on_external_index(ext);
+
+  // One-sided book with stale bid at $3,000 (best_ask == 0): arb MUST still sell to clear stale bid!
+  BookL2Snapshot one_sided{};
+  one_sided.best_bid = 300'000;
+  one_sided.best_ask = 0;
+  one_sided.mid_price = 300'000;
+  one_sided.last_trade_price = 300'000;
+  NewOrderReq arb_ord{};
+  bool fired = bot.step(300'000'000ULL, one_sided, [&](const NewOrderReq& o) { arb_ord = o; });
+  CHECK(fired);
+  CHECK(arb_ord.side == Side::Sell);
+
+  // 2. Detach/Fork at $2,500: anchor_px_ MUST equal ~$2,500 (NOT stale $10,000!),
+  //    so calm snapshots around $2,500 MUST NOT fire a fake mean-reversion buy pump!
+  SetExternalIndexReq detach{};
+  detach.index_price = 0;
+  detach.anchor_weight_ppm = 0;
+  detach.mode_flags = 0;
+  bot.on_external_index(detach);
+
+  BookL2Snapshot post_fork{};
+  post_fork.best_bid = 249'900;
+  post_fork.best_ask = 250'100;
+  post_fork.mid_price = 250'000;
+  bool fake_buy = bot.step(1'000'000'000ULL, post_fork, [](const NewOrderReq&) {});
+  CHECK(!fake_buy);
+}
+
 } // namespace
 
 int main() {
@@ -1356,6 +1564,10 @@ int main() {
   RUN_TEST(T18_PartialFillPoolExhaustedAndModifyCancelAck);
   RUN_TEST(T19_Sub1xBusySpinClockAndHighAccountIds);
   RUN_TEST(T20_ShmTruncatedReaderSafeAndAtomicSeqlock);
+  RUN_TEST(T21_MarketMakerPostOnlyClampAndLunaLowPrice);
+  RUN_TEST(T22_MarketMakerSchemeBVolScalingAndFractionalUnwind);
+  RUN_TEST(T23_HawkesSelfExcitationUnderHeavyFlow);
+  RUN_TEST(T24_MeanReversionForkAnchorAndOneSidedArb);
 
   std::cout << "=== Summary: " << (g_tests_run - g_tests_failed) << "/" << g_tests_run
             << " passed ===\n";

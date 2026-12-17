@@ -23,10 +23,12 @@ struct MMObligationSLA {
 
   void record_sample(bool is_normal_vol_period,
                      bool has_both_sides_quoted,
-                     int32_t quoted_spread_bps) noexcept {
+                     int32_t quoted_spread_bps,
+                     int32_t min_feasible_spread_bps = 0) noexcept {
     if (!is_normal_vol_period) return;
     ++normal_regime_ticks;
-    if (has_both_sides_quoted && quoted_spread_bps > 0 && quoted_spread_bps <= max_sla_spread_bps) {
+    const int32_t eff_max = std::max(max_sla_spread_bps, min_feasible_spread_bps);
+    if (has_both_sides_quoted && quoted_spread_bps >= 0 && quoted_spread_bps <= eff_max) {
       ++compliant_ticks;
     }
   }
@@ -83,12 +85,22 @@ public:
     cfg_.regime_mode = req.regime_mode;
     if (req.base_spread_bps_x100 > 0) cfg_.base_spread_bps_x100 = req.base_spread_bps_x100;
     if (req.spread_mult_ppm > 0) cfg_.spread_mult_ppm = req.spread_mult_ppm;
-    if (req.inventory_skew_gamma_ppm >= 0) {
+    if (req.inventory_skew_gamma_ppm > 0) {
       cfg_.inventory_skew_gamma_ppm = req.inventory_skew_gamma_ppm;
     }
-    if (req.depth_scale_ppm >= 0) cfg_.depth_scale_ppm = req.depth_scale_ppm;
+    if (req.depth_scale_ppm > 0) cfg_.depth_scale_ppm = req.depth_scale_ppm;
     if (req.toxicity_threshold_ppm > 0) cfg_.toxicity_threshold_ppm = req.toxicity_threshold_ppm;
     force_refresh_ = true;
+  }
+
+  void on_clock_reset() noexcept {
+    last_quote_ts_ns_ = 0;
+    last_price_ = 0;
+    ewma_var_bps2_ = 4.0;
+    trade_seen_since_snap_ = false;
+    force_refresh_ = true;
+    is_eliminated_ = false;
+    position_qty_ = 0;
   }
 
   void on_account_state(const AccountStateEvent& ev) noexcept {
@@ -99,12 +111,13 @@ public:
 
   void on_external_index(const SetExternalIndexReq& req) noexcept {
     const PriceTick prev_idx = ext_index_price_;
-    ext_index_price_ = (req.index_price > 0) ? req.index_price : 0;
+    const bool ext_active = (req.index_price > 0) && ((req.mode_flags & 0x01U) != 0);
+    ext_index_price_ = ext_active ? req.index_price : 0;
     ext_anchor_weight_ = std::clamp(
         static_cast<double>(req.anchor_weight_ppm) / static_cast<double>(kRateScale),
         0.0,
         1.0);
-    ext_vol_bps_ = std::clamp(static_cast<double>(req.volatility_bps), 0.0, 200.0);
+    ext_vol_bps_ = ext_active ? std::clamp(static_cast<double>(req.volatility_bps), 0.0, 2'000.0) : 0.0;
     if (ext_index_price_ > 0 && prev_idx > 0) {
       const double move_bps =
           std::abs(static_cast<double>(ext_index_price_ - prev_idx)) /
@@ -128,6 +141,7 @@ public:
       const QtyLot delta = (ev.aggressor_side == Side::Buy) ? ev.qty : -ev.qty;
       position_qty_ += delta;
     }
+    trade_seen_since_snap_ = true;
     update_volatility(ev.price);
   }
 
@@ -159,13 +173,26 @@ public:
     }
     if (ref_mid <= 0) return;
 
-    update_volatility(ref_mid);
+    // Feed ONLY executed perp trade price (snap.last_trade_price) into volatility tracker,
+    // never blended ext_index_price_ -> eliminates Scheme B basis ping-pong while still
+    // catching sudden local price sweeps even if caller only invokes on_book_snapshot()!
+    if (snap.last_trade_price > 0 && snap.last_trade_price != last_price_) {
+      update_volatility(snap.last_trade_price);
+    } else if (!trade_seen_since_snap_) {
+      ewma_var_bps2_ = std::max(4.0, 0.85 * ewma_var_bps2_);
+    }
+    trade_seen_since_snap_ = false;
 
-    // Assess real-time toxicity from OFI and realized volatility
+    // Assess real-time toxicity from OFI and properly time-scaled volatility:
+    // ext_vol_bps_ is a 5-minute (300s) bar range, so convert to ~1s equivalent (/ sqrt(300) ~= 18).
+    // Only genuine local realized micro-shocks trigger PullAll; elevated 5m historical range
+    // widens spreads defensively (DefensiveWiden) without evaporating the entire book!
     const int32_t ofi = snap.ofi_ppm;
-    const double vol_bps = std::max(std::sqrt(ewma_var_bps2_), ext_vol_bps_ * 0.45);
+    const double realized_vol_bps = std::sqrt(ewma_var_bps2_);
+    const double ext_1s_vol_bps = ext_vol_bps_ / 18.0;
+    const double vol_bps = std::max(realized_vol_bps, ext_1s_vol_bps);
     const int32_t pull_thresh = std::max<int32_t>(cfg_.toxicity_threshold_ppm, 850'000);
-    const bool extreme_vol = (vol_bps >= cfg_.vol_pull_threshold_bps);
+    const bool extreme_vol = (realized_vol_bps >= cfg_.vol_pull_threshold_bps);
     const bool elevated_vol = (vol_bps >= cfg_.vol_widen_threshold_bps);
     // Require BOTH extreme sell toxicity AND realized volatility jump before auto-pulling all bids
     // (prevents a calm-market 1s noise burst from creating an asymmetric downward bid vacuum!)
@@ -185,8 +212,10 @@ public:
     }
 
     const bool regime_changed = (effective != last_effective_regime_);
+    const bool clock_rewound = (last_quote_ts_ns_ > 0 && snap.sim_ts_ns < last_quote_ts_ns_);
     const bool interval_elapsed =
-        (last_quote_ts_ns_ == 0) || (snap.sim_ts_ns >= last_quote_ts_ns_ + cfg_.quote_refresh_ns);
+        (last_quote_ts_ns_ == 0) || clock_rewound ||
+        (snap.sim_ts_ns >= last_quote_ts_ns_ + cfg_.quote_refresh_ns);
 
     if (!regime_changed && !force_refresh_ && !interval_elapsed) {
       return;
@@ -215,6 +244,7 @@ public:
       bc.side_filter = SideFilter::Both;
       on_batch_cancel(bc);
       if (position_qty_ != 0) {
+        const QtyLot abs_pos = abs_i64(position_qty_);
         NewOrderReq unwind{};
         unwind.client_order_id = ++next_coid_;
         unwind.account_id = cfg_.account_id;
@@ -223,7 +253,8 @@ public:
         unwind.tif = TimeInForce::IOC;
         unwind.flags = static_cast<uint8_t>(OrderFlags::ReduceOnly);
         unwind.price = 0;
-        unwind.qty = std::max<QtyLot>(kQtyScale, abs_i64(position_qty_) / 2);
+        // Clamp to abs_pos so fractional < 1.0 lot positions are never rejected by ReduceOnly!
+        unwind.qty = std::min(abs_pos, std::max<QtyLot>(kQtyScale, abs_pos / 2));
         on_new_order(unwind);
       }
       sla_.record_sample(is_normal_vol, false, 0);
@@ -238,20 +269,22 @@ public:
       on_batch_cancel(bc);
     }
 
-    const QtyLot hard_cap = cfg_.max_inventory_qty * 3;
-    const bool over_long_soft = (position_qty_ >= cfg_.max_inventory_qty);
-    const bool over_short_soft = (position_qty_ <= -cfg_.max_inventory_qty);
-    const bool quote_bids = (effective != MMRegimeMode::PullAllBids) &&
-                            (position_qty_ < hard_cap);
+    // Preserve healthy dollar depth & inventory limits during extreme low-price crashes (e.g. LUNA $1)
+    const double px_notional_mult = std::clamp(
+        1'000'000.0 / static_cast<double>(std::max<PriceTick>(10'000, ref_mid)), 1.0, 40.0);
+    const QtyLot soft_cap = static_cast<QtyLot>(
+        std::llround(static_cast<double>(cfg_.max_inventory_qty) * px_notional_mult));
+    const QtyLot hard_cap = soft_cap * 3;
+    const bool over_long_soft = (position_qty_ >= soft_cap);
+    const bool over_short_soft = (position_qty_ <= -soft_cap);
+    bool quote_bids = (effective != MMRegimeMode::PullAllBids) &&
+                      (position_qty_ < hard_cap);
     const bool quote_asks = (position_qty_ > -hard_cap);
     if (effective == MMRegimeMode::PullAllBids) {
       ++toxicity_pull_count_;
     }
 
     // 2. Avellaneda-Stoikov spread & bounded inventory skew
-    //    Invariant: |skew_bps| <= 0.85 * half_spread_bps so best_bid_q < ref_mid < best_ask_q ALWAYS!
-    //    This ensures inventory skew attracts offsetting fills without ever quoting an ask below
-    //    last_trade_price (which would cause a self-exciting exponential price slide).
     double spread_mult = static_cast<double>(cfg_.spread_mult_ppm) / kRateScale;
     double depth_scale = static_cast<double>(cfg_.depth_scale_ppm) / kRateScale;
     if (effective == MMRegimeMode::DefensiveWiden) {
@@ -273,7 +306,7 @@ public:
     const double gamma = static_cast<double>(cfg_.inventory_skew_gamma_ppm) / kRateScale;
     const double q_norm = std::clamp(
         static_cast<double>(position_qty_) /
-            std::max<double>(1.0, static_cast<double>(cfg_.max_inventory_qty)),
+            std::max<double>(1.0, static_cast<double>(soft_cap)),
         -1.5,
         1.5);
     const double sigma_bps = std::clamp(vol_bps, 2.0, 40.0);
@@ -290,33 +323,53 @@ public:
     const double bid_size_scale = over_long_soft ? 0.30 : 1.0;
     const double ask_size_scale = over_short_soft ? 0.30 : 1.0;
 
-    const PriceTick best_bid_q = std::max<PriceTick>(
+    PriceTick best_bid_q = std::max<PriceTick>(
         1,
         std::min<PriceTick>(
-            ref_mid - 1,
+            std::max<PriceTick>(1, ref_mid - 1),
             reservation_px - static_cast<PriceTick>(std::llround(
                                  static_cast<double>(ref_mid) * (half_spread_bps + bid_extra_bps) / 10'000.0))));
-    const PriceTick best_ask_q = std::max<PriceTick>(
+    PriceTick best_ask_q = std::max<PriceTick>(
         std::max<PriceTick>(ref_mid + 1, best_bid_q + 1),
         reservation_px + static_cast<PriceTick>(std::llround(
                              static_cast<double>(ref_mid) * (half_spread_bps + ask_extra_bps) / 10'000.0)));
 
+    // Book-aware PostOnly anti-crossing clamp: prevents permanent PostOnlyWouldCross deadlock
+    // when another MM or resting 3rd-party GTC order sits across ref_mid!
+    if (snap.best_ask > 0 && best_bid_q >= snap.best_ask) {
+      if (snap.best_ask > 1) {
+        best_bid_q = snap.best_ask - 1;
+      } else {
+        quote_bids = false;
+      }
+    }
+    if (snap.best_bid > 0 && best_ask_q <= snap.best_bid) {
+      best_ask_q = snap.best_bid + 1;
+    }
+    if (quote_bids && best_ask_q <= best_bid_q) {
+      best_ask_q = best_bid_q + 1;
+    }
+
     const int32_t quoted_spread_bps =
         static_cast<int32_t>(std::llround(static_cast<double>(best_ask_q - best_bid_q) * 10'000.0 /
                                           static_cast<double>(ref_mid)));
+    const int32_t min_2tick_bps = static_cast<int32_t>(
+        std::ceil(20'000.0 / static_cast<double>(std::max<PriceTick>(1, ref_mid))));
 
     const uint32_t levels = std::max<uint32_t>(1, cfg_.num_levels);
     for (uint32_t lvl = 0; lvl < levels; ++lvl) {
-      const PriceTick offset_ticks = static_cast<PriceTick>(
+      const PriceTick raw_offset = static_cast<PriceTick>(
           std::llround(static_cast<double>(ref_mid) * (step_bps * lvl) / 10'000.0));
+      // Guarantee distinct price ticks per level even at ultra-low LUNA $1.00 prices!
+      const PriceTick offset_ticks = std::max<PriceTick>(static_cast<PriceTick>(lvl), raw_offset);
       // Deeper levels carry gradually larger size (1.0x -> 2.4x)
-      const double lvl_size_mult = (1.0 + 0.2 * static_cast<double>(lvl)) * depth_scale;
+      const double lvl_size_mult = (1.0 + 0.2 * static_cast<double>(lvl)) * depth_scale * px_notional_mult;
 
-      if (quote_bids) {
+      if (quote_bids && best_bid_q > offset_ticks) {
         const QtyLot bid_qty =
             std::max<QtyLot>(kQtyScale, static_cast<QtyLot>(std::llround(
                                             static_cast<double>(cfg_.base_level_qty) * lvl_size_mult * bid_size_scale)));
-        const PriceTick bp = std::max<PriceTick>(1, best_bid_q - offset_ticks);
+        const PriceTick bp = best_bid_q - offset_ticks;
         NewOrderReq ord{};
         ord.client_order_id = ++next_coid_;
         ord.account_id = cfg_.account_id;
@@ -345,7 +398,7 @@ public:
       }
     }
 
-    sla_.record_sample(is_normal_vol, quote_bids && quote_asks, quoted_spread_bps);
+    sla_.record_sample(is_normal_vol, quote_bids && quote_asks, quoted_spread_bps, min_2tick_bps);
   }
 
   [[nodiscard]] const MMConfig& config() const noexcept { return cfg_; }
@@ -358,8 +411,11 @@ private:
   void update_volatility(PriceTick px) noexcept {
     if (px <= 0) return;
     if (last_price_ > 0) {
+      // Subtract 1 tick of quantization noise so LUNA $1.00 bid/ask bounce doesn't look like 100 bps!
+      const PriceTick diff = abs_i64(px - last_price_);
+      const PriceTick eff_diff = (diff > 1) ? (diff - 1) : 0;
       const double ret_bps =
-          (static_cast<double>(px - last_price_) / static_cast<double>(last_price_)) * 10'000.0;
+          (static_cast<double>(eff_diff) / static_cast<double>(last_price_)) * 10'000.0;
       const double sq = ret_bps * ret_bps;
       // Fast EWMA variance (alpha = 0.15); quiet zero-return ticks naturally decay realized vol!
       ewma_var_bps2_ = std::max(4.0, 0.85 * ewma_var_bps2_ + 0.15 * sq);
@@ -373,6 +429,7 @@ private:
   QtyLot position_qty_ = 0;
   bool is_eliminated_ = false;
   bool force_refresh_ = true;
+  bool trade_seen_since_snap_ = false;
   PriceTick last_price_ = 0;
   PriceTick ext_index_price_ = 0;
   double ext_anchor_weight_ = 0.0;

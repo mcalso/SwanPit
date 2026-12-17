@@ -577,7 +577,9 @@ public:
   IpcClient(const IpcClient&) = delete;
   IpcClient& operator=(const IpcClient&) = delete;
 
-  bool connect_uds(const std::string& uds_path, const std::string& shm_name = "") {
+  bool connect_uds(const std::string& uds_path,
+                   const std::string& shm_name = "",
+                   bool shm_start_from_latest = false) {
     disconnect();
     fd_ = ::socket(AF_UNIX, SOCK_STREAM, 0);
     if (fd_ < 0) return false;
@@ -597,7 +599,7 @@ public:
     }
     set_nonblocking(fd_);
     if (!shm_name.empty()) {
-      if (shm_reader_.open(shm_name.c_str(), false)) {
+      if (shm_reader_.open(shm_name.c_str(), shm_start_from_latest)) {
         // Unsubscribe from redundant UDS egress mirror (avoids pinning 2 MB server tx_buf)
         SubscribeReq sub{};
         sub.stream_mask = 0;
@@ -642,6 +644,22 @@ public:
 
   [[nodiscard]] bool is_connected() const noexcept { return fd_ >= 0; }
   [[nodiscard]] bool has_shm() const noexcept { return shm_reader_.is_open(); }
+
+  // Non-blocking peer-liveness check (detects exchange shutdown even when reading via SHM).
+  bool check_socket_alive() noexcept {
+    if (fd_ < 0) return false;
+    uint8_t b = 0;
+    const ssize_t n = ::recv(fd_, &b, 1, MSG_PEEK | MSG_DONTWAIT);
+    if (n == 0) {
+      disconnect();
+      return false;
+    }
+    if (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) {
+      disconnect();
+      return false;
+    }
+    return true;
+  }
 
   template <typename T>
   bool send_pod(MsgType type, const T& pod, bool with_crc = false) noexcept {

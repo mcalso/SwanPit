@@ -59,6 +59,10 @@ int main(int argc, char** argv) {
     } else if (arg == "--help" || arg == "-h") {
       print_usage(argv[0]);
       return 0;
+    } else {
+      std::cerr << "[swanpit-bots] Unknown or incomplete argument: " << arg << "\n";
+      print_usage(argv[0]);
+      return 2;
     }
   }
   if (!has_explicit_seed) {
@@ -74,7 +78,7 @@ int main(int argc, char** argv) {
 
   IpcClient client;
   for (int attempt = 0; attempt < 50 && !g_stop.load(); ++attempt) {
-    if (client.connect_uds(uds_path, shm_name)) break;
+    if (client.connect_uds(uds_path, shm_name, /*shm_start_from_latest=*/true)) break;
     std::this_thread::sleep_for(std::chrono::milliseconds(100));
   }
   if (!client.is_connected()) {
@@ -95,11 +99,15 @@ int main(int argc, char** argv) {
     client.send_pod(MsgType::RegisterAccountReq, req);
   };
 
-  register_acct(10, 30'000'000, 5, static_cast<uint8_t>(AccountRoleFlags::MarketMaker));
-  register_acct(11, 20'000'000, 5, static_cast<uint8_t>(AccountRoleFlags::MarketMaker));
-  register_acct(20, 10'000'000, 5, static_cast<uint8_t>(AccountRoleFlags::BotFlow));
-  register_acct(21, 10'000'000, 5, static_cast<uint8_t>(AccountRoleFlags::BotFlow));
-  register_acct(22, 10'000'000, 5, static_cast<uint8_t>(AccountRoleFlags::BotFlow));
+  auto register_all_bot_accounts = [&]() {
+    register_acct(10, 30'000'000, 5, static_cast<uint8_t>(AccountRoleFlags::MarketMaker));
+    register_acct(11, 20'000'000, 5, static_cast<uint8_t>(AccountRoleFlags::MarketMaker));
+    register_acct(20, 10'000'000, 5, static_cast<uint8_t>(AccountRoleFlags::BotFlow));
+    // Cross-venue Scheme B arbitrageur carries deeper bankroll for multi-day crisis sweeps
+    register_acct(21, 50'000'000, 5, static_cast<uint8_t>(AccountRoleFlags::BotFlow));
+    register_acct(22, 10'000'000, 5, static_cast<uint8_t>(AccountRoleFlags::BotFlow));
+  };
+  register_all_bot_accounts();
 
   // Suppress noisy UDS echo if SHM broadcast is attached
   if (client.has_shm()) {
@@ -158,8 +166,22 @@ int main(int argc, char** argv) {
 
   EgressEvent ev{};
   uint64_t snapshots_seen = 0;
+  SimTimeNs last_sim_ts_ns = 0;
   bool engine_paused = false;
-  while (!g_stop.load(std::memory_order_acquire)) {
+  bool barrier_active = false;
+  uint64_t last_liveness_wall_ns = steady_now_ns();
+
+  auto handle_clock_reset = [&]() {
+    mm1.on_clock_reset();
+    mm2.on_clock_reset();
+    hawkes.on_clock_reset();
+    mean_rev.on_clock_reset();
+    momentum.on_clock_reset();
+    register_all_bot_accounts();
+    last_sim_ts_ns = 0;
+  };
+
+  while (!g_stop.load(std::memory_order_acquire) && client.is_connected()) {
     bool did_work = false;
     while (client.poll_event(ev)) {
       did_work = true;
@@ -168,8 +190,13 @@ int main(int argc, char** argv) {
           if (ev.payload_len == sizeof(BookL2Snapshot)) {
             BookL2Snapshot snap{};
             std::memcpy(&snap, ev.payload, sizeof(snap));
+            if (last_sim_ts_ns > 0 && snap.sim_ts_ns < last_sim_ts_ns) {
+              handle_clock_reset();
+            }
+            last_sim_ts_ns = snap.sim_ts_ns;
             ++snapshots_seen;
-            if (!engine_paused) {
+            // Freeze quoting & flow while paused OR inside ElasticBarrier (prevents BatchCancel book wipe!)
+            if (!engine_paused && !barrier_active) {
               mm1.on_book_snapshot(snap, send_bc, send_ord);
               mm2.on_book_snapshot(snap, send_bc, send_ord);
               hawkes.step(snap.sim_ts_ns, snap, send_ord);
@@ -183,6 +210,10 @@ int main(int argc, char** argv) {
             ClockStateEvent cs{};
             std::memcpy(&cs, ev.payload, sizeof(cs));
             engine_paused = (cs.is_paused != 0);
+            barrier_active = (cs.barrier_active != 0);
+            if (cs.sim_ts_ns == 0 && last_sim_ts_ns > 0) {
+              handle_clock_reset();
+            }
           }
           break;
         case MsgType::TradeEvent:
@@ -203,6 +234,9 @@ int main(int argc, char** argv) {
             std::memcpy(&ae, ev.payload, sizeof(ae));
             mm1.on_account_state(ae);
             mm2.on_account_state(ae);
+            hawkes.on_account_state(ae);
+            mean_rev.on_account_state(ae);
+            momentum.on_account_state(ae);
           }
           break;
         case MsgType::MMParamsBroadcast:
@@ -228,10 +262,19 @@ int main(int argc, char** argv) {
             mm2.on_external_index(eb.index);
             hawkes.on_external_index(eb.index);
             mean_rev.on_external_index(eb.index);
+            momentum.on_external_index(eb.index);
           }
           break;
         default:
           break;
+      }
+    }
+
+    const uint64_t now_wall = steady_now_ns();
+    if (now_wall - last_liveness_wall_ns >= 250'000'000ULL) {
+      last_liveness_wall_ns = now_wall;
+      if (!client.check_socket_alive()) {
+        break;
       }
     }
 

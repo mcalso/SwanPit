@@ -67,8 +67,24 @@ public:
     excitation_r_ = std::min(20.0, excitation_r_ + 0.5);
   }
 
+  void on_account_state(const AccountStateEvent& ev) noexcept {
+    if (ev.account_id != cfg_.account_id) return;
+    position_qty_ = ev.position_qty;
+    is_eliminated_ = (ev.is_eliminated != 0);
+  }
+
+  void on_clock_reset() noexcept {
+    last_decay_ts_ns_ = 0;
+    last_step_ts_ns_ = 0;
+    excitation_r_ = 0.0;
+    micro_wave_ = 0.0;
+    position_qty_ = 0;
+    is_eliminated_ = false;
+  }
+
   void on_external_index(const SetExternalIndexReq& req) noexcept {
-    suppress_micro_wave_ = (req.index_price > 0) && ((req.mode_flags & 0x02U) != 0);
+    const bool ext_active = (req.index_price > 0) && ((req.mode_flags & 0x01U) != 0);
+    suppress_micro_wave_ = ext_active && ((req.mode_flags & 0x02U) != 0);
     if (suppress_micro_wave_) {
       micro_wave_ = 0.0;
     }
@@ -77,14 +93,16 @@ public:
   // Advances Hawkes intensity over dt and emits 0 or 1 market taker order.
   template <typename OnNewOrderFn>
   bool step(SimTimeNs sim_ts_ns, const BookL2Snapshot& snap, OnNewOrderFn&& on_new_order) noexcept {
-    if (snap.best_bid <= 0 || snap.best_ask <= 0) return false;
-    if (last_ts_ns_ == 0) {
-      last_ts_ns_ = sim_ts_ns;
+    if (is_eliminated_ || snap.best_bid <= 0 || snap.best_ask <= 0) return false;
+    if (last_step_ts_ns_ == 0 || sim_ts_ns < last_step_ts_ns_) {
+      last_step_ts_ns_ = sim_ts_ns;
+      last_decay_ts_ns_ = sim_ts_ns;
       return false;
     }
-    if (sim_ts_ns <= last_ts_ns_) return false;
+    if (sim_ts_ns == last_step_ts_ns_) return false;
 
-    const double dt_sec = static_cast<double>(sim_ts_ns - last_ts_ns_) / 1e9;
+    const double dt_sec = static_cast<double>(sim_ts_ns - last_step_ts_ns_) / 1e9;
+    last_step_ts_ns_ = sim_ts_ns;
     decay_to(sim_ts_ns);
 
     // Crowd sentiment amplifies arrival rate during high conviction/panic (1.0x -> 3.0x)
@@ -111,8 +129,12 @@ public:
 
     // Sentiment skews buy probability from 0.50 (neutral) to 0.15 (-1.0) or 0.85 (+1.0)
     const double base_buy_prob = std::clamp(0.50 + 0.35 * sentiment_, 0.15, 0.85);
-    const double eff_buy_prob =
+    double eff_buy_prob =
         (std::abs(sentiment_) > 0.35) ? base_buy_prob : std::clamp(base_buy_prob + micro_wave_, 0.32, 0.68);
+    // Soft inventory guard so retail flow bot doesn't exhaust margin in long runs
+    constexpr QtyLot kMaxRetailPos = 1'500'000; // 1,500 lots
+    if (position_qty_ >= kMaxRetailPos) eff_buy_prob = 0.05;
+    else if (position_qty_ <= -kMaxRetailPos) eff_buy_prob = 0.95;
     const Side side = (rng_.uniform01() < eff_buy_prob) ? Side::Buy : Side::Sell;
 
     // Power-law / heavy-tailed order sizing (mostly small retail, occasional medium burst)
@@ -143,11 +165,11 @@ public:
 
 private:
   void decay_to(SimTimeNs ts_ns) noexcept {
-    if (last_ts_ns_ > 0 && ts_ns > last_ts_ns_) {
-      const double dt = static_cast<double>(ts_ns - last_ts_ns_) / 1e9;
+    if (last_decay_ts_ns_ > 0 && ts_ns > last_decay_ts_ns_) {
+      const double dt = static_cast<double>(ts_ns - last_decay_ts_ns_) / 1e9;
       excitation_r_ *= std::exp(-cfg_.decay_beta * dt);
     }
-    last_ts_ns_ = ts_ns;
+    last_decay_ts_ns_ = ts_ns;
   }
 
   HawkesConfig cfg_{};
@@ -157,7 +179,10 @@ private:
   double excitation_r_ = 0.0;
   double micro_wave_ = 0.0;
   bool suppress_micro_wave_ = false;
-  SimTimeNs last_ts_ns_ = 0;
+  bool is_eliminated_ = false;
+  QtyLot position_qty_ = 0;
+  SimTimeNs last_decay_ts_ns_ = 0;
+  SimTimeNs last_step_ts_ns_ = 0;
   ClientOrderId next_coid_ = 200'000;
 };
 
@@ -179,40 +204,87 @@ class MeanReversionBot {
 public:
   explicit MeanReversionBot(const MeanReversionConfig& cfg = MeanReversionConfig{}) : cfg_(cfg) {}
 
+  void on_account_state(const AccountStateEvent& ev) noexcept {
+    if (ev.account_id != cfg_.account_id) return;
+    position_qty_ = ev.position_qty;
+    is_eliminated_ = (ev.is_eliminated != 0);
+  }
+
+  void on_clock_reset() noexcept {
+    anchor_px_ = 0.0;
+    last_fire_ts_ = 0;
+    position_qty_ = 0;
+    is_eliminated_ = false;
+  }
+
   void on_external_index(const SetExternalIndexReq& req) noexcept {
-    ext_index_price_ = (req.index_price > 0) ? req.index_price : 0;
-    ext_anchor_weight_ = std::clamp(
-        static_cast<double>(req.anchor_weight_ppm) / static_cast<double>(kRateScale),
-        0.0,
-        1.0);
+    const bool ext_active = (req.index_price > 0) && ((req.mode_flags & 0x01U) != 0);
+    ext_index_price_ = ext_active ? req.index_price : 0;
+    ext_anchor_weight_ = ext_active
+                             ? std::clamp(
+                                   static_cast<double>(req.anchor_weight_ppm) / static_cast<double>(kRateScale),
+                                   0.0,
+                                   1.0)
+                             : 0.0;
+    // Track live external index into anchor_px_ so Detach/Fork starts at live price (not stale $10k!)
+    if (ext_index_price_ > 0) {
+      anchor_px_ = static_cast<double>(ext_index_price_);
+    }
   }
 
   template <typename OnNewOrderFn>
   bool step(SimTimeNs sim_ts_ns, const BookL2Snapshot& snap, OnNewOrderFn&& on_new_order) noexcept {
-    if (snap.mid_price <= 0 || snap.best_bid <= 0 || snap.best_ask <= 0) return false;
+    if (is_eliminated_) return false;
+    if (last_fire_ts_ > 0 && sim_ts_ns < last_fire_ts_) {
+      last_fire_ts_ = 0;
+    }
 
-    // Scheme B Cross-Venue Arbitrageur: when external historical Spot Index is active,
-    // trade across local perp spread whenever local last/mid diverges from spot index,
-    // printing genuine L3 executions while still letting AI whales punch temporary basis wicks!
+    // Scheme B Cross-Venue Arbitrageur: works EVEN on one-sided books (can clear stale resting orders!)
     if (ext_index_price_ > 0 && ext_anchor_weight_ > 0.05) {
       const uint64_t arb_cd = 90'000'000ULL; // 90ms cross-venue arbitrage cadence
       if (last_fire_ts_ > 0 && sim_ts_ns < last_fire_ts_ + arb_cd) return false;
-      const double local_px = static_cast<double>(
-          snap.last_trade_price > 0 ? snap.last_trade_price : snap.mid_price);
+      const PriceTick ref_local =
+          snap.last_trade_price > 0
+              ? snap.last_trade_price
+              : (snap.mid_price > 0 ? snap.mid_price
+                                    : (snap.best_bid > 0 ? snap.best_bid : snap.best_ask));
+      if (ref_local <= 0) return false;
+
+      const double local_px = static_cast<double>(ref_local);
       const double target_px = static_cast<double>(ext_index_price_);
       const double basis_bps = (local_px - target_px) / target_px * 10'000.0;
       const double trigger_bps = std::max(3.0, 12.0 * (1.0 - ext_anchor_weight_ * 0.7));
       if (std::abs(basis_bps) < trigger_bps) return false;
 
+      const Side side = (basis_bps > 0.0) ? Side::Sell : Side::Buy;
+      // Only require liquidity on the side we are actually crossing!
+      if ((side == Side::Sell && snap.best_bid <= 0) ||
+          (side == Side::Buy && snap.best_ask <= 0)) {
+        return false;
+      }
+
+      // Soft notional inventory cap (~$150M max exposure) so sustained single-direction crashes
+      // never silently exhaust margin and kill the arbitrageur!
+      const double px_usd = std::max(0.01, target_px / static_cast<double>(kPriceScale));
+      const QtyLot max_arb_lots = static_cast<QtyLot>(
+          std::clamp((150'000'000.0 / px_usd) * static_cast<double>(kQtyScale),
+                     5'000'000.0,
+                     200'000'000.0));
+      if ((side == Side::Buy && position_qty_ >= max_arb_lots) ||
+          (side == Side::Sell && position_qty_ <= -max_arb_lots)) {
+        return false;
+      }
+
       last_fire_ts_ = sim_ts_ns;
-      // Scale clip proportionally to basis & anchor strength (bounded so AI whales can still widen basis!)
       const double scale = std::clamp((std::abs(basis_bps) / 15.0) * ext_anchor_weight_, 0.35, 3.5);
+      const double px_notional_mult = std::clamp(1'000'000.0 / std::max(10'000.0, target_px), 1.0, 30.0);
       const QtyLot clip = std::max<QtyLot>(
-          kQtyScale, static_cast<QtyLot>(std::llround(static_cast<double>(cfg_.order_qty) * scale)));
+          kQtyScale,
+          static_cast<QtyLot>(std::llround(static_cast<double>(cfg_.order_qty) * scale * px_notional_mult)));
       NewOrderReq ord{};
       ord.client_order_id = ++next_coid_;
       ord.account_id = cfg_.account_id;
-      ord.side = (basis_bps > 0.0) ? Side::Sell : Side::Buy;
+      ord.side = side;
       ord.order_type = OrderType::Market;
       ord.tif = TimeInForce::IOC;
       ord.price = 0;
@@ -221,6 +293,7 @@ public:
       return true;
     }
 
+    if (snap.mid_price <= 0 || snap.best_bid <= 0 || snap.best_ask <= 0) return false;
     if (anchor_px_ <= 0.0) {
       anchor_px_ = static_cast<double>(snap.mid_price);
       return false;
@@ -239,11 +312,18 @@ public:
         (static_cast<double>(snap.mid_price) - anchor_px_) / anchor_px_ * 10'000.0;
     if (std::abs(dev_bps) < cfg_.deviation_trigger_bps) return false;
 
+    const Side side = (dev_bps > 0.0) ? Side::Sell : Side::Buy;
+    constexpr QtyLot kMaxMrPos = 2'000'000;
+    if ((side == Side::Buy && position_qty_ >= kMaxMrPos) ||
+        (side == Side::Sell && position_qty_ <= -kMaxMrPos)) {
+      return false;
+    }
+
     last_fire_ts_ = sim_ts_ns;
     NewOrderReq ord{};
     ord.client_order_id = ++next_coid_;
     ord.account_id = cfg_.account_id;
-    ord.side = (dev_bps > 0.0) ? Side::Sell : Side::Buy;
+    ord.side = side;
     ord.order_type = OrderType::Market;
     ord.tif = TimeInForce::IOC;
     ord.price = 0;
@@ -257,6 +337,8 @@ private:
   double anchor_px_ = 0.0;
   PriceTick ext_index_price_ = 0;
   double ext_anchor_weight_ = 0.0;
+  QtyLot position_qty_ = 0;
+  bool is_eliminated_ = false;
   SimTimeNs last_fire_ts_ = 0;
   ClientOrderId next_coid_ = 300'000;
 };
@@ -277,9 +359,34 @@ class MomentumChaserBot {
 public:
   explicit MomentumChaserBot(const MomentumConfig& cfg = MomentumConfig{}) : cfg_(cfg) {}
 
+  void on_account_state(const AccountStateEvent& ev) noexcept {
+    if (ev.account_id != cfg_.account_id) return;
+    position_qty_ = ev.position_qty;
+    is_eliminated_ = (ev.is_eliminated != 0);
+  }
+
+  void on_clock_reset() noexcept {
+    fast_ema_ = 0.0;
+    last_fire_ts_ = 0;
+    position_qty_ = 0;
+    is_eliminated_ = false;
+  }
+
+  void on_external_index(const SetExternalIndexReq& req) noexcept {
+    const bool ext_active = (req.index_price > 0) && ((req.mode_flags & 0x01U) != 0);
+    if (ext_active && !ext_active_) {
+      // Fresh historical start/jump: seed EMA to live spot index instead of firing fake breakout!
+      fast_ema_ = static_cast<double>(req.index_price);
+    }
+    ext_active_ = ext_active;
+  }
+
   template <typename OnNewOrderFn>
   bool step(SimTimeNs sim_ts_ns, const BookL2Snapshot& snap, OnNewOrderFn&& on_new_order) noexcept {
-    if (snap.mid_price <= 0 || snap.best_bid <= 0 || snap.best_ask <= 0) return false;
+    if (is_eliminated_ || snap.mid_price <= 0 || snap.best_bid <= 0 || snap.best_ask <= 0) return false;
+    if (last_fire_ts_ > 0 && sim_ts_ns < last_fire_ts_) {
+      last_fire_ts_ = 0;
+    }
     if (fast_ema_ <= 0.0) {
       fast_ema_ = static_cast<double>(snap.mid_price);
       return false;
@@ -292,11 +399,18 @@ public:
     if (last_fire_ts_ > 0 && sim_ts_ns < last_fire_ts_ + cfg_.cooldown_ns) return false;
     if (std::abs(ret_bps) < cfg_.breakout_bps) return false;
 
+    const Side side = (ret_bps > 0.0) ? Side::Buy : Side::Sell;
+    constexpr QtyLot kMaxMomPos = 1'500'000;
+    if ((side == Side::Buy && position_qty_ >= kMaxMomPos) ||
+        (side == Side::Sell && position_qty_ <= -kMaxMomPos)) {
+      return false;
+    }
+
     last_fire_ts_ = sim_ts_ns;
     NewOrderReq ord{};
     ord.client_order_id = ++next_coid_;
     ord.account_id = cfg_.account_id;
-    ord.side = (ret_bps > 0.0) ? Side::Buy : Side::Sell;
+    ord.side = side;
     ord.order_type = OrderType::Market;
     ord.tif = TimeInForce::IOC;
     ord.price = 0;
@@ -308,6 +422,9 @@ public:
 private:
   MomentumConfig cfg_{};
   double fast_ema_ = 0.0;
+  bool ext_active_ = false;
+  bool is_eliminated_ = false;
+  QtyLot position_qty_ = 0;
   SimTimeNs last_fire_ts_ = 0;
   ClientOrderId next_coid_ = 400'000;
 };
