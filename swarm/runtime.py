@@ -37,6 +37,7 @@ from .isolation import NewsWireFormatter, WireBulletin
 from .llm_router import LLMRouter
 from .personas.catalog import get_default_personas
 from .social_bus import MarketSquareBus
+from .vault import AIStudioVault, PROVIDER_ENV_VARS
 from .ws_server import SwanPitWSServer
 from .scheduler import SwarmScheduler
 
@@ -137,6 +138,7 @@ class SwarmRuntime:
         fair_play_delay_ms: Optional[int] = None,
         record_cog_path: Optional[str] = None,
         bots_config_path: Optional[str] = None,
+        vault_path: Optional[str] = None,
     ) -> None:
         self.client = AsyncExchangeClient(
             uds_path=uds_path,
@@ -164,12 +166,14 @@ class SwarmRuntime:
             on_broadcast=self._broadcast_ui,
         )
         self.scheduler.ongoing_crises_provider = self._get_ongoing_crisis_bulletins
+        self.vault = AIStudioVault(vault_path=vault_path)
         self.ws_server = SwanPitWSServer(
             host=ws_host,
             port=ws_port,
             snapshot_hz=25.0,
             command_handler=self.handle_god_command,
             broker=self.scheduler.broker,
+            vault=self.vault,
         )
         self._god_shock_id = 1
         self._human_registered = False
@@ -454,6 +458,26 @@ class SwarmRuntime:
 
         if action == "add_ai_trader":
             try:
+                key_id = str(cmd.get("key_id", "")).strip()
+                prov = str(cmd.get("model_provider", "")).strip().lower()
+                mname = str(cmd.get("model_name", "")).strip()
+                raw_key = str(cmd.get("api_key", "")).strip()
+                base_url = str(cmd.get("base_url", "")).strip()
+                if key_id:
+                    resolved = self.vault.resolve_key(key_id, inline_api_key=raw_key)
+                    prov = prov or resolved["provider"]
+                    mname = mname or resolved["model"]
+                    raw_key = resolved["api_key"]
+                    base_url = base_url or resolved["base_url"]
+                    env_var = PROVIDER_ENV_VARS.get(prov, "")
+                    if prov in PROVIDER_ENV_VARS and not raw_key and not os.environ.get(env_var, "").strip():
+                        return {
+                            "type": "add_ai_trader_ack",
+                            "ok": False,
+                            "error": f"API Key '{resolved['label']}' has no key configured; please paste a key in the left Key menu first.",
+                        }
+                prov = prov or "demo"
+
                 res = await self.scheduler.add_live_ai_agent(
                     agent_id=str(cmd.get("agent_id", "")),
                     tier=int(cmd.get("tier", 2)),
@@ -461,10 +485,10 @@ class SwarmRuntime:
                     max_leverage=int(float(cmd.get("max_leverage", 5))),
                     strategy_style=str(cmd.get("strategy_style", "balanced")),
                     personality_bio=str(cmd.get("personality_bio", "")),
-                    model_provider=str(cmd.get("model_provider", "demo")),
-                    model_name=str(cmd.get("model_name", "")),
-                    api_key=str(cmd.get("api_key", "")),
-                    base_url=str(cmd.get("base_url", "")),
+                    model_provider=prov,
+                    model_name=mname,
+                    api_key=raw_key,
+                    base_url=base_url,
                     allow_square_posts=bool(cmd.get("allow_square_posts", True)),
                     budget_rmb=float(cmd.get("budget_rmb", 20.0)),
                     lang=str(cmd.get("lang", "auto")),
@@ -477,6 +501,92 @@ class SwarmRuntime:
                 }
             except (ValueError, TypeError) as exc:
                 return {"type": "add_ai_trader_ack", "ok": False, "error": str(exc)}
+
+        if action == "launch_ai_group":
+            try:
+                group_id = str(cmd.get("group_id", "")).strip()
+                group_name = str(cmd.get("group_name", "")).strip()
+                raw_bots = cmd.get("bots")
+                if not isinstance(raw_bots, list):
+                    grp = self.vault.get_group(group_id) if group_id else None
+                    if grp is None:
+                        return {
+                            "type": "launch_ai_group_ack",
+                            "ok": False,
+                            "group_id": group_id,
+                            "group_name": group_name,
+                            "added": [],
+                            "errors": ["AI group not found"],
+                        }
+                    group_name = group_name or str(grp.get("name", ""))
+                    raw_bots = grp.get("bots") or []
+                ephemeral_keys = cmd.get("ephemeral_keys") if isinstance(cmd.get("ephemeral_keys"), dict) else {}
+                default_lang = str(cmd.get("lang", "auto")).strip().lower() or "auto"
+
+                enabled_bots = [
+                    b for b in raw_bots if isinstance(b, dict) and b.get("enabled", True) is not False
+                ]
+                if not enabled_bots:
+                    return {
+                        "type": "launch_ai_group_ack",
+                        "ok": False,
+                        "group_id": group_id,
+                        "group_name": group_name,
+                        "added": [],
+                        "errors": ["No enabled bots in this AI group"],
+                    }
+
+                added: list[dict[str, Any]] = []
+                errors: list[str] = []
+                for b in enabled_bots[:32]:
+                    agent_name = str(b.get("agent_id", "")).strip() or "?"
+                    key_id = str(b.get("key_id", "builtin-demo")).strip() or "builtin-demo"
+                    inline_key = str(b.get("api_key", "") or ephemeral_keys.get(key_id, "")).strip()
+                    resolved = self.vault.resolve_key(key_id, inline_api_key=inline_key)
+                    prov = resolved["provider"]
+                    env_var = PROVIDER_ENV_VARS.get(prov, "")
+                    if prov in PROVIDER_ENV_VARS and not resolved["api_key"] and not os.environ.get(env_var, "").strip():
+                        errors.append(
+                            f"{agent_name}: '{resolved['label']}' 未填 API Key"
+                        )
+                        continue
+                    try:
+                        res = await self.scheduler.add_live_ai_agent(
+                            agent_id=agent_name,
+                            tier=int(b.get("tier", 2)),
+                            initial_balance_usd=int(float(b.get("initial_balance_usd", 500_000))),
+                            max_leverage=int(float(b.get("max_leverage", 5))),
+                            strategy_style=str(b.get("strategy_style", "balanced")),
+                            personality_bio=str(b.get("personality_bio", "")),
+                            model_provider=prov,
+                            model_name=str(b.get("model_override", "") or "").strip() or resolved["model"],
+                            api_key=resolved["api_key"],
+                            base_url=resolved["base_url"],
+                            allow_square_posts=bool(b.get("allow_square_posts", True)),
+                            budget_rmb=float(b.get("budget_rmb", 20.0)),
+                            lang=str(b.get("lang", default_lang) or default_lang),
+                        )
+                        added.append({"desk": res["desk"], "broker_api_key": res["broker_api_key"]})
+                    except Exception as exc:
+                        errors.append(f"{agent_name}: {exc}")
+
+                return {
+                    "type": "launch_ai_group_ack",
+                    "ok": len(added) > 0,
+                    "group_id": group_id,
+                    "group_name": group_name,
+                    "added": added,
+                    "errors": errors,
+                }
+            except (ValueError, TypeError) as exc:
+                return {
+                    "type": "launch_ai_group_ack",
+                    "ok": False,
+                    "group_id": str(cmd.get("group_id", "")),
+                    "group_name": str(cmd.get("group_name", "")),
+                    "added": [],
+                    "errors": [str(exc)],
+                }
 
         if action == "add_ai_traders_batch":
             try:

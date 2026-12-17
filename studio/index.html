@@ -274,149 +274,189 @@
     </main>
   </div>
 
-  <!-- Add Live AI Trader Modal -->
+  <!-- Visual 2-Level API Key & AI Squad Studio Modal -->
   <div id="addTraderModal" class="modal-backdrop hidden" role="dialog" aria-modal="true">
-    <div class="modal-card modal-trader">
+    <div class="modal-card modal-studio">
       <div class="modal-hdr modal-hdr-cyan">
         <div class="modal-title-group">
-          <span data-i18n="modalAddTraderTitle">ADD LIVE AI TRADER</span>
-          <div class="mode-switch">
-            <button type="button" class="mode-btn active" data-trader-tab="single" data-i18n="tabSingleBot">SINGLE</button>
-            <button type="button" class="mode-btn" data-trader-tab="batch" data-i18n="tabBatchBots">BATCH JSON</button>
-          </div>
+          <span data-i18n="modalStudioTitle">AI SQUAD &amp; API KEY STUDIO</span>
+          <span id="vaultDiskPill" class="pill pill-neutral mono" data-i18n="vaultUnsaved">UNSAVED</span>
         </div>
         <div class="modal-actions">
-          <button id="btnResetTraderForm" type="button" class="btn btn-ghost" data-i18n="btnResetDefaults">RESET DEFAULTS</button>
           <button id="btnCloseAddTrader" type="button" class="btn btn-red-outline" data-i18n="btnClose">CLOSE</button>
         </div>
       </div>
-      <form id="addTraderForm" class="trader-form">
-        <div class="trader-presets">
-          <span class="muted mono mini-label" data-i18n="lblQuickPreset">STYLE PRESET:</span>
-          <button type="button" class="chip chip-mm active" data-style-preset="balanced" data-i18n="styleBalanced">Balanced (Default)</button>
-          <button type="button" class="chip" data-style-preset="momentum" data-i18n="styleMomentum">Momentum</button>
-          <button type="button" class="chip" data-style-preset="contrarian" data-i18n="styleContrarian">Contrarian</button>
-          <button type="button" class="chip chip-red" data-style-preset="predator" data-i18n="stylePredator">Predator</button>
-          <button type="button" class="chip chip-green" data-style-preset="cautious" data-i18n="styleCautious">Cautious</button>
-        </div>
 
-        <div class="form-grid">
-          <label class="form-field">
-            <span class="field-lbl" data-i18n="lblAgentName">TRADER NAME</span>
-            <input id="trName" type="text" maxlength="20" value="Custom-AI-1" required />
-          </label>
-          <label class="form-field">
-            <span class="field-lbl" data-i18n="lblCapital">INITIAL CAPITAL (USD)</span>
-            <input id="trCapital" type="number" min="10000" max="5000000" step="10000" value="500000" required />
-          </label>
-
-          <label class="form-field">
-            <span class="field-lbl" data-i18n="lblLeverage">MAX LEVERAGE (1x–15x)</span>
-            <input id="trLeverage" type="number" min="1" max="15" step="1" value="5" required />
-          </label>
-          <label class="form-field">
-            <span class="field-lbl" data-i18n="lblTier">INFO ACCESS TIER</span>
-            <select id="trTier">
-              <option value="1" data-i18n="optTier1">T1 · Institutional (0ms Real-Time Wire)</option>
-              <option value="2" selected data-i18n="optTier2">T2 · Active Desk (1.5s Delayed Wire)</option>
-              <option value="3" data-i18n="optTier3">T3 · Retail (No Wire · Floor Chat &amp; Book Only)</option>
-            </select>
-          </label>
-
-          <label class="form-field">
-            <span class="field-lbl" data-i18n="lblStyle">TRADING PERSONALITY</span>
-            <select id="trStyle">
-              <option value="balanced" selected data-i18n="optStyleBalanced">Balanced Swing (Discipline + Guardrails)</option>
-              <option value="momentum" data-i18n="optStyleMomentum">Momentum Chaser (Trend &amp; Catalysts)</option>
-              <option value="contrarian" data-i18n="optStyleContrarian">Contrarian Dip-Buyer (Fade Panic/Euphoria)</option>
-              <option value="predator" data-i18n="optStylePredator">Aggressive Predator (Hunt Stops &amp; Vacuum)</option>
-              <option value="cautious" data-i18n="optStyleCautious">Cautious Risk Manager (Low Drawdown)</option>
-            </select>
-          </label>
-          <label class="form-field">
-            <span class="field-lbl" data-i18n="lblProvider">AI MODEL PROVIDER</span>
-            <select id="trProvider">
-              <option value="demo" selected data-i18n="optProvDemo">Built-in Cognitive Engine (Free · 0ms)</option>
-              <option value="deepseek">DeepSeek (deepseek-chat)</option>
-              <option value="openai">OpenAI / Compatible (gpt-4o-mini)</option>
-              <option value="gemini">Google Gemini (gemini-2.5-flash)</option>
-              <option value="claude">Anthropic Claude (claude-3-5-haiku)</option>
-              <option value="ollama">Local Ollama (qwen2.5:7b)</option>
-            </select>
-          </label>
-
-          <label class="form-field">
-            <span class="field-lbl" data-i18n="lblModelName">MODEL NAME</span>
-            <input id="trModel" type="text" value="demo-v1" />
-          </label>
-          <label class="form-field">
-            <span class="field-lbl" data-i18n="lblApiKey">LLM API KEY (OPTIONAL · MEMORY ONLY)</span>
-            <input id="trApiKey" type="password" autocomplete="off" data-i18n-placeholder="phApiKey" placeholder="Leave blank for built-in / server env key..." />
-          </label>
-
-          <label class="form-field">
-            <span class="field-lbl" data-i18n="lblBaseUrl">CUSTOM BASE URL (OPTIONAL)</span>
-            <input id="trBaseUrl" type="text" data-i18n-placeholder="phBaseUrl" placeholder="Default endpoint (e.g. https://api.deepseek.com)" />
-          </label>
-          <label class="form-field">
-            <span class="field-lbl" data-i18n="lblBudgetRmb">PER-BOT BUDGET CAP (¥ RMB)</span>
-            <input id="trBudgetRmb" type="number" min="1" max="500" step="1" value="20" required />
-          </label>
-
-          <label class="form-field form-span-2">
-            <span class="field-lbl" data-i18n="lblBio">INVESTMENT PERSONALITY &amp; STRATEGY BIO</span>
-            <textarea id="trBio" rows="2"></textarea>
-          </label>
-        </div>
-
-        <label class="check-row">
-          <input id="trAllowSquare" type="checkbox" checked />
-          <span data-i18n="lblAllowSquare">Allow posting public messages to Market Square floor chat</span>
-        </label>
-
-        <div id="addTraderFeedback" class="trader-feedback hidden mono"></div>
-
-        <div class="trader-footer">
-          <span class="muted mono mini-label" data-i18n="lblBrokerNote">Each trader automatically gets its own isolated Broker API_KEY &amp; exchange account.</span>
-          <div class="modal-actions">
-            <button id="btnCancelAddTrader" type="button" class="btn btn-ghost" data-i18n="btnCancel">CANCEL</button>
-            <button id="btnSubmitAddTrader" type="submit" class="btn btn-green-outline" data-i18n="btnJoinMarket">JOIN LIVE MARKET</button>
+      <div class="studio-body">
+        <!-- LEVEL 1 MENU: API KEY VAULT -->
+        <aside class="studio-left">
+          <div class="studio-pane-hdr">
+            <span class="studio-step-title" data-i18n="step1Keys">1. API KEYS</span>
+            <button id="btnToggleNewKey" type="button" class="btn btn-cyan btn-xs" data-i18n="btnNewKey">+ ADD KEY</button>
           </div>
-        </div>
-      </form>
 
-      <!-- Batch JSON Import Pane -->
-      <div id="batchTradersPane" class="trader-form hidden">
-        <div class="batch-toolbar">
-          <div class="batch-toolbar-left">
-            <label class="btn btn-ghost file-btn">
-              <span data-i18n="btnImportJson">IMPORT .JSON FILE</span>
-              <input id="trBatchFile" type="file" accept=".json,application/json" hidden />
+          <!-- Inline Add/Edit API Key Drawer -->
+          <div id="keyEditorDrawer" class="key-drawer hidden">
+            <div class="key-drawer-hdr">
+              <span id="keyDrawerTitle" class="mono" data-i18n="hdrNewKey">NEW API KEY</span>
+              <button id="btnCancelKeyEdit" type="button" class="icon-btn" title="Close">×</button>
+            </div>
+            <label class="form-field">
+              <span class="field-lbl" data-i18n="lblKeyLabel">KEY NAME</span>
+              <input id="keLabel" type="text" maxlength="40" data-i18n-placeholder="phKeyLabel" placeholder="e.g. My DeepSeek" />
             </label>
-            <button id="btnDownloadTemplate" type="button" class="btn btn-ghost" data-i18n="btnDownloadTpl">DOWNLOAD TEMPLATE</button>
-            <button id="btnLoadDsSquad" type="button" class="chip chip-mm" data-i18n="btnPresetDsSquad">4-Bot DeepSeek Squad</button>
+            <div class="key-drawer-row">
+              <label class="form-field">
+                <span class="field-lbl" data-i18n="lblProvider">PROVIDER</span>
+                <select id="keProvider">
+                  <option value="deepseek">DeepSeek</option>
+                  <option value="openai">OpenAI / Compat</option>
+                  <option value="gemini">Google Gemini</option>
+                  <option value="claude">Anthropic Claude</option>
+                  <option value="ollama">Local Ollama</option>
+                </select>
+              </label>
+              <label class="form-field">
+                <span class="field-lbl" data-i18n="lblModelName">DEFAULT MODEL</span>
+                <input id="keModel" type="text" maxlength="64" value="deepseek-chat" />
+              </label>
+            </div>
+            <label class="form-field">
+              <span class="field-lbl" data-i18n="lblKeySecret">API KEY</span>
+              <input id="keApiKey" type="password" autocomplete="off" data-i18n-placeholder="phKeySecret" placeholder="Paste sk-... key" />
+            </label>
+            <label class="form-field">
+              <span class="field-lbl" data-i18n="lblBaseUrl">BASE URL (OPTIONAL)</span>
+              <input id="keBaseUrl" type="text" data-i18n-placeholder="phBaseUrl" placeholder="Default endpoint (e.g. https://api.deepseek.com)" />
+            </label>
+            <div class="key-drawer-actions">
+              <button id="btnClearKeySecret" type="button" class="btn btn-ghost btn-xs hidden" data-i18n="btnClearKey">CLEAR KEY</button>
+              <button id="btnSaveKeyEntry" type="button" class="btn btn-green-outline btn-xs" data-i18n="btnConfirmKey">SAVE KEY</button>
+            </div>
           </div>
-          <span class="muted mono mini-label" data-i18n="lblAutoConfigHint">Startup auto-load: config/bots.local.json</span>
+
+          <div id="vaultKeyList" class="key-list"></div>
+
+          <div class="studio-left-note muted" data-i18n="noteKeyMenu">
+            Click any API Key above to configure bots on the right. Multiple bots sharing one Key never share chat context.
+          </div>
+        </aside>
+
+        <!-- LEVEL 2 WORKSPACE: BOT CONFIGURATOR + VISUAL AI SQUAD GROUP -->
+        <section class="studio-right">
+          <!-- Level 2A: Configure Bot for Selected Key -->
+          <div class="studio-section studio-builder">
+            <div class="studio-pane-hdr">
+              <div class="active-key-bar">
+                <span class="studio-step-title" data-i18n="step2Bot">2. BOT CONFIG</span>
+                <span id="activeKeyBadge" class="key-active-pill mono"></span>
+                <span id="editingBotBadge" class="pill pill-warn mono hidden"></span>
+              </div>
+              <button id="btnCancelBotEdit" type="button" class="btn btn-ghost btn-xs hidden" data-i18n="btnCancelEdit">CANCEL EDIT</button>
+            </div>
+
+            <div class="trader-presets">
+              <span class="muted mono mini-label" data-i18n="lblQuickPreset">PERSONALITY:</span>
+              <button type="button" class="chip chip-mm active" data-style-preset="balanced" data-i18n="styleBalanced">Balanced</button>
+              <button type="button" class="chip" data-style-preset="momentum" data-i18n="styleMomentum">Momentum</button>
+              <button type="button" class="chip" data-style-preset="contrarian" data-i18n="styleContrarian">Contrarian</button>
+              <button type="button" class="chip chip-red" data-style-preset="predator" data-i18n="stylePredator">Predator</button>
+              <button type="button" class="chip chip-green" data-style-preset="cautious" data-i18n="styleCautious">Cautious</button>
+            </div>
+
+            <div class="studio-form-grid">
+              <label class="form-field">
+                <span class="field-lbl" data-i18n="lblAgentName">BOT NAME</span>
+                <input id="trName" type="text" maxlength="20" value="Custom-AI-1" />
+              </label>
+              <label class="form-field">
+                <span class="field-lbl" data-i18n="lblCapital">CAPITAL (USD)</span>
+                <input id="trCapital" type="number" min="10000" max="5000000" step="10000" value="500000" />
+              </label>
+              <label class="form-field">
+                <span class="field-lbl" data-i18n="lblLeverage">LEVERAGE (1–15x)</span>
+                <input id="trLeverage" type="number" min="1" max="15" step="1" value="5" />
+              </label>
+              <label class="form-field">
+                <span class="field-lbl" data-i18n="lblTier">INFO TIER</span>
+                <select id="trTier">
+                  <option value="1" data-i18n="optTier1Short">T1 · Inst (0ms Wire)</option>
+                  <option value="2" selected data-i18n="optTier2Short">T2 · Desk (1.5s Wire)</option>
+                  <option value="3" data-i18n="optTier3Short">T3 · Retail (No Wire)</option>
+                </select>
+              </label>
+              <label class="form-field">
+                <span class="field-lbl" data-i18n="lblBudgetRmb">BUDGET CAP (¥)</span>
+                <input id="trBudgetRmb" type="number" min="1" max="500" step="1" value="20" />
+              </label>
+              <label class="form-field">
+                <span class="field-lbl" data-i18n="lblStyle">STYLE</span>
+                <select id="trStyle">
+                  <option value="balanced" selected data-i18n="styleBalanced">Balanced</option>
+                  <option value="momentum" data-i18n="styleMomentum">Momentum</option>
+                  <option value="contrarian" data-i18n="styleContrarian">Contrarian</option>
+                  <option value="predator" data-i18n="stylePredator">Predator</option>
+                  <option value="cautious" data-i18n="styleCautious">Cautious</option>
+                </select>
+              </label>
+            </div>
+
+            <label class="form-field">
+              <span class="field-lbl" data-i18n="lblBio">PERSONALITY &amp; STRATEGY BIO</span>
+              <textarea id="trBio" rows="2"></textarea>
+            </label>
+
+            <div class="builder-action-bar">
+              <label class="check-row">
+                <input id="trAllowSquare" type="checkbox" checked />
+                <span data-i18n="lblAllowSquareShort">Post in Floor Chat</span>
+              </label>
+              <div class="modal-actions">
+                <button id="btnLaunchSingleBot" type="button" class="btn btn-ghost btn-xs" data-i18n="btnLaunchSingle">⚡ LAUNCH THIS BOT ONLY</button>
+                <button id="btnAddBotToGroup" type="button" class="btn btn-cyan btn-xs" data-i18n="btnAddToGroup">+ ADD TO AI GROUP</button>
+              </div>
+            </div>
+          </div>
+
+          <!-- Level 2B: Visual AI Squad Group Manager -->
+          <div class="studio-section studio-squad">
+            <div class="studio-pane-hdr squad-hdr">
+              <div class="squad-select-row">
+                <span class="studio-step-title" data-i18n="step3Group">3. AI GROUP</span>
+                <select id="vaultGroupSelect" class="mini-select squad-select"></select>
+                <button id="btnNewGroupToggle" type="button" class="btn btn-ghost btn-xs" data-i18n="btnNewGroup">+ GROUP</button>
+                <button id="btnRenameGroupToggle" type="button" class="btn btn-ghost btn-xs" data-i18n="btnRenameGroup">RENAME</button>
+                <button id="btnDeleteGroup" type="button" class="btn btn-red-outline btn-xs" data-i18n="btnDeleteGroup">DELETE</button>
+              </div>
+              <button id="btnApplyKeyToGroup" type="button" class="chip chip-mm" data-i18n="btnApplyKeyToGroup">Bind All to Selected Key</button>
+            </div>
+
+            <!-- Inline Create/Rename Group Bar (no window.prompt!) -->
+            <div id="groupNameBar" class="group-name-bar hidden">
+              <input id="groupNameInput" type="text" maxlength="40" data-i18n-placeholder="phGroupName" placeholder="Enter AI Group name..." />
+              <button id="btnConfirmGroupName" type="button" class="btn btn-cyan btn-xs" data-i18n="btnConfirm">OK</button>
+              <button id="btnCancelGroupName" type="button" class="btn btn-ghost btn-xs" data-i18n="btnCancel">CANCEL</button>
+            </div>
+
+            <div id="vaultSquadList" class="squad-grid"></div>
+          </div>
+        </section>
+      </div>
+
+      <div id="studioFeedback" class="trader-feedback studio-feedback hidden mono"></div>
+
+      <!-- Persistent Local Save & One-Click Launch Footer -->
+      <div class="studio-footer">
+        <div class="studio-save-opts">
+          <label class="check-row save-keys-check">
+            <input id="chkSaveApiKeys" type="checkbox" />
+            <span data-i18n="lblSaveKeysLocal">Also save API Keys to local disk (ready after restart)</span>
+          </label>
+          <span id="vaultPathHint" class="muted mono mini-label">config/local/ai_studio_vault.json (.gitignore)</span>
         </div>
-
-        <label class="form-field">
-          <span class="field-lbl" data-i18n="lblSharedApiKey">SHARED LLM API KEY (OPTIONAL · APPLIES TO ALL BOTS MISSING A KEY)</span>
-          <input id="trBatchApiKey" type="password" autocomplete="off" data-i18n-placeholder="phSharedApiKey" placeholder="Paste DeepSeek / OpenAI key once for all bots (memory only)..." />
-        </label>
-
-        <label class="form-field">
-          <span class="field-lbl" data-i18n="lblBatchJson">BOT ROSTER JSON (DEFAULTS + BOTS ARRAY)</span>
-          <textarea id="trBatchJson" class="mono batch-textarea" rows="11"></textarea>
-        </label>
-
-        <div id="batchFeedback" class="trader-feedback hidden mono"></div>
-
-        <div class="trader-footer">
-          <span class="muted mono mini-label" data-i18n="lblBatchIsolationNote">Same API key = zero shared conversation; each bot gets its own Broker key &amp; ¥20 cap.</span>
-          <div class="modal-actions">
-            <button id="btnCancelBatch" type="button" class="btn btn-ghost" data-i18n="btnCancel">CANCEL</button>
-            <button id="btnLaunchBatch" type="button" class="btn btn-green-outline" data-i18n="btnLaunchBatch">LAUNCH ALL BOTS</button>
-          </div>
+        <div class="modal-actions">
+          <button id="btnSaveVault" type="button" class="btn btn-amber" data-i18n="btnSaveLocal">SAVE GROUP LOCALLY</button>
+          <button id="btnLaunchGroup" type="button" class="btn btn-green-outline" data-i18n="btnLaunchGroup">🚀 LAUNCH AI GROUP</button>
         </div>
       </div>
     </div>

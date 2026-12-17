@@ -21,6 +21,7 @@ from typing import Any, Awaitable, Callable, Optional
 
 from .broker import AgentBrokerGateway, BrokerError
 from .replay_reader import list_replay_files, load_replay_bundle, resolve_replay_path
+from .vault import AIStudioVault
 
 _WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 
@@ -75,6 +76,7 @@ class SwanPitWSServer:
         replays_dir: str = _DEFAULT_REPLAYS_DIR,
         live_mode: bool = True,
         broker: Optional[AgentBrokerGateway] = None,
+        vault: Optional[AIStudioVault] = None,
     ) -> None:
         self.host = host
         self.port = port
@@ -84,6 +86,7 @@ class SwanPitWSServer:
         self.replays_dir = replays_dir
         self.live_mode = live_mode
         self.broker = broker
+        self.vault = vault
         self.session_id = f"sp-{int(time.time() * 1000)}"
 
         self._server: Optional[asyncio.base_events.Server] = None
@@ -181,7 +184,7 @@ class SwanPitWSServer:
             body_bytes = b""
             content_len = int(headers.get("content-length", "0") or "0")
             if content_len > 0:
-                if content_len > 65_536:
+                if content_len > 262_144:
                     await self._send_http(writer, "413 Payload Too Large", "application/json", b'{"error":"Body too large"}')
                     return
                 body_bytes = await reader.readexactly(content_len)
@@ -260,6 +263,11 @@ class SwanPitWSServer:
             await self._serve_broker_api(writer, method, path, query, headers, body_bytes)
             return
 
+        # ---- Local AI Studio Vault API (/api/ai-studio) ----
+        if path == "/api/ai-studio":
+            await self._serve_vault_api(writer, method, body_bytes)
+            return
+
         if method != "GET":
             await self._send_http(writer, "405 Method Not Allowed", "text/plain", b"Method Not Allowed")
             return
@@ -321,6 +329,46 @@ class SwanPitWSServer:
         with open(file_path, "rb") as fh:
             data = fh.read()
         await self._send_http(writer, "200 OK", ctype, data)
+
+    async def _serve_vault_api(
+        self,
+        writer: asyncio.StreamWriter,
+        method: str,
+        body_bytes: bytes,
+    ) -> None:
+        if self.vault is None:
+            await self._send_http(
+                writer,
+                "503 Service Unavailable",
+                "application/json; charset=utf-8",
+                b'{"error":"AI Studio vault unavailable in offline replay mode"}',
+            )
+            return
+
+        if method == "GET":
+            body = json.dumps(self.vault.public_state(), ensure_ascii=False).encode("utf-8")
+            await self._send_http(writer, "200 OK", "application/json; charset=utf-8", body)
+            return
+
+        if method == "POST":
+            try:
+                req_json = json.loads(body_bytes.decode("utf-8")) if body_bytes else {}
+                if not isinstance(req_json, dict):
+                    raise ValueError("Request body must be a JSON object")
+                persist = bool(req_json.get("persist", True))
+                save_keys = req_json.get("save_keys") if "save_keys" in req_json else None
+                updated = self.vault.update_state(req_json, persist=persist, save_keys=save_keys)
+                resp = json.dumps(
+                    {"ok": True, "persisted": persist, "state": updated},
+                    ensure_ascii=False,
+                ).encode("utf-8")
+                await self._send_http(writer, "200 OK", "application/json; charset=utf-8", resp)
+            except (json.JSONDecodeError, ValueError, TypeError, OSError) as exc:
+                err = json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False).encode("utf-8")
+                await self._send_http(writer, "400 Bad Request", "application/json; charset=utf-8", err)
+            return
+
+        await self._send_http(writer, "405 Method Not Allowed", "application/json", b'{"error":"Method Not Allowed"}')
 
     async def _serve_broker_api(
         self,

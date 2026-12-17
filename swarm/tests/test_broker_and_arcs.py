@@ -20,6 +20,7 @@ from swarm.bot_config import load_bots_config_file, parse_bots_payload
 from swarm.client.wire import ClockMode
 from swarm.llm_router import DemoCognitiveEngine
 from swarm.runtime import SwarmRuntime
+from swarm.vault import AIStudioVault
 
 EXCHANGE_BIN = os.path.join(REPO_ROOT, "build", "swanpit-exchange")
 BOTS_BIN = os.path.join(REPO_ROOT, "build", "swanpit-bots")
@@ -81,6 +82,7 @@ class TestBrokerAndConcurrentArcs(unittest.TestCase):
                     ws_port=0,
                     enable_ws=True,
                     ambient_noise_interval_s=0.0,
+                    vault_path=os.path.join(tmp, "ai_studio_vault.json"),
                 )
                 try:
                     await asyncio.sleep(0.35)
@@ -319,6 +321,92 @@ class TestBrokerAndConcurrentArcs(unittest.TestCase):
                     self.assertIn("Squad-Alpha", runtime.scheduler.agents)
                     self.assertIn("Squad-Beta", runtime.scheduler.agents)
                     self.assertNotIn("sk-batch-secret-never-leak", json.dumps(batch_ack))
+
+                    # 12. Visual 2-Level AI Studio Vault REST API (/api/ai-studio) + launch_ai_group
+                    st, vault_init = await asyncio.to_thread(_http_json, f"{base}/api/ai-studio")
+                    self.assertEqual(st, 200)
+                    self.assertFalse(vault_init["saved_on_disk"])
+                    self.assertEqual(vault_init["keys"][0]["id"], "builtin-demo")
+
+                    secret_vault_key = "sk-vault-super-secret-9988"
+                    st, save_res = await asyncio.to_thread(
+                        _http_json,
+                        f"{base}/api/ai-studio",
+                        method="POST",
+                        body={
+                            "persist": True,
+                            "save_keys": True,
+                            "keys": [
+                                {"id": "builtin-demo", "builtin": True},
+                                {
+                                    "id": "key-my-ds",
+                                    "label": "My DeepSeek",
+                                    "provider": "deepseek",
+                                    "model": "deepseek-chat",
+                                    "api_key": secret_vault_key,
+                                },
+                                {
+                                    "id": "key-empty-oa",
+                                    "label": "Empty OpenAI",
+                                    "provider": "openai",
+                                    "model": "gpt-4o-mini",
+                                    "api_key": "",
+                                },
+                            ],
+                            "groups": [
+                                {
+                                    "id": "grp-live-test",
+                                    "name": "Live Squad",
+                                    "bots": [
+                                        {
+                                            "id": "b1",
+                                            "agent_id": "Vault-Bot-1",
+                                            "key_id": "builtin-demo",
+                                            "strategy_style": "balanced",
+                                            "tier": 2,
+                                            "initial_balance_usd": 500_000,
+                                            "max_leverage": 5,
+                                            "budget_rmb": 20,
+                                            "enabled": True,
+                                        },
+                                        {
+                                            "id": "b2",
+                                            "agent_id": "Vault-Bot-Disabled",
+                                            "key_id": "builtin-demo",
+                                            "enabled": False,
+                                        },
+                                        {
+                                            "id": "b3",
+                                            "agent_id": "Vault-Bot-MissingKey",
+                                            "key_id": "key-empty-oa",
+                                            "enabled": True,
+                                        },
+                                    ],
+                                }
+                            ],
+                        },
+                    )
+                    self.assertEqual(st, 200)
+                    self.assertTrue(save_res["ok"])
+                    # Raw secret MUST NEVER appear in HTTP response!
+                    self.assertNotIn(secret_vault_key, json.dumps(save_res))
+                    ds_pub = [k for k in save_res["state"]["keys"] if k["id"] == "key-my-ds"][0]
+                    self.assertTrue(ds_pub["has_key"])
+                    self.assertTrue(ds_pub["persisted_on_disk"])
+                    self.assertTrue(ds_pub["key_masked"].endswith("9988"))
+
+                    # One-click launch_ai_group resolves vault group & key_id server-side
+                    grp_ack = await runtime.handle_god_command(
+                        {"cmd": "launch_ai_group", "group_id": "grp-live-test"}
+                    )
+                    self.assertTrue(grp_ack["ok"])
+                    self.assertEqual(len(grp_ack["added"]), 1)
+                    self.assertEqual(grp_ack["added"][0]["desk"]["agent_id"], "Vault-Bot-1")
+                    self.assertIn("Vault-Bot-1", runtime.scheduler.agents)
+                    self.assertNotIn("Vault-Bot-Disabled", runtime.scheduler.agents)
+                    self.assertEqual(len(grp_ack["errors"]), 1)
+                    self.assertIn("Vault-Bot-MissingKey", grp_ack["errors"][0])
+                    self.assertNotIn(secret_vault_key, json.dumps(grp_ack))
                 finally:
                     await runtime.stop()
                     for p in (bots_proc, ex_proc):
@@ -329,6 +417,71 @@ class TestBrokerAndConcurrentArcs(unittest.TestCase):
                             p.kill()
 
         asyncio.run(_run())
+
+    def test_02_vault_persistence_save_keys_toggle_and_gitignore(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="sp_vault_") as tmp:
+            vpath = os.path.join(tmp, "local", "ai_studio_vault.json")
+            secret_a = "sk-deepseek-secret-alpha-1234"
+            v1 = AIStudioVault(vault_path=vpath)
+            self.assertFalse(v1.saved_on_disk)
+
+            # 1. Save with save_keys=False -> strips key on disk, retains key in RAM for current session
+            v1.update_state(
+                {
+                    "keys": [
+                        {"id": "builtin-demo", "builtin": True},
+                        {"id": "k-ds", "label": "DS Main", "provider": "deepseek", "model": "deepseek-chat", "api_key": secret_a},
+                    ],
+                    "groups": [
+                        {
+                            "id": "g1",
+                            "name": "Alpha Team",
+                            "bots": [{"id": "b1", "agent_id": "DS-Hunter", "key_id": "k-ds", "strategy_style": "predator"}],
+                        }
+                    ],
+                },
+                persist=True,
+                save_keys=False,
+            )
+            self.assertEqual(os.stat(vpath).st_mode & 0o777, 0o600)
+            with open(vpath, "r", encoding="utf-8") as fh:
+                raw_disk = fh.read()
+            self.assertNotIn(secret_a, raw_disk)
+            # Still usable in RAM during same session
+            self.assertEqual(v1.resolve_key("k-ds")["api_key"], secret_a)
+
+            # Simulated restart -> key is empty on disk, group & key metadata preserved
+            v_restarted_nokey = AIStudioVault(vault_path=vpath)
+            self.assertTrue(v_restarted_nokey.saved_on_disk)
+            self.assertEqual(v_restarted_nokey.resolve_key("k-ds")["api_key"], "")
+            self.assertEqual(v_restarted_nokey.get_group("g1")["bots"][0]["agent_id"], "DS-Hunter")
+
+            # 2. Save with save_keys=True -> persists raw key with chmod 0600, survives restart
+            v1.update_state(
+                {
+                    "keys": [
+                        {"id": "builtin-demo", "builtin": True},
+                        {"id": "k-ds", "label": "DS Main", "provider": "deepseek", "model": "deepseek-chat"},
+                    ],
+                },
+                persist=True,
+                save_keys=True,
+            )
+            v_restarted_withkey = AIStudioVault(vault_path=vpath)
+            self.assertTrue(v_restarted_withkey.save_keys)
+            self.assertEqual(v_restarted_withkey.resolve_key("k-ds")["api_key"], secret_a)
+            pub_dump = json.dumps(v_restarted_withkey.public_state())
+            self.assertNotIn(secret_a, pub_dump)
+            self.assertIn("1234", pub_dump)
+
+        # 3. Verify git strictly ignores config/local/ai_studio_vault.json
+        chk = subprocess.run(
+            ["git", "check-ignore", "config/local/ai_studio_vault.json"],
+            cwd=REPO_ROOT,
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(chk.returncode, 0, "config/local/ai_studio_vault.json MUST be git-ignored!")
 
 
 if __name__ == "__main__":

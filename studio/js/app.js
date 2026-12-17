@@ -208,6 +208,9 @@ function refreshDynamicI18n() {
   updateSentimentBar(state.crowdSentiment);
   renderLeaderboard();
   renderEventArcs(state.activeArcs);
+  if (typeof renderStudioModal === "function" && $("addTraderModal") && !$("addTraderModal").classList.contains("hidden")) {
+    renderStudioModal();
+  }
   kline.render(true);
   if (state.depthView === "curve") depthCurve.render(true);
   else heatmap.render(true);
@@ -396,54 +399,55 @@ function ingestEvent(type, data, isFastForward = false) {
   if (type === "desk_added") {
     ensureDeskEntry(data);
     renderLeaderboard();
+    if (typeof renderVaultSquad === "function" && $("addTraderModal") && !$("addTraderModal").classList.contains("hidden")) {
+      renderVaultSquad();
+    }
     return;
   }
 
-  if (type === "add_ai_traders_batch_ack") {
-    const fb = $("batchFeedback");
-    if (!fb) return;
-    fb.classList.remove("hidden", "ok", "err");
+  if (type === "launch_ai_group_ack" || type === "add_ai_traders_batch_ack") {
     const added = Array.isArray(data.added) ? data.added : [];
     const errors = Array.isArray(data.errors) ? data.errors : [];
     for (const item of added) {
       if (item.desk) ensureDeskEntry(item.desk);
     }
-    if (added.length) renderLeaderboard();
+    if (added.length) {
+      renderLeaderboard();
+      if (typeof renderVaultSquad === "function") renderVaultSquad();
+    }
     if (data.ok && added.length) {
-      fb.classList.add("ok");
       const names = added.map((a) => `${a.desk.agent_id}(#${a.desk.account_id})`).join("、");
+      const grpLbl = data.group_name ? `[${data.group_name}] ` : "";
       const errNote = errors.length ? ` | 跳过 ${errors.length}: ${errors.join("; ")}` : "";
-      fb.textContent = `✓ ${t("msgBatchLaunched")} ${added.length} (${names})${errNote}`;
-      if ($("trBatchApiKey")) $("trBatchApiKey").value = "";
+      showStudioFeedback("ok", `✓ ${t("msgGroupLaunched")} ${grpLbl}${added.length} (${names})${errNote}`);
     } else {
-      fb.classList.add("err");
-      fb.textContent = `⚠ ${data.error || errors.join("; ") || "Batch launch failed"}`;
+      showStudioFeedback("err", `⚠ ${data.error || errors.join("; ") || "Group launch failed"}`);
     }
     return;
   }
 
   if (type === "add_ai_trader_ack") {
-    const fb = $("addTraderFeedback");
-    if (!fb) return;
-    fb.classList.remove("hidden", "ok", "err");
     if (data.ok && data.desk) {
       ensureDeskEntry(data.desk);
       renderLeaderboard();
-      fb.classList.add("ok");
+      if (typeof renderVaultSquad === "function") renderVaultSquad();
       const key = data.broker_api_key || "";
-      fb.innerHTML = `<span>✓ ${t("msgJoinedPrefix")} <b>${data.desk.agent_id}</b> (Acct #${data.desk.account_id}, T${data.desk.tier}) · ${t("msgBrokerKey")} <code>${key.slice(0, 18)}…</code></span><button type="button" class="chip chip-green" id="btnCopyBrokerKey">${t("btnCopyKey")}</button>`;
-      const copyBtn = $("btnCopyBrokerKey");
-      if (copyBtn) {
-        copyBtn.onclick = () => {
-          navigator.clipboard?.writeText(key);
-          copyBtn.textContent = t("btnCopied");
-        };
+      const fb = $("studioFeedback");
+      if (fb) {
+        fb.classList.remove("hidden", "ok", "err", "warn");
+        fb.classList.add("ok");
+        fb.innerHTML = `<span>✓ ${t("msgJoinedPrefix")} <b>${escHtml(data.desk.agent_id)}</b> (Acct #${data.desk.account_id}, T${data.desk.tier}) · ${t("msgBrokerKey")} <code>${escHtml(key.slice(0, 18))}…</code></span><button type="button" class="chip chip-green" id="btnCopyBrokerKey">${t("btnCopyKey")}</button>`;
+        const copyBtn = $("btnCopyBrokerKey");
+        if (copyBtn) {
+          copyBtn.onclick = () => {
+            navigator.clipboard?.writeText(key);
+            copyBtn.textContent = t("btnCopied");
+          };
+        }
       }
-      $("trName").value = nextCustomTraderName();
-      $("trApiKey").value = "";
+      if ($("trName")) $("trName").value = nextCustomTraderName();
     } else {
-      fb.classList.add("err");
-      fb.textContent = `⚠ ${data.error || "Failed to add trader"}`;
+      showStudioFeedback("err", `⚠ ${data.error || "Failed to add trader"}`);
     }
     return;
   }
@@ -797,111 +801,443 @@ function switchMode(newMode) {
   }
 }
 
-// ---------------- Add Live AI Trader Modal ----------------
+// ---------------- Visual 2-Level API Key & AI Squad Studio Modal ----------------
+
+const vaultState = {
+  loaded: false,
+  saveKeys: false,
+  savedOnDisk: false,
+  vaultPath: "config/local/ai_studio_vault.json",
+  keys: [],
+  groups: [],
+  selectedKeyId: "builtin-demo",
+  selectedGroupId: "",
+  editingKeyId: null,
+  editingBotId: null,
+  groupNameMode: null, // null | "create" | "rename"
+};
+
+function escHtml(str) {
+  return String(str ?? "")
+    .replaceAll("&", "&amp;")
+    .replaceAll("<", "&lt;")
+    .replaceAll(">", "&gt;")
+    .replaceAll('"', "&quot;")
+    .replaceAll("'", "&#39;");
+}
+
+function showStudioFeedback(kind, message) {
+  const fb = $("studioFeedback");
+  if (!fb) return;
+  if (!message) {
+    fb.classList.add("hidden");
+    return;
+  }
+  fb.classList.remove("hidden", "ok", "err", "warn");
+  fb.classList.add(kind || "ok");
+  fb.textContent = message;
+}
+
+function getSelectedKey() {
+  return vaultState.keys.find((k) => k.id === vaultState.selectedKeyId) || vaultState.keys[0] || null;
+}
+
+function getSelectedGroup() {
+  return vaultState.groups.find((g) => g.id === vaultState.selectedGroupId) || vaultState.groups[0] || null;
+}
+
+function getKeyLabel(keyObj) {
+  if (!keyObj) return t("msgBuiltinDemoLabel");
+  if (keyObj.builtin) return t("msgBuiltinDemoLabel");
+  return keyObj.label || keyObj.provider;
+}
+
+function getStyleLabel(style) {
+  const map = {
+    balanced: "styleBalanced",
+    momentum: "styleMomentum",
+    contrarian: "styleContrarian",
+    predator: "stylePredator",
+    cautious: "styleCautious",
+  };
+  return t(map[style] || "styleBalanced");
+}
+
+function isKeyReadyForUse(keyObj) {
+  if (!keyObj) return false;
+  if (keyObj.builtin || keyObj.provider === "demo" || keyObj.provider === "ollama") return true;
+  return Boolean(keyObj.has_key || keyObj.has_env_key);
+}
 
 function nextCustomTraderName() {
   const existing = new Set(Array.from(state.desks.values()).map((d) => d.agent_id));
+  const grp = getSelectedGroup();
+  if (grp) {
+    for (const b of grp.bots || []) existing.add(b.agent_id);
+  }
   let idx = 1;
-  while (existing.has(`Custom-AI-${idx}`)) idx += 1;
-  return `Custom-AI-${idx}`;
+  while (existing.has(`AI-Bot-${idx}`)) idx += 1;
+  return `AI-Bot-${idx}`;
 }
 
 function applyTraderPreset(styleKey, resetName = false) {
   const p = TRADER_STYLE_PRESETS[styleKey] || TRADER_STYLE_PRESETS.balanced;
   document.querySelectorAll("[data-style-preset]").forEach((b) => {
-    b.classList.toggle("active", b.dataset.stylePreset === styleKey);
-    b.classList.toggle("chip-mm", b.dataset.stylePreset === styleKey);
+    const hit = b.dataset.stylePreset === styleKey;
+    b.classList.toggle("active", hit);
+    b.classList.toggle("chip-mm", hit);
   });
-  if (resetName) $("trName").value = nextCustomTraderName();
-  $("trCapital").value = String(p.capital);
-  $("trLeverage").value = String(p.leverage);
-  $("trTier").value = p.tier;
-  $("trStyle").value = p.style;
-  $("trBio").value = getLang() === "zh" ? p.bioZh : p.bioEn;
-  $("trAllowSquare").checked = p.allowSquare;
+  if (resetName && $("trName")) $("trName").value = nextCustomTraderName();
+  if ($("trCapital")) $("trCapital").value = String(p.capital);
+  if ($("trLeverage")) $("trLeverage").value = String(p.leverage);
+  if ($("trTier")) $("trTier").value = p.tier;
+  if ($("trStyle")) $("trStyle").value = p.style;
+  if ($("trBio")) $("trBio").value = getLang() === "zh" ? p.bioZh : p.bioEn;
+  if ($("trAllowSquare")) $("trAllowSquare").checked = p.allowSquare;
 }
 
-function resetAddTraderForm() {
-  $("trName").value = nextCustomTraderName();
-  $("trProvider").value = "demo";
-  $("trModel").value = PROVIDER_DEFAULT_MODELS.demo;
-  $("trApiKey").value = "";
-  $("trBaseUrl").value = "";
+function resetBotBuilder(resetName = true) {
+  vaultState.editingBotId = null;
+  if ($("editingBotBadge")) $("editingBotBadge").classList.add("hidden");
+  if ($("btnCancelBotEdit")) $("btnCancelBotEdit").classList.add("hidden");
+  if ($("btnAddBotToGroup")) $("btnAddBotToGroup").textContent = t("btnAddToGroup");
   if ($("trBudgetRmb")) $("trBudgetRmb").value = "20";
-  applyTraderPreset("balanced", false);
-  const fb = $("addTraderFeedback");
-  if (fb) fb.classList.add("hidden");
+  applyTraderPreset("balanced", resetName);
+  renderVaultSquad();
 }
 
-function defaultBatchTemplate(provider = "demo") {
-  const isDs = provider === "deepseek";
-  return JSON.stringify(
-    {
-      defaults: {
-        model_provider: isDs ? "deepseek" : "demo",
-        model_name: isDs ? "deepseek-chat" : "demo-v1",
-        budget_rmb: 20,
-        lang: getLang(),
-        allow_square_posts: true,
-      },
-      bots: [
-        {
-          agent_id: isDs ? "DS-波段猎手" : "波段猎手",
-          initial_balance_usd: 600000,
-          max_leverage: 5,
-          tier: 2,
-          strategy_style: "balanced",
-          personality_bio:
-            "纪律严明的波段交易员，不要长期空仓观望；只要 |OFI| > 0.35 或有突发黑天鹅/利好快讯，就按 25%~40% 仓位主动开仓并配微秒止损。",
-        },
-        {
-          agent_id: isDs ? "DS-逆势抄底王" : "逆势抄底王",
-          initial_balance_usd: 1000000,
-          max_leverage: 4,
-          tier: 1,
-          strategy_style: "contrarian",
-          personality_bio: "逆势抄底基金，专在盘口深度蒸发超过 30% 或恐慌踩踏时在下方分批限价接血筹。",
-        },
-        {
-          agent_id: isDs ? "DS-顺势追风" : "顺势追风",
-          initial_balance_usd: 350000,
-          max_leverage: 10,
-          tier: 2,
-          strategy_style: "momentum",
-          personality_bio: "激进短线追涨杀跌交易员，顺着强 OFI 与突发快讯重仓追单并在广场喊单。",
-        },
-        {
-          agent_id: isDs ? "DS-15x散户" : "情绪15x散户",
-          initial_balance_usd: 150000,
-          max_leverage: 15,
-          tier: 3,
-          strategy_style: "momentum",
-          personality_bio: "无电报的高杠杆情绪散户，只看交易大厅广场和盘口，极易受喊单情绪带动。",
-        },
-      ],
-    },
-    null,
-    2
-  );
-}
+function applyVaultPayload(data) {
+  if (!data || typeof data !== "object") return;
+  vaultState.loaded = true;
+  vaultState.saveKeys = Boolean(data.save_keys);
+  vaultState.savedOnDisk = Boolean(data.saved_on_disk);
+  vaultState.vaultPath = data.vault_path || "config/local/ai_studio_vault.json";
+  vaultState.keys = Array.isArray(data.keys) ? data.keys : [];
+  vaultState.groups = Array.isArray(data.groups) ? data.groups : [];
 
-function switchTraderModalTab(tab) {
-  document.querySelectorAll("[data-trader-tab]").forEach((b) => {
-    b.classList.toggle("active", b.dataset.traderTab === tab);
-  });
-  $("addTraderForm").classList.toggle("hidden", tab !== "single");
-  $("batchTradersPane").classList.toggle("hidden", tab !== "batch");
-  if ($("btnResetTraderForm")) $("btnResetTraderForm").classList.toggle("hidden", tab !== "single");
-}
-
-function openAddTraderModal() {
-  resetAddTraderForm();
-  if ($("trBatchJson") && !$("trBatchJson").value.trim()) {
-    $("trBatchJson").value = defaultBatchTemplate("demo");
+  if (!vaultState.keys.some((k) => k.id === vaultState.selectedKeyId)) {
+    const firstCustom = vaultState.keys.find((k) => !k.builtin);
+    vaultState.selectedKeyId = firstCustom ? firstCustom.id : (vaultState.keys[0]?.id || "builtin-demo");
   }
-  if ($("batchFeedback")) $("batchFeedback").classList.add("hidden");
-  switchTraderModalTab("single");
+  if (!vaultState.groups.some((g) => g.id === vaultState.selectedGroupId)) {
+    vaultState.selectedGroupId = vaultState.groups[0]?.id || "";
+  }
+  if ($("chkSaveApiKeys")) $("chkSaveApiKeys").checked = vaultState.saveKeys;
+  if ($("vaultPathHint")) $("vaultPathHint").textContent = `${vaultState.vaultPath} (.gitignore)`;
+}
+
+async function fetchVaultFromServer() {
+  try {
+    const resp = await fetch("/api/ai-studio", { cache: "no-store" });
+    if (!resp.ok) return false;
+    const data = await resp.json();
+    applyVaultPayload(data);
+    renderStudioModal();
+    return true;
+  } catch (_) {
+    return false;
+  }
+}
+
+async function syncVaultToServer({ persist = false, saveKeys = undefined, keysOverride = null } = {}) {
+  const keysPayload = (keysOverride || vaultState.keys).map((k) => {
+    const entry = {
+      id: k.id,
+      label: k.label,
+      provider: k.provider,
+      model: k.model,
+      base_url: k.base_url || "",
+      builtin: Boolean(k.builtin),
+    };
+    if (k._newApiKey) entry.api_key = k._newApiKey;
+    if (k._clearKey) entry.clear_key = true;
+    return entry;
+  });
+  const body = {
+    persist: Boolean(persist),
+    save_keys: saveKeys !== undefined ? Boolean(saveKeys) : Boolean($("chkSaveApiKeys")?.checked),
+    keys: keysPayload,
+    groups: vaultState.groups,
+  };
+  const resp = await fetch("/api/ai-studio", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+  });
+  const res = await resp.json();
+  if (!resp.ok || !res.ok) {
+    throw new Error(res.error || "Failed to save AI Studio config");
+  }
+  applyVaultPayload(res.state);
+  renderStudioModal();
+  return res;
+}
+
+function renderVaultDiskPill() {
+  const pill = $("vaultDiskPill");
+  if (!pill) return;
+  if (!vaultState.savedOnDisk) {
+    pill.textContent = t("vaultUnsaved");
+    pill.className = "pill pill-neutral mono";
+  } else if (vaultState.saveKeys) {
+    pill.textContent = t("vaultSavedWithKeys");
+    pill.className = "pill pill-live mono";
+  } else {
+    pill.textContent = t("vaultSavedDisk");
+    pill.className = "pill pill-warn mono";
+  }
+}
+
+function renderVaultKeys() {
+  const listEl = $("vaultKeyList");
+  if (!listEl) return;
+  listEl.innerHTML = vaultState.keys
+    .map((k) => {
+      const active = k.id === vaultState.selectedKeyId;
+      const lbl = getKeyLabel(k);
+      let badgeCls = "key-badge-ok";
+      let badgeTxt = t("keyBadgeFree");
+      let maskTxt = "";
+      if (!k.builtin && k.provider !== "demo" && k.provider !== "ollama") {
+        if (k.persisted_on_disk) {
+          badgeCls = "key-badge-ok";
+          badgeTxt = t("keyBadgeDisk");
+          maskTxt = k.key_masked || "";
+        } else if (k.has_key) {
+          badgeCls = "key-badge-ram";
+          badgeTxt = t("keyBadgeRam");
+          maskTxt = k.key_masked || "";
+        } else if (k.has_env_key) {
+          badgeCls = "key-badge-ok";
+          badgeTxt = t("keyBadgeEnv");
+        } else {
+          badgeCls = "key-badge-warn";
+          badgeTxt = t("keyBadgeMissing");
+        }
+      } else if (k.provider === "ollama") {
+        badgeCls = "key-badge-ok";
+        badgeTxt = "LOCAL";
+      }
+      const icon = k.builtin ? "⚡" : "🔑";
+      const acts = k.builtin
+        ? ""
+        : `<div class="key-card-acts">
+            <button type="button" class="icon-btn" data-key-edit="${escHtml(k.id)}" title="Edit">✎</button>
+            <button type="button" class="icon-btn danger" data-key-del="${escHtml(k.id)}" title="Delete">×</button>
+          </div>`;
+      return `<div class="key-card ${active ? "active" : ""}" data-key-select="${escHtml(k.id)}">
+        <div class="key-card-top">
+          <span class="key-card-name" title="${escHtml(lbl)}">${icon} ${escHtml(lbl)}</span>
+          ${acts}
+        </div>
+        <div class="key-card-sub">${escHtml(k.provider)} · ${escHtml(k.model)}</div>
+        <div class="key-status-row">
+          <span class="key-badge ${badgeCls}">${escHtml(badgeTxt)}</span>
+          <span class="muted">${escHtml(maskTxt)}</span>
+        </div>
+      </div>`;
+    })
+    .join("");
+}
+
+function renderActiveKeyBanner() {
+  const badge = $("activeKeyBadge");
+  if (!badge) return;
+  const k = getSelectedKey();
+  if (!k) {
+    badge.textContent = "—";
+    return;
+  }
+  const icon = k.builtin ? "⚡" : "🔑";
+  const ready = isKeyReadyForUse(k);
+  badge.textContent = `${icon} ${getKeyLabel(k)} (${k.provider} · ${k.model})${ready ? "" : " · " + t("keyBadgeMissing")}`;
+  badge.classList.toggle("warn-pill", !ready);
+
+  if (vaultState.editingBotId) {
+    const grp = getSelectedGroup();
+    const bot = grp?.bots?.find((b) => b.id === vaultState.editingBotId);
+    if ($("editingBotBadge") && bot) {
+      $("editingBotBadge").textContent = `${t("msgEditingPrefix")} ${bot.agent_id}`;
+      $("editingBotBadge").classList.remove("hidden");
+    }
+    if ($("btnCancelBotEdit")) $("btnCancelBotEdit").classList.remove("hidden");
+    if ($("btnAddBotToGroup")) $("btnAddBotToGroup").textContent = t("btnUpdateInGroup");
+  } else {
+    if ($("editingBotBadge")) $("editingBotBadge").classList.add("hidden");
+    if ($("btnCancelBotEdit")) $("btnCancelBotEdit").classList.add("hidden");
+    if ($("btnAddBotToGroup")) $("btnAddBotToGroup").textContent = t("btnAddToGroup");
+  }
+}
+
+function renderVaultSquad() {
+  const sel = $("vaultGroupSelect");
+  const grid = $("vaultSquadList");
+  const launchBtn = $("btnLaunchGroup");
+  const delBtn = $("btnDeleteGroup");
+  if (!sel || !grid) return;
+
+  sel.innerHTML = vaultState.groups
+    .map((g) => {
+      const cnt = (g.bots || []).length;
+      return `<option value="${escHtml(g.id)}" ${g.id === vaultState.selectedGroupId ? "selected" : ""}>${escHtml(g.name)} (${cnt})</option>`;
+    })
+    .join("");
+  if (delBtn) delBtn.disabled = vaultState.groups.length <= 1;
+
+  const grp = getSelectedGroup();
+  const bots = grp?.bots || [];
+  const enabledCount = bots.filter((b) => b.enabled !== false).length;
+  if (launchBtn) {
+    launchBtn.textContent = `${t("btnLaunchGroup")} (${enabledCount})`;
+    launchBtn.disabled = enabledCount === 0;
+  }
+
+  if (!bots.length) {
+    grid.innerHTML = `<div class="squad-empty">${escHtml(t("squadEmptyHint"))}</div>`;
+    return;
+  }
+
+  const liveNames = new Set(Array.from(state.desks.values()).map((d) => d.agent_id));
+  const keyMap = new Map(vaultState.keys.map((k) => [k.id, k]));
+
+  grid.innerHTML = bots
+    .map((b) => {
+      const kObj = keyMap.get(b.key_id) || keyMap.get("builtin-demo");
+      const kReady = isKeyReadyForUse(kObj);
+      const kIcon = kObj?.builtin ? "⚡" : "🔑";
+      const kLbl = getKeyLabel(kObj);
+      const isLive = liveNames.has(b.agent_id);
+      const isEdit = vaultState.editingBotId === b.id;
+      const capStr = b.initial_balance_usd >= 1_000_000
+        ? `$${(b.initial_balance_usd / 1_000_000).toFixed(1)}M`
+        : `$${Math.round(b.initial_balance_usd / 1_000)}k`;
+      const enabled = b.enabled !== false;
+      return `<div class="bot-card ${isEdit ? "editing" : ""} ${enabled ? "" : "disabled"}">
+        <div class="bot-card-top">
+          <div class="bot-card-title">
+            <input type="checkbox" data-bot-toggle="${escHtml(b.id)}" ${enabled ? "checked" : ""} />
+            <span class="bot-card-name" title="${escHtml(b.agent_id)}">${escHtml(b.agent_id)}</span>
+            <span class="style-pill st-${escHtml(b.strategy_style)}">${escHtml(getStyleLabel(b.strategy_style))}</span>
+          </div>
+          <div class="key-card-acts">
+            <button type="button" class="icon-btn" data-bot-edit="${escHtml(b.id)}" title="Edit">✎</button>
+            <button type="button" class="icon-btn danger" data-bot-del="${escHtml(b.id)}" title="Remove">×</button>
+          </div>
+        </div>
+        <div class="bot-card-meta">
+          <span class="bot-key-tag ${kReady ? "" : "missing-key"}" title="${escHtml(kLbl)}">${kIcon} ${escHtml(kLbl)}${kReady ? "" : " ⚠"}</span>
+          <span>${capStr} · ${b.max_leverage}x · T${b.tier} · ¥${Number(b.budget_rmb || 20).toFixed(0)}</span>
+          ${isLive ? `<span class="bot-live-tag">${escHtml(t("botLiveBadge"))}</span>` : ""}
+        </div>
+        <div class="bot-card-bio" title="${escHtml(b.personality_bio || "")}">${escHtml(b.personality_bio || "—")}</div>
+      </div>`;
+    })
+    .join("");
+}
+
+function renderStudioModal() {
+  renderVaultDiskPill();
+  renderVaultKeys();
+  renderActiveKeyBanner();
+  renderVaultSquad();
+}
+
+function openKeyDrawer(keyId = null) {
+  const drawer = $("keyEditorDrawer");
+  if (!drawer) return;
+  vaultState.editingKeyId = keyId;
+  const existing = keyId ? vaultState.keys.find((k) => k.id === keyId) : null;
+  if ($("keyDrawerTitle")) {
+    $("keyDrawerTitle").textContent = existing ? t("hdrEditKey") : t("hdrNewKey");
+  }
+  if (existing) {
+    $("keLabel").value = existing.label || "";
+    $("keProvider").value = existing.provider || "deepseek";
+    $("keModel").value = existing.model || PROVIDER_DEFAULT_MODELS[existing.provider] || "deepseek-chat";
+    $("keApiKey").value = "";
+    $("keApiKey").placeholder = existing.has_key ? t("phKeyKeep") : t("phKeySecret");
+    $("keBaseUrl").value = existing.base_url || "";
+    $("btnClearKeySecret")?.classList.toggle("hidden", !existing.has_key);
+  } else {
+    $("keLabel").value = "";
+    $("keProvider").value = "deepseek";
+    $("keModel").value = PROVIDER_DEFAULT_MODELS.deepseek;
+    $("keApiKey").value = "";
+    $("keApiKey").placeholder = t("phKeySecret");
+    $("keBaseUrl").value = "";
+    $("btnClearKeySecret")?.classList.add("hidden");
+  }
+  drawer.classList.remove("hidden");
+  (existing && !existing.has_key ? $("keApiKey") : $("keLabel"))?.focus();
+}
+
+function closeKeyDrawer() {
+  vaultState.editingKeyId = null;
+  $("keyEditorDrawer")?.classList.add("hidden");
+  if ($("keApiKey")) $("keApiKey").value = "";
+}
+
+function openGroupNameBar(mode) {
+  vaultState.groupNameMode = mode;
+  const bar = $("groupNameBar");
+  const inp = $("groupNameInput");
+  if (!bar || !inp) return;
+  const grp = getSelectedGroup();
+  inp.value = mode === "rename" && grp ? grp.name : "";
+  bar.classList.remove("hidden");
+  inp.focus();
+}
+
+function closeGroupNameBar() {
+  vaultState.groupNameMode = null;
+  $("groupNameBar")?.classList.add("hidden");
+}
+
+function readBotBuilderValues() {
+  return {
+    agent_id: $("trName")?.value.trim() || "",
+    key_id: vaultState.selectedKeyId || "builtin-demo",
+    initial_balance_usd: Number($("trCapital")?.value) || 500000,
+    max_leverage: Number($("trLeverage")?.value) || 5,
+    tier: Number($("trTier")?.value) || 2,
+    strategy_style: $("trStyle")?.value || "balanced",
+    budget_rmb: Number($("trBudgetRmb")?.value) || 20,
+    personality_bio: $("trBio")?.value.trim() || "",
+    allow_square_posts: Boolean($("trAllowSquare")?.checked),
+    enabled: true,
+  };
+}
+
+function loadBotIntoBuilder(bot) {
+  if (!bot) return;
+  vaultState.editingBotId = bot.id;
+  if (bot.key_id && vaultState.keys.some((k) => k.id === bot.key_id)) {
+    vaultState.selectedKeyId = bot.key_id;
+  }
+  if ($("trName")) $("trName").value = bot.agent_id || "";
+  if ($("trCapital")) $("trCapital").value = String(bot.initial_balance_usd || 500000);
+  if ($("trLeverage")) $("trLeverage").value = String(bot.max_leverage || 5);
+  if ($("trTier")) $("trTier").value = String(bot.tier || 2);
+  if ($("trBudgetRmb")) $("trBudgetRmb").value = String(bot.budget_rmb || 20);
+  if ($("trStyle")) $("trStyle").value = bot.strategy_style || "balanced";
+  if ($("trBio")) $("trBio").value = bot.personality_bio || "";
+  if ($("trAllowSquare")) $("trAllowSquare").checked = bot.allow_square_posts !== false;
+  document.querySelectorAll("[data-style-preset]").forEach((b) => {
+    const hit = b.dataset.stylePreset === (bot.strategy_style || "balanced");
+    b.classList.toggle("active", hit);
+    b.classList.toggle("chip-mm", hit);
+  });
+  renderStudioModal();
+}
+
+async function openAddTraderModal() {
+  showStudioFeedback("", "");
+  closeKeyDrawer();
+  closeGroupNameBar();
   $("addTraderModal").classList.remove("hidden");
+  await fetchVaultFromServer();
+  resetBotBuilder(true);
+  renderStudioModal();
 }
 
 // ---------------- Autopsy Modal ----------------
@@ -1082,7 +1418,7 @@ function bindEvents() {
     replayCtrl.seekRatio(Number(e.target.value) / 1000);
   };
 
-  // Add Live AI Trader Modal wiring
+  // Visual 2-Level API Key & AI Squad Studio Modal wiring
   if ($("btnAddTrader")) {
     $("btnAddTrader").onclick = () => {
       if (state.mode !== "live") return;
@@ -1092,68 +1428,111 @@ function bindEvents() {
   if ($("btnCloseAddTrader")) {
     $("btnCloseAddTrader").onclick = () => $("addTraderModal").classList.add("hidden");
   }
-  if ($("btnCancelAddTrader")) {
-    $("btnCancelAddTrader").onclick = () => $("addTraderModal").classList.add("hidden");
+
+  // Level 1: API Key Drawer & Card List
+  if ($("btnToggleNewKey")) {
+    $("btnToggleNewKey").onclick = () => openKeyDrawer(null);
   }
-  if ($("btnCancelBatch")) {
-    $("btnCancelBatch").onclick = () => $("addTraderModal").classList.add("hidden");
+  if ($("btnCancelKeyEdit")) {
+    $("btnCancelKeyEdit").onclick = () => closeKeyDrawer();
   }
-  document.querySelectorAll("[data-trader-tab]").forEach((btn) => {
-    btn.onclick = () => switchTraderModalTab(btn.dataset.traderTab);
-  });
-  if ($("btnLoadDsSquad")) {
-    $("btnLoadDsSquad").onclick = () => {
-      $("trBatchJson").value = defaultBatchTemplate("deepseek");
+  if ($("keProvider")) {
+    $("keProvider").onchange = (e) => {
+      const prov = e.target.value;
+      if ($("keModel")) $("keModel").value = PROVIDER_DEFAULT_MODELS[prov] || "deepseek-chat";
     };
   }
-  if ($("trBatchFile")) {
-    $("trBatchFile").onchange = async (e) => {
-      const f = e.target.files?.[0];
-      if (!f) return;
+  if ($("btnClearKeySecret")) {
+    $("btnClearKeySecret").onclick = async () => {
+      if (!vaultState.editingKeyId) return;
+      const nextKeys = vaultState.keys.map((k) =>
+        k.id === vaultState.editingKeyId ? { ...k, _clearKey: true } : k
+      );
       try {
-        $("trBatchJson").value = await f.text();
-      } catch (_) {}
-      e.target.value = "";
-    };
-  }
-  if ($("btnDownloadTemplate")) {
-    $("btnDownloadTemplate").onclick = () => {
-      const txt = $("trBatchJson").value.trim() || defaultBatchTemplate("deepseek");
-      const blob = new Blob([txt], { type: "application/json;charset=utf-8" });
-      const a = document.createElement("a");
-      a.href = URL.createObjectURL(blob);
-      a.download = "bots.local.json";
-      a.click();
-    };
-  }
-  if ($("btnLaunchBatch")) {
-    $("btnLaunchBatch").onclick = () => {
-      const fb = $("batchFeedback");
-      if (state.mode !== "live" || !state.ws || state.ws.readyState !== WebSocket.OPEN) {
-        fb.classList.remove("hidden", "ok");
-        fb.classList.add("err");
-        fb.textContent = t("msgLiveOnly");
-        return;
-      }
-      const rawJson = $("trBatchJson").value.trim();
-      try {
-        JSON.parse(rawJson);
+        await syncVaultToServer({ persist: false, keysOverride: nextKeys });
+        closeKeyDrawer();
+        showStudioFeedback("warn", t("msgKeySavedRam"));
       } catch (err) {
-        fb.classList.remove("hidden", "ok");
-        fb.classList.add("err");
-        fb.textContent = `⚠ JSON 格式错误: ${err.message}`;
-        return;
+        showStudioFeedback("err", `⚠ ${err.message}`);
       }
-      sendGodCmd({
-        cmd: "add_ai_traders_batch",
-        config_json: rawJson,
-        shared_api_key: $("trBatchApiKey")?.value.trim() || "",
-      });
     };
   }
-  if ($("btnResetTraderForm")) {
-    $("btnResetTraderForm").onclick = () => resetAddTraderForm();
+  if ($("btnSaveKeyEntry")) {
+    $("btnSaveKeyEntry").onclick = async () => {
+      const label = $("keLabel")?.value.trim() || "";
+      if (!label) {
+        showStudioFeedback("err", `⚠ ${t("msgKeyLabelRequired")}`);
+        $("keLabel")?.focus();
+        return;
+      }
+      const provider = $("keProvider")?.value || "deepseek";
+      const model = $("keModel")?.value.trim() || PROVIDER_DEFAULT_MODELS[provider] || "deepseek-chat";
+      const newApiKey = $("keApiKey")?.value.trim() || "";
+      const baseUrl = $("keBaseUrl")?.value.trim() || "";
+
+      let targetId = vaultState.editingKeyId;
+      let nextKeys;
+      if (targetId) {
+        nextKeys = vaultState.keys.map((k) =>
+          k.id === targetId
+            ? { ...k, label, provider, model, base_url: baseUrl, _newApiKey: newApiKey }
+            : k
+        );
+      } else {
+        targetId = `key-${provider}-${Date.now().toString(36)}`;
+        nextKeys = [
+          ...vaultState.keys,
+          { id: targetId, label, provider, model, base_url: baseUrl, builtin: false, _newApiKey: newApiKey },
+        ];
+      }
+      try {
+        vaultState.selectedKeyId = targetId;
+        await syncVaultToServer({ persist: false, keysOverride: nextKeys });
+        vaultState.selectedKeyId = targetId;
+        closeKeyDrawer();
+        renderStudioModal();
+        showStudioFeedback("ok", `✓ ${label} · ${t("msgKeySavedRam")}`);
+      } catch (err) {
+        showStudioFeedback("err", `⚠ ${err.message}`);
+      }
+    };
   }
+  if ($("vaultKeyList")) {
+    $("vaultKeyList").onclick = async (e) => {
+      const editBtn = e.target.closest("[data-key-edit]");
+      if (editBtn) {
+        e.stopPropagation();
+        openKeyDrawer(editBtn.dataset.keyEdit);
+        return;
+      }
+      const delBtn = e.target.closest("[data-key-del]");
+      if (delBtn) {
+        e.stopPropagation();
+        const delId = delBtn.dataset.keyDel;
+        const nextKeys = vaultState.keys.filter((k) => k.id !== delId);
+        for (const g of vaultState.groups) {
+          for (const b of g.bots || []) {
+            if (b.key_id === delId) b.key_id = "builtin-demo";
+          }
+        }
+        if (vaultState.selectedKeyId === delId) vaultState.selectedKeyId = "builtin-demo";
+        try {
+          await syncVaultToServer({ persist: false, keysOverride: nextKeys });
+        } catch (err) {
+          showStudioFeedback("err", `⚠ ${err.message}`);
+        }
+        return;
+      }
+      const card = e.target.closest("[data-key-select]");
+      if (card) {
+        vaultState.selectedKeyId = card.dataset.keySelect;
+        renderVaultKeys();
+        renderActiveKeyBanner();
+      }
+    };
+  }
+
+  // Level 2A: Bot Personality Designer
   document.querySelectorAll("[data-style-preset]").forEach((btn) => {
     btn.onclick = () => applyTraderPreset(btn.dataset.stylePreset, false);
   });
@@ -1170,37 +1549,205 @@ function bindEvents() {
       }
     };
   }
-  if ($("trProvider")) {
-    $("trProvider").onchange = (e) => {
-      const prov = e.target.value;
-      $("trModel").value = PROVIDER_DEFAULT_MODELS[prov] || "demo-v1";
+  if ($("btnCancelBotEdit")) {
+    $("btnCancelBotEdit").onclick = () => resetBotBuilder(true);
+  }
+  if ($("btnAddBotToGroup")) {
+    $("btnAddBotToGroup").onclick = async () => {
+      const grp = getSelectedGroup();
+      if (!grp) return;
+      const spec = readBotBuilderValues();
+      if (!spec.agent_id) {
+        showStudioFeedback("err", `⚠ ${t("msgBotNameRequired")}`);
+        $("trName")?.focus();
+        return;
+      }
+      if (!Array.isArray(grp.bots)) grp.bots = [];
+      if (vaultState.editingBotId) {
+        const idx = grp.bots.findIndex((b) => b.id === vaultState.editingBotId);
+        if (idx >= 0) {
+          grp.bots[idx] = { ...grp.bots[idx], ...spec, id: vaultState.editingBotId };
+        }
+      } else {
+        grp.bots.push({ id: `bot-${Date.now().toString(36)}`, ...spec });
+      }
+      try {
+        await syncVaultToServer({ persist: false });
+        resetBotBuilder(true);
+        showStudioFeedback("ok", `✓ ${spec.agent_id} → [${grp.name}]`);
+      } catch (err) {
+        showStudioFeedback("err", `⚠ ${err.message}`);
+      }
     };
   }
-  if ($("addTraderForm")) {
-    $("addTraderForm").onsubmit = (e) => {
-      e.preventDefault();
+  if ($("btnLaunchSingleBot")) {
+    $("btnLaunchSingleBot").onclick = () => {
       if (state.mode !== "live" || !state.ws || state.ws.readyState !== WebSocket.OPEN) {
-        const fb = $("addTraderFeedback");
-        fb.classList.remove("hidden", "ok");
-        fb.classList.add("err");
-        fb.textContent = t("msgLiveOnly");
+        showStudioFeedback("err", t("msgLiveOnly"));
+        return;
+      }
+      const spec = readBotBuilderValues();
+      if (!spec.agent_id) {
+        showStudioFeedback("err", `⚠ ${t("msgBotNameRequired")}`);
+        $("trName")?.focus();
         return;
       }
       sendGodCmd({
         cmd: "add_ai_trader",
-        agent_id: $("trName").value.trim(),
-        initial_balance_usd: Number($("trCapital").value) || 500000,
-        max_leverage: Number($("trLeverage").value) || 5,
-        tier: Number($("trTier").value) || 2,
-        strategy_style: $("trStyle").value || "balanced",
-        model_provider: $("trProvider").value || "demo",
-        model_name: $("trModel").value.trim(),
-        api_key: $("trApiKey").value.trim(),
-        base_url: $("trBaseUrl").value.trim(),
-        budget_rmb: Number($("trBudgetRmb")?.value) || 20,
+        key_id: spec.key_id,
+        agent_id: spec.agent_id,
+        initial_balance_usd: spec.initial_balance_usd,
+        max_leverage: spec.max_leverage,
+        tier: spec.tier,
+        strategy_style: spec.strategy_style,
+        budget_rmb: spec.budget_rmb,
         lang: getLang(),
-        personality_bio: $("trBio").value.trim(),
-        allow_square_posts: $("trAllowSquare").checked,
+        personality_bio: spec.personality_bio,
+        allow_square_posts: spec.allow_square_posts,
+      });
+    };
+  }
+
+  // Level 2B: Visual AI Group Manager
+  if ($("vaultGroupSelect")) {
+    $("vaultGroupSelect").onchange = (e) => {
+      vaultState.selectedGroupId = e.target.value;
+      resetBotBuilder(true);
+      renderVaultSquad();
+    };
+  }
+  if ($("btnNewGroupToggle")) {
+    $("btnNewGroupToggle").onclick = () => openGroupNameBar("create");
+  }
+  if ($("btnRenameGroupToggle")) {
+    $("btnRenameGroupToggle").onclick = () => openGroupNameBar("rename");
+  }
+  if ($("btnCancelGroupName")) {
+    $("btnCancelGroupName").onclick = () => closeGroupNameBar();
+  }
+  if ($("btnConfirmGroupName")) {
+    $("btnConfirmGroupName").onclick = async () => {
+      const name = $("groupNameInput")?.value.trim();
+      if (!name) return;
+      if (vaultState.groupNameMode === "create") {
+        const newId = `grp-${Date.now().toString(36)}`;
+        vaultState.groups.push({ id: newId, name, bots: [] });
+        vaultState.selectedGroupId = newId;
+      } else if (vaultState.groupNameMode === "rename") {
+        const grp = getSelectedGroup();
+        if (grp) grp.name = name;
+      }
+      closeGroupNameBar();
+      try {
+        await syncVaultToServer({ persist: false });
+      } catch (err) {
+        showStudioFeedback("err", `⚠ ${err.message}`);
+      }
+    };
+  }
+  if ($("groupNameInput")) {
+    $("groupNameInput").addEventListener("keydown", (e) => {
+      if (e.key === "Enter") $("btnConfirmGroupName")?.click();
+      else if (e.key === "Escape") closeGroupNameBar();
+    });
+  }
+  if ($("btnDeleteGroup")) {
+    $("btnDeleteGroup").onclick = async () => {
+      if (vaultState.groups.length <= 1) return;
+      vaultState.groups = vaultState.groups.filter((g) => g.id !== vaultState.selectedGroupId);
+      vaultState.selectedGroupId = vaultState.groups[0]?.id || "";
+      resetBotBuilder(true);
+      try {
+        await syncVaultToServer({ persist: false });
+      } catch (err) {
+        showStudioFeedback("err", `⚠ ${err.message}`);
+      }
+    };
+  }
+  if ($("btnApplyKeyToGroup")) {
+    $("btnApplyKeyToGroup").onclick = async () => {
+      const grp = getSelectedGroup();
+      const k = getSelectedKey();
+      if (!grp || !k) return;
+      for (const b of grp.bots || []) {
+        b.key_id = k.id;
+      }
+      try {
+        await syncVaultToServer({ persist: false });
+        showStudioFeedback("ok", `✓ ${t("msgAppliedKeyPrefix")} ${getKeyLabel(k)}`);
+      } catch (err) {
+        showStudioFeedback("err", `⚠ ${err.message}`);
+      }
+    };
+  }
+  if ($("vaultSquadList")) {
+    $("vaultSquadList").onclick = async (e) => {
+      const grp = getSelectedGroup();
+      if (!grp) return;
+      const editBtn = e.target.closest("[data-bot-edit]");
+      if (editBtn) {
+        const bot = (grp.bots || []).find((b) => b.id === editBtn.dataset.botEdit);
+        if (bot) loadBotIntoBuilder(bot);
+        return;
+      }
+      const delBtn = e.target.closest("[data-bot-del]");
+      if (delBtn) {
+        const delId = delBtn.dataset.botDel;
+        grp.bots = (grp.bots || []).filter((b) => b.id !== delId);
+        if (vaultState.editingBotId === delId) resetBotBuilder(true);
+        try {
+          await syncVaultToServer({ persist: false });
+        } catch (err) {
+          showStudioFeedback("err", `⚠ ${err.message}`);
+        }
+        return;
+      }
+    };
+    $("vaultSquadList").onchange = async (e) => {
+      const toggle = e.target.closest("[data-bot-toggle]");
+      if (!toggle) return;
+      const grp = getSelectedGroup();
+      const bot = grp?.bots?.find((b) => b.id === toggle.dataset.botToggle);
+      if (bot) {
+        bot.enabled = toggle.checked;
+        try {
+          await syncVaultToServer({ persist: false });
+        } catch (_) {
+          renderVaultSquad();
+        }
+      }
+    };
+  }
+
+  // Footer: Persist to Local Disk & One-Click Launch Group
+  if ($("btnSaveVault")) {
+    $("btnSaveVault").onclick = async () => {
+      const saveKeys = Boolean($("chkSaveApiKeys")?.checked);
+      try {
+        await syncVaultToServer({ persist: true, saveKeys });
+        const msg = saveKeys
+          ? `✓ ${t("msgSavedWithKeys")} ${vaultState.vaultPath}`
+          : `✓ ${t("msgSavedNoKeys")} ${vaultState.vaultPath}`;
+        showStudioFeedback("ok", msg);
+      } catch (err) {
+        showStudioFeedback("err", `⚠ ${err.message}`);
+      }
+    };
+  }
+  if ($("btnLaunchGroup")) {
+    $("btnLaunchGroup").onclick = () => {
+      if (state.mode !== "live" || !state.ws || state.ws.readyState !== WebSocket.OPEN) {
+        showStudioFeedback("err", t("msgLiveOnly"));
+        return;
+      }
+      const grp = getSelectedGroup();
+      if (!grp || !(grp.bots || []).length) return;
+      sendGodCmd({
+        cmd: "launch_ai_group",
+        group_id: grp.id,
+        group_name: grp.name,
+        bots: grp.bots,
+        lang: getLang(),
       });
     };
   }

@@ -27,6 +27,7 @@ dist/
 .env
 .env.*
 !.env.example
+config/local/
 config/*.local.json
 config/bots.local.json
 
