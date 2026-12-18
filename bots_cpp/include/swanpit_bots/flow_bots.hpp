@@ -38,11 +38,13 @@ private:
 
 struct HawkesConfig {
   AccountId account_id = 20;
-  double base_rate_hz = 6.0;       // mu: baseline orders/sec in neutral regime
-  double excitation_alpha = 2.5;   // self-excitation jump per trade
-  double decay_beta = 4.0;         // exponential decay rate (1/sec)
-  QtyLot min_order_qty = 800;      // 0.800 contracts
-  QtyLot max_order_qty = 7'500;    // 7.500 contracts (sweeps touch organically in calm bursts)
+  double base_rate_hz = 6.0;          // mu: baseline orders/sec in neutral regime
+  double excitation_alpha = 2.5;      // self-excitation jump per trade
+  double decay_beta = 4.0;            // exponential decay rate (1/sec)
+  QtyLot min_order_qty = 800;         // 0.800 contracts at $10k reference
+  QtyLot max_order_qty = 7'500;       // 7.500 contracts at $10k reference
+  double soft_notional_usd = 4'000'000.0; // start gently biasing flow back to flat above $4M notional
+  double hard_notional_usd = 8'000'000.0; // above $8M notional, emit ReduceOnly orders only
   uint64_t rng_seed = 0x5357414E4841574BULL;
 };
 
@@ -72,6 +74,18 @@ public:
     position_qty_ = ev.position_qty;
     is_eliminated_ = (ev.is_eliminated != 0);
   }
+
+  void on_trade(const TradeEvent& ev) noexcept {
+    if (ev.taker_acct == cfg_.account_id) {
+      position_qty_ += (ev.aggressor_side == Side::Buy) ? ev.qty : -ev.qty;
+    } else if (ev.maker_acct == cfg_.account_id) {
+      position_qty_ += (ev.aggressor_side == Side::Buy) ? -ev.qty : ev.qty;
+    }
+  }
+
+  [[nodiscard]] bool is_eliminated() const noexcept { return is_eliminated_; }
+  [[nodiscard]] QtyLot position_qty() const noexcept { return position_qty_; }
+  void set_position_qty(QtyLot pos) noexcept { position_qty_ = pos; }
 
   void on_clock_reset() noexcept {
     last_decay_ts_ns_ = 0;
@@ -131,20 +145,54 @@ public:
     const double base_buy_prob = std::clamp(0.50 + 0.35 * sentiment_, 0.15, 0.85);
     double eff_buy_prob =
         (std::abs(sentiment_) > 0.35) ? base_buy_prob : std::clamp(base_buy_prob + micro_wave_, 0.32, 0.68);
-    // Soft inventory guard so retail flow bot doesn't exhaust margin in long runs
-    constexpr QtyLot kMaxRetailPos = 1'500'000; // 1,500 lots
-    if (position_qty_ >= kMaxRetailPos) eff_buy_prob = 0.05;
-    else if (position_qty_ <= -kMaxRetailPos) eff_buy_prob = 0.95;
-    const Side side = (rng_.uniform01() < eff_buy_prob) ? Side::Buy : Side::Sell;
 
-    // Power-law / heavy-tailed order sizing (mostly small retail, occasional medium burst)
+    // Price-adaptive notional-USD inventory guard: keeps the aggregate retail crowd pool
+    // mean-reverting around flat across 10x rallies ($100k) and -99% crashes ($1 LUNA)
+    // so the background market heartbeat can never silently blow up and stall trading!
+    const PriceTick ref_px = (snap.mark_price > 0) ? snap.mark_price : snap.mid_price;
+    const double px_usd = std::max(0.01, static_cast<double>(ref_px) / static_cast<double>(kPriceScale));
+    const double pos_contracts = static_cast<double>(position_qty_) / static_cast<double>(kQtyScale);
+    const double pos_notional_usd = pos_contracts * px_usd;
+    const double abs_notional_usd = std::abs(pos_notional_usd);
+    const double soft_cap_usd = std::max(100'000.0, cfg_.soft_notional_usd);
+    const double hard_cap_usd = std::max(soft_cap_usd + 100'000.0, cfg_.hard_notional_usd);
+
+    bool force_reduce_only = false;
+    Side side = Side::Buy;
+    if (abs_notional_usd >= hard_cap_usd && position_qty_ != 0) {
+      force_reduce_only = true;
+      side = (position_qty_ > 0) ? Side::Sell : Side::Buy;
+    } else {
+      if (abs_notional_usd > soft_cap_usd) {
+        const double frac = std::clamp(
+            (abs_notional_usd - soft_cap_usd) / (hard_cap_usd - soft_cap_usd), 0.0, 1.0);
+        if (pos_notional_usd > 0.0) {
+          eff_buy_prob = eff_buy_prob * (1.0 - frac) + 0.08 * frac;
+        } else {
+          eff_buy_prob = eff_buy_prob * (1.0 - frac) + 0.92 * frac;
+        }
+      }
+      side = (rng_.uniform01() < eff_buy_prob) ? Side::Buy : Side::Sell;
+    }
+
+    // Power-law / heavy-tailed order sizing scaled gently to preserve realistic dollar clip
     const double u = rng_.uniform01();
     const double size_factor = u * u * (1.0 + 0.8 * std::abs(sentiment_));
+    const double px_size_mult = std::clamp(10'000.0 / px_usd, 0.25, 25.0);
     const QtyLot span = std::max<QtyLot>(1, cfg_.max_order_qty - cfg_.min_order_qty);
-    const QtyLot qty = std::clamp<QtyLot>(
-        cfg_.min_order_qty + static_cast<QtyLot>(std::llround(size_factor * static_cast<double>(span))),
-        cfg_.min_order_qty,
-        cfg_.max_order_qty * 2);
+    const double raw_qty =
+        (static_cast<double>(cfg_.min_order_qty) + size_factor * static_cast<double>(span)) *
+        px_size_mult;
+    QtyLot qty = std::clamp<QtyLot>(
+        static_cast<QtyLot>(std::llround(raw_qty)),
+        std::max<QtyLot>(1, static_cast<QtyLot>(std::llround(static_cast<double>(cfg_.min_order_qty) * px_size_mult))),
+        std::max<QtyLot>(kQtyScale, static_cast<QtyLot>(std::llround(static_cast<double>(cfg_.max_order_qty) * 2.0 * px_size_mult))));
+
+    if (force_reduce_only) {
+      const QtyLot abs_pos = abs_i64(position_qty_);
+      qty = std::min(qty, abs_pos);
+      if (qty <= 0) return false;
+    }
 
     NewOrderReq ord{};
     ord.client_order_id = ++next_coid_;
@@ -152,6 +200,7 @@ public:
     ord.side = side;
     ord.order_type = OrderType::Market;
     ord.tif = TimeInForce::IOC;
+    ord.flags = force_reduce_only ? static_cast<uint8_t>(OrderFlags::ReduceOnly) : 0;
     ord.price = 0;
     ord.qty = qty;
     on_new_order(ord);
@@ -208,6 +257,14 @@ public:
     if (ev.account_id != cfg_.account_id) return;
     position_qty_ = ev.position_qty;
     is_eliminated_ = (ev.is_eliminated != 0);
+  }
+
+  void on_trade(const TradeEvent& ev) noexcept {
+    if (ev.taker_acct == cfg_.account_id) {
+      position_qty_ += (ev.aggressor_side == Side::Buy) ? ev.qty : -ev.qty;
+    } else if (ev.maker_acct == cfg_.account_id) {
+      position_qty_ += (ev.aggressor_side == Side::Buy) ? -ev.qty : ev.qty;
+    }
   }
 
   void on_clock_reset() noexcept {
@@ -313,9 +370,11 @@ public:
     if (std::abs(dev_bps) < cfg_.deviation_trigger_bps) return false;
 
     const Side side = (dev_bps > 0.0) ? Side::Sell : Side::Buy;
-    constexpr QtyLot kMaxMrPos = 2'000'000;
-    if ((side == Side::Buy && position_qty_ >= kMaxMrPos) ||
-        (side == Side::Sell && position_qty_ <= -kMaxMrPos)) {
+    const double px_usd = std::max(0.01, static_cast<double>(snap.mid_price) / static_cast<double>(kPriceScale));
+    const double pos_notional_usd = (static_cast<double>(position_qty_) / static_cast<double>(kQtyScale)) * px_usd;
+    constexpr double kMaxMrNotionalUsd = 15'000'000.0;
+    if ((side == Side::Buy && pos_notional_usd >= kMaxMrNotionalUsd) ||
+        (side == Side::Sell && pos_notional_usd <= -kMaxMrNotionalUsd)) {
       return false;
     }
 
@@ -365,6 +424,14 @@ public:
     is_eliminated_ = (ev.is_eliminated != 0);
   }
 
+  void on_trade(const TradeEvent& ev) noexcept {
+    if (ev.taker_acct == cfg_.account_id) {
+      position_qty_ += (ev.aggressor_side == Side::Buy) ? ev.qty : -ev.qty;
+    } else if (ev.maker_acct == cfg_.account_id) {
+      position_qty_ += (ev.aggressor_side == Side::Buy) ? -ev.qty : ev.qty;
+    }
+  }
+
   void on_clock_reset() noexcept {
     fast_ema_ = 0.0;
     last_fire_ts_ = 0;
@@ -400,9 +467,11 @@ public:
     if (std::abs(ret_bps) < cfg_.breakout_bps) return false;
 
     const Side side = (ret_bps > 0.0) ? Side::Buy : Side::Sell;
-    constexpr QtyLot kMaxMomPos = 1'500'000;
-    if ((side == Side::Buy && position_qty_ >= kMaxMomPos) ||
-        (side == Side::Sell && position_qty_ <= -kMaxMomPos)) {
+    const double px_usd = std::max(0.01, static_cast<double>(snap.mid_price) / static_cast<double>(kPriceScale));
+    const double pos_notional_usd = (static_cast<double>(position_qty_) / static_cast<double>(kQtyScale)) * px_usd;
+    constexpr double kMaxMomNotionalUsd = 10'000'000.0;
+    if ((side == Side::Buy && pos_notional_usd >= kMaxMomNotionalUsd) ||
+        (side == Side::Sell && pos_notional_usd <= -kMaxMomNotionalUsd)) {
       return false;
     }
 

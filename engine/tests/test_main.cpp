@@ -1710,6 +1710,84 @@ void T25_MarketMakerUpgradeAndCancelOnlyGuardrail() {
   CHECK(seq.risk().account(10).position_qty == 20'000);
 }
 
+// ----------------------------------------------------------------------------
+// T26: Hawkes Notional-USD Cap (ReduceOnly) & Background Pool Auto-Respawn
+// ----------------------------------------------------------------------------
+void T26_HawkesNotionalCapAndPoolRespawn() {
+  HawkesConfig cfg{};
+  cfg.account_id = 20;
+  cfg.base_rate_hz = 20.0;
+  cfg.soft_notional_usd = 4'000'000.0;
+  cfg.hard_notional_usd = 8'000'000.0;
+  cfg.rng_seed = 777;
+  HawkesFlowBot hk(cfg);
+
+  // At $25,000 (2.5x rally), -400 lots = -$10M notional (> $8M hard cap) ->
+  // EVERY fired order MUST be ReduceOnly Buy (flattening short, NEVER digging deeper!)
+  hk.set_position_qty(-400'000);
+  BookL2Snapshot snap{};
+  snap.best_bid = 2'499'500;
+  snap.best_ask = 2'500'500;
+  snap.mid_price = 2'500'000;
+  snap.mark_price = 2'500'000; // $25,000
+
+  uint32_t fired = 0;
+  for (uint64_t i = 1; i <= 80; ++i) {
+    NewOrderReq ord{};
+    if (hk.step(i * 50'000'000ULL, snap, [&](const NewOrderReq& o) { ord = o; })) {
+      ++fired;
+      CHECK(ord.side == Side::Buy);
+      CHECK((ord.flags & static_cast<uint8_t>(OrderFlags::ReduceOnly)) != 0);
+      CHECK(ord.qty > 0 && ord.qty <= 400'000);
+    }
+  }
+  CHECK(fired >= 10);
+
+  // Trade fill immediately updates local position without waiting for AccountStateEvent
+  TradeEvent te{};
+  te.taker_acct = 20;
+  te.aggressor_side = Side::Buy;
+  te.qty = 50'000;
+  hk.on_trade(te);
+  CHECK(hk.position_qty() == -350'000);
+
+  // Verify Sequencer cleanly revives an eliminated BotFlow account upon re-registration
+  Sequencer seq(ExchangeConfig::for_profile(EngineProfile::Theatre));
+  AccountStateEvent last_ae{};
+  seq.set_event_sink(
+      [](void* ctx, const EgressEvent& ev) noexcept {
+        if (ev.msg_type == MsgType::AccountStateEvent) {
+          AccountStateEvent a{};
+          std::memcpy(&a, ev.payload, sizeof(a));
+          if (a.account_id == 20) *static_cast<AccountStateEvent*>(ctx) = a;
+        }
+      },
+      &last_ae);
+
+  exec_pod(seq, MsgType::RegisterAccountReq, make_acct(10, 50'000'000, 5));
+  exec_pod(seq, MsgType::RegisterAccountReq, make_acct(20, 100'000, 10)); // tiny margin to force liq
+  exec_pod(seq, MsgType::NewOrderReq, make_limit(10, Side::Buy, 1'000'000, 100'000));
+  exec_pod(seq, MsgType::NewOrderReq, make_market(20, Side::Sell, 80'000)); // -80 lots short @ $10k
+  // Rally price to $12,000 -> liquidates acct 20!
+  for (int i = 0; i < 12; ++i) {
+    exec_pod(seq, MsgType::NewOrderReq, make_limit(10, Side::Sell, 1'200'000, 5'000));
+    exec_pod(seq, MsgType::NewOrderReq, make_market(10, Side::Buy, 0)); // no-op
+    exec_pod(seq, MsgType::RegisterAccountReq, make_acct(21, 50'000'000, 5));
+    exec_pod(seq, MsgType::NewOrderReq, make_market(21, Side::Buy, 5'000));
+  }
+  CHECK(seq.risk().account(20).is_eliminated);
+  hk.on_account_state(last_ae);
+  CHECK(hk.is_eliminated());
+
+  // Re-register acct 20 ("new retail cohort enters") -> clears elimination & resumes trading!
+  exec_pod(seq, MsgType::RegisterAccountReq, make_acct(20, 100'000'000, 5));
+  CHECK(!seq.risk().account(20).is_eliminated);
+  CHECK(seq.risk().account(20).wallet_balance == 100'000'000LL * kQuoteScale);
+  hk.on_account_state(last_ae);
+  CHECK(!hk.is_eliminated());
+  CHECK(hk.position_qty() == 0);
+}
+
 } // namespace
 
 int main() {
@@ -1739,6 +1817,7 @@ int main() {
   RUN_TEST(T23_HawkesSelfExcitationUnderHeavyFlow);
   RUN_TEST(T24_MeanReversionForkAnchorAndOneSidedArb);
   RUN_TEST(T25_MarketMakerUpgradeAndCancelOnlyGuardrail);
+  RUN_TEST(T26_HawkesNotionalCapAndPoolRespawn);
 
   std::cout << "=== Summary: " << (g_tests_run - g_tests_failed) << "/" << g_tests_run
             << " passed ===\n";

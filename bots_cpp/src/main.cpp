@@ -102,10 +102,11 @@ int main(int argc, char** argv) {
   auto register_all_bot_accounts = [&]() {
     register_acct(10, 30'000'000, 5, static_cast<uint8_t>(AccountRoleFlags::MarketMaker));
     register_acct(11, 20'000'000, 5, static_cast<uint8_t>(AccountRoleFlags::MarketMaker));
-    register_acct(20, 10'000'000, 5, static_cast<uint8_t>(AccountRoleFlags::BotFlow));
+    // Aggregate retail crowd pool (large bankroll + auto-respawn safety net so market heartbeat never stalls!)
+    register_acct(20, 100'000'000, 5, static_cast<uint8_t>(AccountRoleFlags::BotFlow));
     // Cross-venue Scheme B arbitrageur carries deeper bankroll for multi-day crisis sweeps
     register_acct(21, 50'000'000, 5, static_cast<uint8_t>(AccountRoleFlags::BotFlow));
-    register_acct(22, 10'000'000, 5, static_cast<uint8_t>(AccountRoleFlags::BotFlow));
+    register_acct(22, 30'000'000, 5, static_cast<uint8_t>(AccountRoleFlags::BotFlow));
   };
   register_all_bot_accounts();
 
@@ -171,6 +172,8 @@ int main(int argc, char** argv) {
   EgressEvent ev{};
   uint64_t snapshots_seen = 0;
   SimTimeNs last_sim_ts_ns = 0;
+  SimTimeNs last_flow_respawn_ns[3] = {0, 0, 0}; // cooldown for acct 20, 21, 22 auto-respawn
+  uint64_t retail_respawns = 0;
   bool engine_paused = false;
   bool barrier_active = false;
   uint64_t last_liveness_wall_ns = steady_now_ns();
@@ -183,6 +186,9 @@ int main(int argc, char** argv) {
     momentum.on_clock_reset();
     register_all_bot_accounts();
     last_sim_ts_ns = 0;
+    last_flow_respawn_ns[0] = 0;
+    last_flow_respawn_ns[1] = 0;
+    last_flow_respawn_ns[2] = 0;
   };
 
   while (!g_stop.load(std::memory_order_acquire) && client.is_connected()) {
@@ -227,6 +233,9 @@ int main(int argc, char** argv) {
             std::memcpy(&te, ev.payload, sizeof(te));
             mm1.on_trade(te);
             mm2.on_trade(te);
+            hawkes.on_trade(te);
+            mean_rev.on_trade(te);
+            momentum.on_trade(te);
             // Only excite Hawkes on truly EXTERNAL aggressor trades (avoid double-counting own fills!)
             if (te.taker_acct != hk_cfg.account_id) {
               hawkes.on_external_trade(te.sim_ts_ns);
@@ -242,6 +251,24 @@ int main(int argc, char** argv) {
             hawkes.on_account_state(ae);
             mean_rev.on_account_state(ae);
             momentum.on_account_state(ae);
+
+            // Auto-respawn background BotFlow pools (acct 20/21/22) if an extreme 10x rally/crash
+            // ever liquidates them ("new retail cohort enters") — NEVER respawns ranked MM/AI desks!
+            if (ae.is_eliminated != 0 && (ae.account_id == 20 || ae.account_id == 21 || ae.account_id == 22)) {
+              const size_t idx = static_cast<size_t>(ae.account_id - 20);
+              const SimTimeNs now_sim = ae.sim_ts_ns > 0 ? ae.sim_ts_ns : last_sim_ts_ns;
+              if (last_flow_respawn_ns[idx] == 0 ||
+                  now_sim < last_flow_respawn_ns[idx] ||
+                  now_sim >= last_flow_respawn_ns[idx] + 1'000'000'000ULL) {
+                last_flow_respawn_ns[idx] = now_sim > 0 ? now_sim : 1ULL;
+                const QuoteAmount bankroll =
+                    (ae.account_id == 20) ? 100'000'000 : (ae.account_id == 21 ? 50'000'000 : 30'000'000);
+                register_acct(ae.account_id, bankroll, 5, static_cast<uint8_t>(AccountRoleFlags::BotFlow));
+                ++retail_respawns;
+                std::cout << "[swanpit-bots] Respawned background flow pool acct=" << ae.account_id
+                          << " (total_respawns=" << retail_respawns << ")\n";
+              }
+            }
           }
           break;
         case MsgType::MMParamsBroadcast:
