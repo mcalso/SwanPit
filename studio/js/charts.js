@@ -1382,7 +1382,7 @@ export class EquityCurveChart {
       if (!this.points.length) return;
       const rect = this.canvas.getBoundingClientRect();
       const x = e.clientX - rect.left;
-      const plotW = Math.max(20, rect.width - 68);
+      const plotW = Math.max(20, rect.width - 72);
       const frac = Math.max(0, Math.min(1, (x - 8) / plotW));
       const idx = Math.round(frac * (this.points.length - 1));
       if (idx !== this.hoverIdx) {

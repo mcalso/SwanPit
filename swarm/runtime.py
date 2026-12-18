@@ -921,7 +921,12 @@ class SwarmRuntime:
 
         if action == "get_desk_detail":
             acct_raw = cmd.get("account_id")
-            acct_id = int(acct_raw) if acct_raw is not None and str(acct_raw).strip() != "" else None
+            acct_id: Optional[int] = None
+            if acct_raw is not None and str(acct_raw).strip() != "":
+                try:
+                    acct_id = int(acct_raw)
+                except (TypeError, ValueError):
+                    return {"type": "cmd_error", "error": "Invalid account_id"}
             aid = str(cmd.get("agent_id", "")).strip()
             detail = self.scheduler.build_desk_detail(account_id=acct_id, agent_id=aid)
             if detail is None:

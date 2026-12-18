@@ -207,7 +207,7 @@ html, body {
 .workspace {
   flex: 1;
   display: grid;
-  grid-template-columns: minmax(205px, 18.5%) minmax(400px, 1fr) minmax(295px, 26%);
+  grid-template-columns: minmax(200px, 18%) minmax(390px, 1fr) minmax(356px, 28.5%);
   gap: 6px;
   padding: 6px;
   min-height: 0;
@@ -785,12 +785,12 @@ html, body {
 .lb-table {
   width: 100%;
   border-collapse: collapse;
-  font-size: 10px;
+  font-size: 9.5px;
 }
 .lb-table th {
   text-align: right;
-  padding: 4px 5px;
-  font-size: 9px;
+  padding: 3.5px 3.5px;
+  font-size: 8.5px;
   color: var(--muted);
   border-bottom: 1px solid var(--border);
   white-space: nowrap;
@@ -798,9 +798,14 @@ html, body {
 .lb-table th:first-child, .lb-table td:first-child { text-align: left; }
 .lb-table td {
   text-align: right;
-  padding: 4px 5px;
+  padding: 3.5px 3.5px;
   border-bottom: 1px solid rgba(30, 42, 59, 0.45);
   white-space: nowrap;
+}
+.lb-desk-cell {
+  max-width: 112px;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 .lb-table tbody tr {
   cursor: pointer;
@@ -1519,7 +1524,7 @@ html, body {
 ::-webkit-scrollbar-thumb:hover { background: var(--border-hi); }
 
 @media (max-width: 1180px) {
-  .workspace { grid-template-columns: 195px minmax(340px, 1fr) 265px; }
+  .workspace { grid-template-columns: 190px minmax(320px, 1fr) 330px; }
   .kpi-strip { gap: 8px; }
   #clockModePill { display: none; }
 }

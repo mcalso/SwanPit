@@ -358,6 +358,11 @@ class TestMarketMakerProAndPauseGuards(unittest.TestCase):
         self.assertGreaterEqual(len(d["equity_curve"]), 2)
         self.assertEqual(len(d["recent_fills"]), 4)
 
+        # Malformed non-numeric account_id returns clean cmd_error instead of raising ValueError
+        bad = asyncio.run(rt.handle_god_command({"cmd": "get_desk_detail", "account_id": "not-a-number"}))
+        assert bad is not None
+        self.assertEqual(bad.get("type"), "cmd_error")
+
     def test_studio_filters_and_equity_curve_chart_render(self) -> None:
         import subprocess
 

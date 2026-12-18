@@ -631,12 +631,12 @@ function renderLeaderboard() {
         ? `<span class="prov-pill ${provTag.cls}" title="${escHtml(provTag.tip)}">${escHtml(provTag.short)}</span>`
         : "";
       return `<tr class="${r.eliminated ? "eliminated" : ""}" data-inspect-acct="${Number(r.account_id)}" title="${rowTip}">
-        <td>${customMark}${escHtml(r.agent_id)}${provHtml}</td>
+        <td class="lb-desk-cell">${customMark}${escHtml(r.agent_id)}${provHtml}</td>
         <td><span class="tier-tag">T${Number(r.tier) || 0}</span></td>
         <td class="${r.position_qty >= 0 ? "up" : "down"}">${r.position_qty >= 0 ? "+" : ""}${r.position_qty.toFixed(1)}</td>
         <td class="muted">${volStr}</td>
         <td>${eqStr}</td>
-        <td class="${pnlCls}">${r.pnl_pct >= 0 ? "+" : ""}${r.pnl_pct.toFixed(2)}%</td>
+        <td class="${pnlCls}">${r.pnl_pct >= 0 ? "+" : ""}${r.pnl_pct.toFixed(1)}%</td>
         <td>${stHtml}</td>
       </tr>`;
     })
@@ -687,21 +687,27 @@ function matchesBotFilter(filterVal, agentId) {
   return agentId === filterVal;
 }
 
-function buildSquareCard(data) {
+function buildSquareCard(data, { interactiveAuthor = true } = {}) {
   const sent = Number(data.sentiment || 0);
   const card = document.createElement("div");
   card.className = "feed-card";
   const sCls = sent < -0.25 ? "down" : sent > 0.25 ? "up" : "muted";
-  card.innerHTML = `<div class="card-meta"><span class="card-author"><button type="button" class="card-author-btn" data-inspect-agent="${escHtml(data.author)}">${escHtml(data.author)}</button></span><span class="${sCls}">${sent >= 0 ? "+" : ""}${sent.toFixed(2)} · ${formatSimTime(data.sim_ts_ns)}</span></div><div class="card-body"></div>`;
+  const authorHtml = interactiveAuthor
+    ? `<button type="button" class="card-author-btn" data-inspect-agent="${escHtml(data.author)}">${escHtml(data.author)}</button>`
+    : escHtml(data.author);
+  card.innerHTML = `<div class="card-meta"><span class="card-author">${authorHtml}</span><span class="${sCls}">${sent >= 0 ? "+" : ""}${sent.toFixed(2)} · ${formatSimTime(data.sim_ts_ns)}</span></div><div class="card-body"></div>`;
   card.querySelector(".card-body").textContent = data.social_post || "";
   return card;
 }
 
-function buildThoughtCard(item) {
+function buildThoughtCard(item, { interactiveAuthor = true } = {}) {
   if (item._kind === "deception") {
     const card = document.createElement("div");
     card.className = "feed-card deception-card";
-    card.innerHTML = `<div class="card-meta"><span class="card-author warn">⚡ <button type="button" class="card-author-btn" data-inspect-agent="${escHtml(item.agent_id)}">${escHtml(item.agent_id)}</button></span><span>ACTUAL ${escHtml((item.actual_side || "").toUpperCase())}</span></div><div class="card-body"></div>`;
+    const authorHtml = interactiveAuthor
+      ? `<button type="button" class="card-author-btn" data-inspect-agent="${escHtml(item.agent_id)}">${escHtml(item.agent_id)}</button>`
+      : escHtml(item.agent_id);
+    card.innerHTML = `<div class="card-meta"><span class="card-author warn">⚡ ${authorHtml}</span><span>ACTUAL ${escHtml((item.actual_side || "").toUpperCase())}</span></div><div class="card-body"></div>`;
     card.querySelector(".card-body").textContent = `THOUGHT: ${item.private_thought}  |  PUBLIC POST: "${item.public_post}"`;
     return card;
   }
@@ -710,7 +716,10 @@ function buildThoughtCard(item) {
   const actTag = `${(item.action_type || "hold").toUpperCase()} ${(item.side || "").toUpperCase()}`.trim();
   const card = document.createElement("div");
   card.className = "feed-card thought-card";
-  card.innerHTML = `<div class="card-meta"><span class="card-author"><button type="button" class="card-author-btn" data-inspect-agent="${escHtml(item.agent_id)}">${escHtml(item.agent_id)}</button> <span class="prov-pill ${provTag.cls}" title="${escHtml(provTag.tip)}">${escHtml(provTag.short)}</span> <span class="violet">[${escHtml(actTag)}]</span></span><span>${escHtml(item.trigger || "")}${latStr} · ${formatSimTime(item.sim_ts_ns)}</span></div><div class="card-body"></div>`;
+  const authorHtml = interactiveAuthor
+    ? `<button type="button" class="card-author-btn" data-inspect-agent="${escHtml(item.agent_id)}">${escHtml(item.agent_id)}</button>`
+    : escHtml(item.agent_id);
+  card.innerHTML = `<div class="card-meta"><span class="card-author">${authorHtml} <span class="prov-pill ${provTag.cls}" title="${escHtml(provTag.tip)}">${escHtml(provTag.short)}</span> <span class="violet">[${escHtml(actTag)}]</span></span><span>${escHtml(item.trigger || "")}${latStr} · ${formatSimTime(item.sim_ts_ns)}</span></div><div class="card-body"></div>`;
   card.querySelector(".card-body").textContent = item.thought || "";
   return card;
 }
@@ -734,8 +743,9 @@ function renderThoughtFeed() {
   if (!box) return;
   const all = state.thoughtItems;
   const filtered = all.filter((item) => matchesBotFilter(state.thoughtFilter, item.agent_id));
+  const filteredThoughtOnly = filtered.filter((item) => item._kind !== "deception").length;
   $("thoughtCount").textContent =
-    state.thoughtFilter === "ALL" ? String(state.thoughtCount) : `${filtered.length}/${state.thoughtCount}`;
+    state.thoughtFilter === "ALL" ? String(state.thoughtCount) : `${filteredThoughtOnly}/${state.thoughtCount}`;
   box.innerHTML = "";
   const visible = filtered.slice(-60).reverse();
   if (!visible.length && state.thoughtFilter !== "ALL") {
@@ -764,7 +774,7 @@ function buildLocalDeskDetail(accountId) {
     d._grossLoss > 1e-6
       ? Number((d._grossProfit / d._grossLoss).toFixed(2))
       : d._grossProfit > 1e-6
-        ? 99.99
+        ? "inf"
         : null;
   const thoughts = state.thoughtItems.filter((x) => x._kind !== "deception" && x.agent_id === d.agent_id).slice(-60);
   const posts = state.squarePosts.filter((x) => x.author === d.agent_id).slice(-60);
@@ -839,8 +849,14 @@ function renderDeskDetailModal(detail) {
   const wrVal = detail.win_rate_pct !== null && detail.win_rate_pct !== undefined
     ? `${Number(detail.win_rate_pct).toFixed(1)}%`
     : "—";
+  const pfText =
+    detail.profit_factor === "inf"
+      ? " · PF ∞"
+      : detail.profit_factor !== null && detail.profit_factor !== undefined
+        ? ` · PF ${Number(detail.profit_factor).toFixed(2)}`
+        : "";
   const wrSub = detail.closed_trades > 0
-    ? `${detail.winning_trades || 0}W / ${detail.losing_trades || 0}L${detail.profit_factor ? ` · PF ${Number(detail.profit_factor).toFixed(2)}` : ""}`
+    ? `${detail.winning_trades || 0}W / ${detail.losing_trades || 0}L${pfText}`
     : (getLang() === "zh" ? "暂无平仓结算" : "No closed trades");
   const posQty = Number(detail.position_qty || 0);
   const posCls = posQty > 0 ? "up" : posQty < 0 ? "down" : "";
@@ -930,7 +946,7 @@ function renderDeskDetailModal(detail) {
       thBox.innerHTML = `<div class="feed-empty-note">${escHtml(t("feedEmptyFiltered"))}</div>`;
     } else {
       const frag = document.createDocumentFragment();
-      for (const item of [...thoughts].reverse()) frag.appendChild(buildThoughtCard(item));
+      for (const item of [...thoughts].reverse()) frag.appendChild(buildThoughtCard(item, { interactiveAuthor: false }));
       thBox.appendChild(frag);
     }
   }
@@ -944,7 +960,7 @@ function renderDeskDetailModal(detail) {
       poBox.innerHTML = `<div class="feed-empty-note">${escHtml(t("feedEmptyFiltered"))}</div>`;
     } else {
       const frag = document.createDocumentFragment();
-      for (const item of [...posts].reverse()) frag.appendChild(buildSquareCard(item));
+      for (const item of [...posts].reverse()) frag.appendChild(buildSquareCard(item, { interactiveAuthor: false }));
       poBox.appendChild(frag);
     }
   }
@@ -1173,6 +1189,7 @@ function ingestEvent(type, data, isFastForward = false) {
         d.equity_usd = row.equity_usd;
         d.pnl_pct = row.pnl_pct;
         d.position_qty = row.position_qty;
+        d._localPos = Number(row.position_qty || 0);
         d.eliminated = row.status === "ELIMINATED";
         if (typeof row.volume_usd === "number") d.volume_usd = row.volume_usd;
         if (typeof row.volume_contracts === "number") d.volume_contracts = row.volume_contracts;
@@ -1435,15 +1452,21 @@ function ingestEvent(type, data, isFastForward = false) {
       d.pnl_pct = ((d.equity_usd - d.initial) / d.initial) * 100;
       d.position_qty = Number(data.position_qty || 0);
       d.eliminated = Boolean(data.is_eliminated);
-      if (typeof data.avg_entry_price === "number") d.avg_entry_price = data.avg_entry_price;
+      if (typeof data.avg_entry_price === "number") {
+        d.avg_entry_price = data.avg_entry_price;
+        if (!d.fills && Math.abs(d.position_qty) > 1e-9) {
+          d._localPos = d.position_qty;
+          d._localAvgEntry = data.avg_entry_price;
+        }
+      }
       if (typeof data.liq_price === "number") d.liq_price = data.liq_price;
       if (typeof data.realized_fee_usd === "number") d.realized_fee_usd = data.realized_fee_usd;
-      if (typeof data.volume_usd === "number") d.volume_usd = Math.max(d.volume_usd || 0, data.volume_usd);
-      if (typeof data.volume_contracts === "number") d.volume_contracts = Math.max(d.volume_contracts || 0, data.volume_contracts);
-      if (typeof data.fills === "number") d.fills = Math.max(d.fills || 0, data.fills);
+      if (typeof data.volume_usd === "number") d.volume_usd = data.volume_usd;
+      if (typeof data.volume_contracts === "number") d.volume_contracts = data.volume_contracts;
+      if (typeof data.fills === "number") d.fills = data.fills;
       if (data.win_rate_pct !== undefined) d.win_rate_pct = data.win_rate_pct;
-      if (typeof data.closed_trades === "number") d.closed_trades = Math.max(d.closed_trades || 0, data.closed_trades);
-      if (typeof data.max_drawdown_pct === "number") d.max_drawdown_pct = Math.max(d.max_drawdown_pct || 0, data.max_drawdown_pct);
+      if (typeof data.closed_trades === "number") d.closed_trades = data.closed_trades;
+      if (typeof data.max_drawdown_pct === "number") d.max_drawdown_pct = data.max_drawdown_pct;
       recordLocalEquitySample(d, data.sim_ts_ns);
       if (!isFastForward) {
         renderLeaderboard();
@@ -1543,7 +1566,9 @@ function ingestEvent(type, data, isFastForward = false) {
     if (state.thoughtItems.length > 300) state.thoughtItems = state.thoughtItems.slice(-300);
     const desk = data.account_id ? state.desks.get(data.account_id) : null;
     if (desk) {
-      desk.wakeups = Math.max(desk.wakeups || 0, (desk.wakeups || 0) + 1);
+      if (!isFastForward || state.mode === "replay") {
+        desk.wakeups = (desk.wakeups || 0) + 1;
+      }
       if (data.model && desk.last_runtime_model !== data.model) {
         desk.last_runtime_model = String(data.model);
         syncFeedFilterOptions();
@@ -1554,7 +1579,9 @@ function ingestEvent(type, data, isFastForward = false) {
       if (state.thoughtFilter === "ALL") {
         $("thoughtCount").textContent = String(state.thoughtCount);
       } else {
-        const matchCnt = state.thoughtItems.filter((x) => matchesBotFilter(state.thoughtFilter, x.agent_id)).length;
+        const matchCnt = state.thoughtItems.filter(
+          (x) => x._kind !== "deception" && matchesBotFilter(state.thoughtFilter, x.agent_id)
+        ).length;
         $("thoughtCount").textContent = `${matchCnt}/${state.thoughtCount}`;
       }
       if (matchesBotFilter(state.thoughtFilter, data.agent_id)) {

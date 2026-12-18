@@ -460,6 +460,11 @@ class SwarmScheduler:
                 st = self.agents[aid]
                 if ev.is_eliminated:
                     st.eliminated = True
+                    st._sim_pos_qty = 0.0
+                    st._sim_avg_entry = 0.0
+                elif ev.position_qty == 0 and abs(st._sim_pos_qty) > 1e-6:
+                    st._sim_pos_qty = 0.0
+                    st._sim_avg_entry = 0.0
                 self._record_account_equity_sample(st, ev)
 
         elif msg_type == MsgType.ShockBroadcast:
@@ -659,10 +664,10 @@ class SwarmScheduler:
             if st.closed_trades > 0
             else None
         )
-        profit_factor = (
+        profit_factor: Optional[float] | str = (
             round(st.gross_profit_usd / st.gross_loss_usd, 2)
             if st.gross_loss_usd > 1e-6
-            else (99.99 if st.gross_profit_usd > 1e-6 else None)
+            else ("inf" if st.gross_profit_usd > 1e-6 else None)
         )
         cost_summary = self.router.cost.summary()
         llm_cost_usd = float((cost_summary.get("cost_by_agent_usd") or {}).get(p.agent_id, 0.0))
