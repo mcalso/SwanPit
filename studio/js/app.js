@@ -211,6 +211,56 @@ function resetVisualState({ keepCustomDesks = false } = {}) {
   refreshDynamicI18n();
 }
 
+let _toastTimerId = null;
+function showStudioToast(message, kind = "warn") {
+  const el = $("studioToast");
+  if (!el || !message) return;
+  el.textContent = message;
+  el.classList.remove("hidden", "warn", "err");
+  el.classList.add(kind || "warn");
+  if (_toastTimerId !== null) clearTimeout(_toastTimerId);
+  _toastTimerId = setTimeout(() => {
+    _toastTimerId = null;
+    el.classList.add("hidden");
+  }, 3600);
+}
+
+function syncPauseUI() {
+  const showPaused = isLiveSessionMode() && Boolean(state.paused);
+  const pauseBtn = $("btnClockPause");
+  if (pauseBtn) {
+    pauseBtn.textContent = t(state.paused ? "btnResume" : "btnPause");
+    pauseBtn.classList.toggle("btn-resume-active", showPaused);
+  }
+  const pill = $("pausedPill");
+  if (pill) {
+    pill.textContent = t("pillPaused");
+    pill.title = t("pillPausedTip");
+    pill.classList.toggle("hidden", !showPaused);
+  }
+  const lockedTip = showPaused ? t("pausedActionTip") : "";
+  const lockedEls = [
+    $("btnWhaleDump"),
+    $("btnWhaleNuke"),
+    $("btnWhalePump"),
+    $("btnHistWhaleDump"),
+    $("btnHistWhalePump"),
+    $("btnInjectShock"),
+    $("shockInput"),
+    ...document.querySelectorAll("[data-arc], [data-shock], [data-arc-next]"),
+  ];
+  for (const el of lockedEls) {
+    if (!el) continue;
+    el.disabled = showPaused;
+    if (showPaused) {
+      if (el.dataset.origTitle === undefined) el.dataset.origTitle = el.title || "";
+      el.title = lockedTip;
+    } else if (el.dataset.origTitle !== undefined) {
+      el.title = el.dataset.i18nTitle ? t(el.dataset.i18nTitle) : el.dataset.origTitle;
+    }
+  }
+}
+
 function renderEventArcs(arcs) {
   const listEl = $("eventArcList");
   const items = Array.isArray(arcs) ? arcs : [];
@@ -247,6 +297,12 @@ function renderEventArcs(arcs) {
       </div>`;
     })
     .join("");
+  if (isLiveSessionMode() && state.paused) {
+    listEl.querySelectorAll("[data-arc-next]").forEach((btn) => {
+      btn.disabled = true;
+      btn.title = t("pausedActionTip");
+    });
+  }
 }
 
 function refreshDynamicI18n() {
@@ -263,7 +319,7 @@ function refreshDynamicI18n() {
   } else {
     $("clockModePill").textContent = t(state.clockMode === "ELASTIC_BARRIER" ? "clockBarrier" : "clockRealtime");
   }
-  $("btnClockPause").textContent = t(state.paused ? "btnResume" : "btnPause");
+  syncPauseUI();
   $("btnClockModeToggle").textContent = t(state.clockMode === "ELASTIC_BARRIER" ? "btnRealtime" : "btnBarrier");
   $("btnReplayPlay").textContent = t(state.replayPlaying ? "btnPause" : "btnPlay");
   $("bookSpreadMid").textContent = `${t("spreadLabel")} ${state.lastSpreadBps.toFixed(2)} bps`;
@@ -473,7 +529,7 @@ function ingestEvent(type, data, isFastForward = false) {
     }
     if (typeof data.is_paused === "boolean") {
       state.paused = data.is_paused;
-      $("btnClockPause").textContent = t(state.paused ? "btnResume" : "btnPause");
+      syncPauseUI();
     }
     if (data.sim_base_ns > 0) state.simBaseNs = data.sim_base_ns;
     if (data.latest_sim_ts_ns > 0) {
@@ -572,7 +628,7 @@ function ingestEvent(type, data, isFastForward = false) {
       }
       if (data.historical_state.active && typeof data.historical_state.paused === "boolean") {
         state.paused = data.historical_state.paused;
-        $("btnClockPause").textContent = t(state.paused ? "btnResume" : "btnPause");
+        syncPauseUI();
       }
       renderHistoricalState(state.historicalState);
     }
@@ -591,12 +647,33 @@ function ingestEvent(type, data, isFastForward = false) {
   if (type === "cmd_ack") {
     if (data.cmd === "clock_control" && typeof data.is_paused === "boolean") {
       state.paused = data.is_paused;
-      $("btnClockPause").textContent = t(state.paused ? "btnResume" : "btnPause");
+      syncPauseUI();
       if (state.historicalState?.active) {
         state.historicalState.paused = state.paused;
         renderHistoricalState(state.historicalState);
       }
     }
+    return;
+  }
+
+  if (type === "clock_state") {
+    if (typeof data.is_paused === "boolean") {
+      state.paused = data.is_paused;
+      syncPauseUI();
+    }
+    if (data.clock_mode) {
+      const cm = String(data.clock_mode).toUpperCase();
+      state.clockMode = cm.includes("BARRIER") ? "ELASTIC_BARRIER" : "REALTIME";
+      $("clockModePill").textContent = t(state.clockMode === "ELASTIC_BARRIER" ? "clockBarrier" : "clockRealtime");
+      $("btnClockModeToggle").textContent = t(state.clockMode === "ELASTIC_BARRIER" ? "btnRealtime" : "btnBarrier");
+    }
+    return;
+  }
+
+  if (type === "cmd_error") {
+    const msg = data.code === "PAUSED" ? t("msgPausedBlocked") : String(data.error || "Command rejected");
+    showStudioToast(`⚠ ${msg}`, data.code === "PAUSED" ? "warn" : "err");
+    pushWireLog("wire-card", "SYSTEM GUARD", state.lastSimTsNs, msg);
     return;
   }
 
@@ -799,7 +876,7 @@ function ingestEvent(type, data, isFastForward = false) {
       state.historicalState = data.historical_state;
       if (typeof data.historical_state.paused === "boolean") {
         state.paused = data.historical_state.paused;
-        $("btnClockPause").textContent = t(state.paused ? "btnResume" : "btnPause");
+        syncPauseUI();
       }
       renderHistoricalState(state.historicalState);
     }
@@ -807,10 +884,11 @@ function ingestEvent(type, data, isFastForward = false) {
   }
 
   if (type === "historical_state") {
+    const wasActive = Boolean(state.historicalState?.active);
     state.historicalState = data;
-    if (data && data.active && typeof data.paused === "boolean") {
+    if (data && (data.active || wasActive) && typeof data.paused === "boolean") {
       state.paused = data.paused;
-      $("btnClockPause").textContent = t(state.paused ? "btnResume" : "btnPause");
+      syncPauseUI();
     }
     renderHistoricalState(data);
     return;
@@ -1175,6 +1253,7 @@ function switchMode(newMode) {
     $("connPill").textContent = t("connReplay");
     $("connPill").className = "pill pill-neutral";
     $("clockModePill").textContent = t("clockDeterministic");
+    syncPauseUI();
     resetVisualState();
     populateReplaySelector(true);
     return;
@@ -1194,6 +1273,7 @@ function switchMode(newMode) {
     resetVisualState();
     connectLiveWS();
   }
+  syncPauseUI();
 }
 
 // ---------------- Visual 2-Level API Key & AI Squad Studio Modal ----------------
@@ -1869,9 +1949,20 @@ function bindEvents() {
   // Clock Controls
   $("btnClockPause").onclick = () => {
     state.paused = !state.paused;
-    $("btnClockPause").textContent = t(state.paused ? "btnResume" : "btnPause");
+    syncPauseUI();
     sendGodCmd({ cmd: "clock_control", action: state.paused ? "pause" : "resume" });
   };
+  if ($("pausedPill")) {
+    $("pausedPill").onclick = () => {
+      if (state.mode === "historical" && state.historicalState?.active) {
+        sendGodCmd({ cmd: "historical_control", action: "resume" });
+        return;
+      }
+      state.paused = false;
+      syncPauseUI();
+      sendGodCmd({ cmd: "clock_control", action: "resume" });
+    };
+  }
 
   $("btnClockModeToggle").onclick = () => {
     const next = state.clockMode === "REALTIME" ? "barrier" : "realtime";

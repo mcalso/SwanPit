@@ -118,21 +118,25 @@ int main(int argc, char** argv) {
 
   MMConfig mm1_cfg{};
   mm1_cfg.account_id = 10;
-  mm1_cfg.base_spread_bps_x100 = 200;    // 2.0 bps tight institutional primary MM
-  mm1_cfg.level_step_bps_x100 = 180;     // 1.8 bps ladder step
+  mm1_cfg.base_spread_bps_x100 = 480;         // 4.8 bps institutional primary MM (covers adverse selection + rebate)
+  mm1_cfg.inventory_skew_gamma_ppm = 250'000; // gamma = 0.25 active A-S inventory skew
+  mm1_cfg.level_step_bps_x100 = 200;          // 2.0 bps ladder step
   mm1_cfg.num_levels = 8;
-  mm1_cfg.base_level_qty = 35'000;       // 35 lots (~$350k) at touch, ~476 lots (~$4.76M) per side
-  mm1_cfg.max_inventory_qty = 2'500'000; // 2,500 lots soft inventory cap
+  mm1_cfg.base_level_qty = 35'000;            // 35 lots (~$350k) at touch, ~476 lots (~$4.76M) per side
+  mm1_cfg.max_inventory_qty = 400'000;        // 400 lots (~$4M) soft inventory cap (hard cap 1,200 lots)
+  mm1_cfg.enable_emergency_rebalance = true;  // gentle healthy-book trim only if |pos| > 2x soft_cap
 
   MMConfig mm2_cfg{};
   mm2_cfg.account_id = 11;
-  mm2_cfg.base_spread_bps_x100 = 500;    // 5.0 bps secondary deeper passive liquidity cushion
+  mm2_cfg.base_spread_bps_x100 = 800;         // 8.0 bps secondary deeper passive liquidity cushion
+  mm2_cfg.inventory_skew_gamma_ppm = 220'000; // gamma = 0.22
   mm2_cfg.level_step_bps_x100 = 300;
   mm2_cfg.num_levels = 6;
-  mm2_cfg.base_level_qty = 32'000;       // ~288 lots (~$2.88M) deeper passive cushion -> ~$7.5M/side total
-  mm2_cfg.max_inventory_qty = 2'000'000; // 2,000 lots soft inventory cap
+  mm2_cfg.base_level_qty = 32'000;            // ~288 lots (~$2.88M) deeper passive cushion -> ~$7.5M/side total
+  mm2_cfg.max_inventory_qty = 350'000;        // 350 lots soft inventory cap (hard cap 1,050 lots)
   mm2_cfg.toxicity_threshold_ppm = 650'000;
-  mm2_cfg.allow_auto_bid_pull = false;   // Widens defensively during shocks rather than leaving 0-bid vacuum
+  mm2_cfg.allow_auto_bid_pull = false;        // Widens defensively during shocks rather than leaving 0-bid vacuum
+  mm2_cfg.enable_emergency_rebalance = false; // Pure passive cushion (never ping-pongs taker fees with MM1)
 
   MarketMakerBot mm1(mm1_cfg);
   MarketMakerBot mm2(mm2_cfg);

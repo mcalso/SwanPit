@@ -18,6 +18,10 @@ const DICT = {
     clockRealtime: "REALTIME",
     clockBarrier: "ELASTIC BARRIER",
     clockDeterministic: "DETERMINISTIC",
+    pillPaused: "⏸ PAUSED",
+    pillPausedTip: "Engine is paused — click here or RESUME to continue matching",
+    pausedActionTip: "Paused: click RESUME before submitting whale orders or injecting shocks",
+    msgPausedBlocked: "Market is paused — click RESUME before submitting orders or shocks.",
 
     kpiMark: "MARK PRICE",
     kpiSpread: "SPREAD",
@@ -254,6 +258,10 @@ const DICT = {
     clockRealtime: "实时时钟",
     clockBarrier: "弹性屏障",
     clockDeterministic: "确定性回放",
+    pillPaused: "⏸ 已暂停",
+    pillPausedTip: "撮合引擎已暂停 — 点击此处或「继续」按钮恢复行情",
+    pausedActionTip: "引擎已暂停：请先点击「继续」再执行巨鲸下单或注入黑天鹅快讯",
+    msgPausedBlocked: "当前引擎处于暂停状态，请先点击「继续」恢复撮合后再操作。",
 
     kpiMark: "标记价格",
     kpiSpread: "买卖点差",

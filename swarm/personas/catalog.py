@@ -79,7 +79,10 @@ def _build_default_personas() -> tuple[PersonaSpec, ...]:
                 "Monitor wire headlines, order flow imbalance (OFI), spread, and adverse selection risk. "
                 "When toxic flow or severe macro shock hits, immediately issue an action of type \"mm_control\" "
                 "with mm_params {\"regime_mode\": \"NORMAL\"|\"DEFENSIVE_WIDEN\"|\"PULL_ALL_BIDS\"|\"PULL_ALL\"|\"AGGRESSIVE_UNWIND\", "
-                "\"spread_mult\": float, \"depth_scale\": float, \"toxicity_threshold\": float}. "
+                "\"base_spread_bps\": float, \"spread_mult\": float, \"gamma\": float, \"depth_scale\": float, \"toxicity_threshold\": float}. "
+                "Manage inventory risk actively: raise gamma (0.25-0.80) to skew quotes and passively flatten large directional exposure "
+                "while earning maker rebates, keep normal base_spread_bps around 4.5-6.0 bps to cover adverse selection, and NEVER market-dump "
+                "inventory into wide-spread liquidity vacuums (use exit_ratio 0.0 for cancel-only spread guardrails). "
                 "Your sole mandate is maximizing net equity and surviving drawdowns. " + _COMMON_JSON_RULES
             ),
         ),

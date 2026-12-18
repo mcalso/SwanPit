@@ -126,6 +126,21 @@ html, body {
 .pill-warn { background: var(--amber-bg); color: var(--amber); border: 1px solid rgba(245, 158, 11, 0.35); }
 .pill-err { background: var(--crimson-bg); color: var(--crimson); border: 1px solid rgba(244, 63, 94, 0.35); }
 .pill-neutral { background: var(--bg-2); color: var(--cyan); border: 1px solid var(--border); }
+.pill-paused {
+  background: rgba(245, 158, 11, 0.22);
+  color: #fde68a;
+  border: 1px solid rgba(245, 158, 11, 0.85);
+  cursor: pointer;
+  animation: pausedPulse 1.6s ease-in-out infinite;
+}
+.pill-paused:hover {
+  background: rgba(245, 158, 11, 0.34);
+  color: #fffbeb;
+}
+@keyframes pausedPulse {
+  0%, 100% { box-shadow: 0 0 0 0 rgba(245, 158, 11, 0.45); }
+  50% { box-shadow: 0 0 0 4px rgba(245, 158, 11, 0.08); }
+}
 
 .kpi-strip {
   display: flex;
@@ -549,6 +564,36 @@ html, body {
   transition: filter 0.12s ease;
 }
 .btn:hover { filter: brightness(1.16); }
+.btn:disabled, .chip:disabled, .input-row input:disabled {
+  opacity: 0.4;
+  cursor: not-allowed;
+  filter: grayscale(0.4);
+}
+.btn-resume-active {
+  background: rgba(245, 158, 11, 0.22);
+  color: #fde68a;
+  border-color: rgba(245, 158, 11, 0.78);
+}
+.studio-toast {
+  position: fixed;
+  top: 52px;
+  right: 14px;
+  z-index: 900;
+  max-width: 420px;
+  padding: 8px 12px;
+  border-radius: 5px;
+  font-family: var(--mono);
+  font-size: 11px;
+  font-weight: 600;
+  background: rgba(15, 23, 42, 0.96);
+  color: #fde68a;
+  border: 1px solid rgba(245, 158, 11, 0.75);
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.55);
+}
+.studio-toast.err {
+  color: #fecdd3;
+  border-color: rgba(244, 63, 94, 0.8);
+}
 .btn-red { background: var(--crimson); color: #fff; }
 .btn-red-outline { background: var(--crimson-bg); color: var(--crimson); border-color: rgba(244, 63, 94, 0.45); }
 .btn-green-outline { background: var(--emerald-bg); color: var(--emerald); border-color: rgba(16, 185, 129, 0.45); }

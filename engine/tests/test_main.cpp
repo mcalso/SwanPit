@@ -1540,6 +1540,176 @@ void T24_MeanReversionForkAnchorAndOneSidedArb() {
   CHECK(!fake_buy);
 }
 
+// ----------------------------------------------------------------------------
+// T25: Upgraded MM Avellaneda-Stoikov Skew, Vol Spread, Trim & Cancel-Only Guardrail
+// ----------------------------------------------------------------------------
+void T25_MarketMakerUpgradeAndCancelOnlyGuardrail() {
+  MMConfig cfg{};
+  cfg.account_id = 10;
+  cfg.base_spread_bps_x100 = 480;         // 4.8 bps
+  cfg.inventory_skew_gamma_ppm = 250'000; // gamma = 0.25
+  cfg.level_step_bps_x100 = 200;
+  cfg.num_levels = 8;
+  cfg.base_level_qty = 35'000;
+  cfg.max_inventory_qty = 400'000;        // 400 lots soft cap
+  cfg.enable_emergency_rebalance = true;
+  cfg.rebalance_cooldown_ns = 3'000'000'000ULL;
+  MarketMakerBot mm(cfg);
+
+  BookL2Snapshot snap{};
+  snap.sim_ts_ns = 1'000'000'000ULL;
+  snap.last_trade_price = 1'000'000;
+  snap.mark_price = 1'000'000;
+  snap.mid_price = 1'000'000;
+  snap.best_bid = 995'000;
+  snap.best_ask = 1'005'000;
+  snap.spread_bps_x100 = 10'000; // 100 bps wide test book so PostOnly clamp doesn't mask skew
+
+  auto collect_quotes = [&](const BookL2Snapshot& s) {
+    std::vector<NewOrderReq> out;
+    mm.on_book_snapshot(s, [](const BatchCancelReq&) {}, [&](const NewOrderReq& o) { out.push_back(o); });
+    return out;
+  };
+
+  // 1. Flat baseline quotes
+  auto flat_orders = collect_quotes(snap);
+  PriceTick flat_bid = 0, flat_ask = 0;
+  QtyLot flat_bid_qty = 0, flat_ask_qty = 0;
+  for (const auto& o : flat_orders) {
+    if (o.order_type == OrderType::Limit && o.side == Side::Buy && o.price > flat_bid) {
+      flat_bid = o.price;
+      flat_bid_qty = o.qty;
+    }
+    if (o.order_type == OrderType::Limit && o.side == Side::Sell && (flat_ask == 0 || o.price < flat_ask)) {
+      flat_ask = o.price;
+      flat_ask_qty = o.qty;
+    }
+  }
+  CHECK(flat_bid > 0 && flat_ask > flat_bid);
+
+  // 2. Heavy short (-400 lots = -soft_cap): reservation price MUST skew UP > 4 bps,
+  //    ask size MUST shrink, and bid size MUST increase to passively attract offsetting sells!
+  mm.set_position_qty(-400'000);
+  snap.sim_ts_ns = 2'000'000'000ULL;
+  auto short_orders = collect_quotes(snap);
+  PriceTick short_bid = 0, short_ask = 0;
+  QtyLot short_bid_qty = 0, short_ask_qty = 0;
+  for (const auto& o : short_orders) {
+    if (o.order_type == OrderType::Limit && o.side == Side::Buy && o.price > short_bid) {
+      short_bid = o.price;
+      short_bid_qty = o.qty;
+    }
+    if (o.order_type == OrderType::Limit && o.side == Side::Sell && (short_ask == 0 || o.price < short_ask)) {
+      short_ask = o.price;
+      short_ask_qty = o.qty;
+    }
+  }
+  CHECK(short_bid >= flat_bid + 400); // Shifted up >= 4.0 bps (old bug capped at 0.85 bps!)
+  CHECK(short_ask > flat_ask + 1'000);
+  CHECK(short_ask_qty < flat_ask_qty);
+  CHECK(short_bid_qty > flat_bid_qty);
+  CHECK(mm.sla().passed());
+
+  // 3. Volatility-adaptive spread: choppy 15 bps returns widen spread smoothly in Normal regime
+  mm.set_position_qty(0);
+  for (int i = 0; i < 20; ++i) {
+    TradeEvent te{};
+    te.price = (i % 2 == 0) ? 1'000'000 : 1'001'500; // 15 bps bounce
+    mm.on_trade(te);
+  }
+  snap.sim_ts_ns = 3'000'000'000ULL;
+  auto vol_orders = collect_quotes(snap);
+  PriceTick vol_bid = 0, vol_ask = 0;
+  for (const auto& o : vol_orders) {
+    if (o.order_type == OrderType::Limit && o.side == Side::Buy && o.price > vol_bid) vol_bid = o.price;
+    if (o.order_type == OrderType::Limit && o.side == Side::Sell && (vol_ask == 0 || o.price < vol_ask)) vol_ask = o.price;
+  }
+  CHECK((vol_ask - vol_bid) > (flat_ask - flat_bid));
+
+  // 4. Emergency rebalance NEVER dumps into wide vacuum (50 bps), DOES gently trim into tight book (8 bps)
+  mm.set_position_qty(-900'000); // > 2 * soft_cap
+  snap.sim_ts_ns = 4'000'000'000ULL;
+  snap.best_bid = 997'500;
+  snap.best_ask = 1'002'500;
+  snap.spread_bps_x100 = 5'000; // 50 bps wide -> MUST NOT emit market trim!
+  snap.ask_levels_count = 1;
+  snap.asks[0] = PriceLevelSnapshot{1'002'500, 200'000};
+  auto vac_orders = collect_quotes(snap);
+  bool saw_trim_in_vacuum = false;
+  for (const auto& o : vac_orders) {
+    if (o.order_type == OrderType::Market) saw_trim_in_vacuum = true;
+  }
+  CHECK(!saw_trim_in_vacuum);
+
+  snap.sim_ts_ns = 5'000'000'000ULL;
+  snap.best_bid = 999'600;
+  snap.best_ask = 1'000'400;
+  snap.spread_bps_x100 = 800; // 8 bps healthy tight book -> gentle ReduceOnly buy trim!
+  auto healthy_orders = collect_quotes(snap);
+  int trim_cnt = 0;
+  QtyLot trim_qty = 0;
+  for (const auto& o : healthy_orders) {
+    if (o.order_type == OrderType::Market) {
+      ++trim_cnt;
+      trim_qty = o.qty;
+      CHECK(o.side == Side::Buy);
+      CHECK((o.flags & static_cast<uint8_t>(OrderFlags::ReduceOnly)) != 0);
+    }
+  }
+  CHECK(trim_cnt == 1);
+  CHECK(trim_qty > 0 && trim_qty <= 50'000); // Capped <= 25% of opp depth (200k / 4)
+
+  // Cooldown prevents re-firing 500ms later
+  snap.sim_ts_ns = 5'500'000'000ULL;
+  auto cd_orders = collect_quotes(snap);
+  for (const auto& o : cd_orders) {
+    CHECK(o.order_type != OrderType::Market);
+  }
+
+  // 5. Cancel-only guardrail (exit_ratio_ppm == 0) cancels resting orders with ZERO market liquidation
+  Sequencer seq(ExchangeConfig::for_profile(EngineProfile::Theatre));
+  std::vector<GuardrailTriggeredEvent> gr_evs;
+  seq.set_event_sink(
+      [](void* ctx, const EgressEvent& ev) noexcept {
+        if (ev.msg_type == MsgType::GuardrailTriggeredEvent) {
+          GuardrailTriggeredEvent g{};
+          std::memcpy(&g, ev.payload, sizeof(g));
+          static_cast<std::vector<GuardrailTriggeredEvent>*>(ctx)->push_back(g);
+        }
+      },
+      &gr_evs);
+
+  exec_pod(seq, MsgType::RegisterAccountReq, make_acct(10, 30'000'000, 5));
+  exec_pod(seq, MsgType::RegisterAccountReq, make_acct(20, 10'000'000, 5));
+  // Open +20 lot long on acct 10 + rest a passive bid below the upcoming crash price
+  exec_pod(seq, MsgType::NewOrderReq, make_limit(20, Side::Sell, 1'000'000, 20'000));
+  exec_pod(seq, MsgType::NewOrderReq, make_market(10, Side::Buy, 20'000));
+  exec_pod(seq, MsgType::NewOrderReq, make_limit(10, Side::Buy, 970'000, 10'000));
+  CHECK(seq.risk().account(10).position_qty == 20'000);
+
+  SetGuardrailReq gr{};
+  gr.account_id = 10;
+  gr.enabled = 1;
+  gr.cancel_open_on_trip = 1;
+  gr.stop_loss_tick = 990'000;
+  gr.exit_ratio_ppm = 0; // Cancel-only!
+  exec_pod(seq, MsgType::SetGuardrailReq, gr);
+
+  // Push mark below 990,000 via another pair trade
+  exec_pod(seq, MsgType::RegisterAccountReq, make_acct(21, 10'000'000, 5));
+  exec_pod(seq, MsgType::NewOrderReq, make_limit(21, Side::Buy, 980'000, 10'000));
+  exec_pod(seq, MsgType::NewOrderReq, make_market(20, Side::Sell, 10'000));
+  for (int i = 0; i < 6; ++i) {
+    exec_pod(seq, MsgType::NewOrderReq, make_limit(21, Side::Buy, 980'000, 1'000));
+    exec_pod(seq, MsgType::NewOrderReq, make_market(20, Side::Sell, 1'000));
+  }
+  CHECK(!gr_evs.empty());
+  CHECK(gr_evs[0].account_id == 10);
+  CHECK(gr_evs[0].exec_qty == 0);          // ZERO market exit!
+  CHECK(gr_evs[0].canceled_orders >= 1);   // Resting quote canceled!
+  CHECK(seq.risk().account(10).position_qty == 20'000);
+}
+
 } // namespace
 
 int main() {
@@ -1568,6 +1738,7 @@ int main() {
   RUN_TEST(T22_MarketMakerSchemeBVolScalingAndFractionalUnwind);
   RUN_TEST(T23_HawkesSelfExcitationUnderHeavyFlow);
   RUN_TEST(T24_MeanReversionForkAnchorAndOneSidedArb);
+  RUN_TEST(T25_MarketMakerUpgradeAndCancelOnlyGuardrail);
 
   std::cout << "=== Summary: " << (g_tests_run - g_tests_failed) << "/" << g_tests_run
             << " passed ===\n";

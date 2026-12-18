@@ -325,12 +325,15 @@ class DemoCognitiveEngine:
 
         # 1. MM-Chief: Controls C++ MarketMakerBot regime via UpdateMMParamsReq
         if aid == "MM-Chief":
+            mark_usd = max(0.01, mark_tick / 100.0)
+            pos_notional_usd = abs(pos) * mark_usd
+
             if wire_bias <= -0.6 or (ofi <= -0.85 and evap >= 40.0) or liqs >= 2:
                 mode = "PULL_ALL_BIDS" if (wire_bias <= -0.8 or (ofi <= -0.88 and evap >= 50.0)) else "DEFENSIVE_WIDEN"
-                return {
+                res: dict[str, Any] = {
                     "thought": (
                         f"Severe negative shock/toxicity detected (wire={wire_bias:+.2f}, OFI={ofi:+.2f}, "
-                        f"evap={evap:.1f}%). Switching C++ quoting muscle to {mode} to cut adverse selection."
+                        f"evap={evap:.1f}%, pos={pos:+.1f}). Switching C++ quoting muscle to {mode} to cut adverse selection."
                     ),
                     "social_post": "盘口逆向选择显著升温，流动性提供方正在收紧风险敞口。",
                     "sentiment": -0.75,
@@ -341,16 +344,72 @@ class DemoCognitiveEngine:
                         "price_offset_bps": 0,
                         "mm_params": {
                             "regime_mode": mode,
-                            "base_spread_bps": 10.0,
-                            "spread_mult": 2.4,
-                            "gamma": 0.30,
+                            "base_spread_bps": 11.0,
+                            "spread_mult": 2.2,
+                            "gamma": 0.45,
                             "depth_scale": 0.35,
                             "toxicity_threshold": 0.55,
                         },
                     },
-                    "guardrail": {"pull_if_spread_bps_gt": 180, "exit_ratio": 0.5},
                 }
-            # Explicit crisis resolution / withdrawals resumed -> restore FULL tight two-sided depth!
+                # Only arm cancel-only SpreadWiden guardrail during two-sided DEFENSIVE_WIDEN
+                # (never during intentional one-sided PULL_ALL_BIDS, and NEVER market-dump into a vacuum!)
+                if mode == "DEFENSIVE_WIDEN":
+                    res["guardrail"] = {"pull_if_spread_bps_gt": 250, "exit_ratio": 0.0}
+                return res
+
+            # Extreme runaway inventory while book liquidity is healthy -> controlled partial unwind
+            if pos_notional_usd >= 12_000_000.0 and spread_bps <= 20.0 and abs(ofi) < 0.65:
+                return {
+                    "thought": (
+                        f"Inventory exposure extreme (pos={pos:+.1f}, notional=${pos_notional_usd / 1e6:.1f}M) "
+                        f"while spread is tight ({spread_bps:.1f}bps). Executing controlled healthy-book AGGRESSIVE_UNWIND."
+                    ),
+                    "social_post": "",
+                    "sentiment": 0.0,
+                    "action": {
+                        "type": "mm_control",
+                        "side": "buy" if pos < 0 else "sell",
+                        "size_pct": 0.0,
+                        "price_offset_bps": 0,
+                        "mm_params": {
+                            "regime_mode": "AGGRESSIVE_UNWIND",
+                            "base_spread_bps": 6.5,
+                            "spread_mult": 1.2,
+                            "gamma": 0.80,
+                            "depth_scale": 0.70,
+                            "toxicity_threshold": 0.60,
+                        },
+                    },
+                }
+
+            # Elevated one-sided inventory -> crank Avellaneda-Stoikov gamma to passively skew & flatten with rebates!
+            if pos_notional_usd >= 4_500_000.0 and wire_bias < 0.6:
+                hi_gamma = 0.65 if pos_notional_usd >= 8_000_000.0 else 0.50
+                return {
+                    "thought": (
+                        f"Elevated directional inventory (pos={pos:+.1f}, notional=${pos_notional_usd / 1e6:.1f}M); "
+                        f"raising Avellaneda-Stoikov skew gamma={hi_gamma:.2f} to passively attract offsetting flow and earn maker rebates."
+                    ),
+                    "social_post": "",
+                    "sentiment": 0.0,
+                    "action": {
+                        "type": "mm_control",
+                        "side": "buy" if pos < 0 else "sell",
+                        "size_pct": 0.0,
+                        "price_offset_bps": 0,
+                        "mm_params": {
+                            "regime_mode": "NORMAL",
+                            "base_spread_bps": 6.0,
+                            "spread_mult": 1.0,
+                            "gamma": hi_gamma,
+                            "depth_scale": 0.90,
+                            "toxicity_threshold": 0.62,
+                        },
+                    },
+                }
+
+            # Explicit crisis resolution / withdrawals resumed -> restore FULL two-sided depth!
             if wire_bias >= 0.6:
                 return {
                     "thought": (
@@ -366,11 +425,11 @@ class DemoCognitiveEngine:
                         "price_offset_bps": 0,
                         "mm_params": {
                             "regime_mode": "NORMAL",
-                            "base_spread_bps": 2.5,
+                            "base_spread_bps": 5.0,
                             "spread_mult": 1.0,
-                            "gamma": 0.15,
+                            "gamma": 0.25,
                             "depth_scale": 1.0,
-                            "toxicity_threshold": 0.72,
+                            "toxicity_threshold": 0.68,
                         },
                     },
                 }
@@ -390,11 +449,11 @@ class DemoCognitiveEngine:
                         "price_offset_bps": 0,
                         "mm_params": {
                             "regime_mode": "DEFENSIVE_WIDEN",
-                            "base_spread_bps": 5.5,
-                            "spread_mult": 1.6,
-                            "gamma": 0.22,
-                            "depth_scale": 0.72,
-                            "toxicity_threshold": 0.65,
+                            "base_spread_bps": 7.5,
+                            "spread_mult": 1.5,
+                            "gamma": 0.35,
+                            "depth_scale": 0.70,
+                            "toxicity_threshold": 0.60,
                         },
                     },
                 }
@@ -409,11 +468,11 @@ class DemoCognitiveEngine:
                     "price_offset_bps": 0,
                     "mm_params": {
                         "regime_mode": "NORMAL",
-                        "base_spread_bps": 2.2,
+                        "base_spread_bps": 4.8,
                         "spread_mult": 1.0,
-                        "gamma": 0.15,
+                        "gamma": 0.25,
                         "depth_scale": 1.0,
-                        "toxicity_threshold": 0.72,
+                        "toxicity_threshold": 0.65,
                     },
                 },
             }

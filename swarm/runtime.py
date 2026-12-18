@@ -488,6 +488,15 @@ class SwarmRuntime:
         """Processes God Console commands arriving over WebSocket from SwanPit Studio."""
         action = str(cmd.get("cmd", "")).strip().lower()
 
+        if action in ("inject_shock", "start_event_arc", "advance_event_arc", "human_whale_order"):
+            if self.scheduler.is_paused:
+                return {
+                    "type": "cmd_error",
+                    "code": "PAUSED",
+                    "cmd": action,
+                    "error": "Market is paused — click RESUME before submitting whale orders or injecting shocks.",
+                }
+
         if action == "inject_shock":
             headline = str(cmd.get("headline", "")).strip()
             if not headline:
@@ -803,6 +812,14 @@ class SwarmRuntime:
                 )
                 self.scheduler.clock_mode = new_mode
                 await self.client.clock_control(ClockCommand.SetMode, new_mode)
+            if sub in ("pause", "resume", "mode"):
+                await self._broadcast_ui(
+                    "clock_state",
+                    {
+                        "is_paused": self.scheduler.is_paused,
+                        "clock_mode": self.scheduler.clock_mode.name,
+                    },
+                )
             return {
                 "type": "cmd_ack",
                 "cmd": "clock_control",
@@ -849,6 +866,13 @@ class SwarmRuntime:
                     auto_slowmo=bool(cmd.get("auto_slowmo", True)),
                 )
                 await self._broadcast_ui("historical_reset", {"historical_state": st})
+                await self._broadcast_ui(
+                    "clock_state",
+                    {
+                        "is_paused": self.scheduler.is_paused,
+                        "clock_mode": self.scheduler.clock_mode.name,
+                    },
+                )
                 return {"type": "historical_state", "data": st}
             except (ValueError, TypeError) as exc:
                 return {"type": "cmd_error", "error": str(exc)}
@@ -862,6 +886,14 @@ class SwarmRuntime:
                 )
                 if sub_act in ("jump", "restart") and st.get("active"):
                     await self._broadcast_ui("historical_reset", {"historical_state": st})
+                if sub_act in ("pause", "resume", "stop", "jump", "restart"):
+                    await self._broadcast_ui(
+                        "clock_state",
+                        {
+                            "is_paused": self.scheduler.is_paused,
+                            "clock_mode": self.scheduler.clock_mode.name,
+                        },
+                    )
                 return {"type": "historical_state", "data": st}
             except (ValueError, TypeError) as exc:
                 return {"type": "cmd_error", "error": str(exc)}

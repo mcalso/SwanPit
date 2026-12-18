@@ -599,7 +599,7 @@ class AgentBrokerGateway:
                 take_profit_tick=max(0, min(1_000_000_000_000, _require_finite_int(take_profit_tick, "take_profit_tick"))),
                 panic_drop_bps_1s=max(0, min(5000, _require_finite_int(panic_drop_bps_1s, "panic_drop_bps_1s"))),
                 pull_if_spread_bps_gt=max(0, min(5000, _require_finite_int(pull_if_spread_bps_gt, "pull_if_spread_bps_gt"))),
-                exit_ratio_ppm=max(100_000, min(RATE_SCALE, _require_finite_int(exit_ratio_ppm, "exit_ratio_ppm"))),
+                exit_ratio_ppm=max(0, min(RATE_SCALE, _require_finite_int(exit_ratio_ppm, "exit_ratio_ppm"))),
                 cooldown_ms=max(200, min(60_000, _require_finite_int(cooldown_ms, "cooldown_ms"))),
             )
         )
@@ -610,11 +610,11 @@ class AgentBrokerGateway:
         api_key: Optional[str],
         *,
         regime_mode: str = "NORMAL",
-        base_spread_bps_x100: int = 250,
+        base_spread_bps_x100: int = 480,
         spread_mult_ppm: int = RATE_SCALE,
-        inventory_skew_gamma_ppm: int = 150_000,
+        inventory_skew_gamma_ppm: int = 250_000,
         depth_scale_ppm: int = RATE_SCALE,
-        toxicity_threshold_ppm: int = 700_000,
+        toxicity_threshold_ppm: int = 650_000,
     ) -> dict[str, Any]:
         """POST /v1/mm/params — hard RBAC check: strictly MM-authorized accounts only."""
         cred = self.authenticate(api_key)

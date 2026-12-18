@@ -73,6 +73,8 @@ struct MMConfig {
   double vol_widen_threshold_bps = 18.0;    // short-term EWMA return std > 18 bps widens quotes
   double vol_pull_threshold_bps = 60.0;     // extreme shock > 60 bps triggers emergency pull
   bool allow_auto_bid_pull = true;          // false for deeper passive cushion MM2
+  bool enable_emergency_rebalance = false;  // gentle healthy-book ReduceOnly trim only on primary MM1
+  uint64_t rebalance_cooldown_ns = 3'000'000'000ULL; // 3s cooldown between emergency trims
   uint64_t quote_refresh_ns = 100'000'000ULL; // 100 ms normal refresh cadence
 };
 
@@ -95,6 +97,7 @@ public:
 
   void on_clock_reset() noexcept {
     last_quote_ts_ns_ = 0;
+    last_rebalance_ts_ns_ = 0;
     last_price_ = 0;
     ewma_var_bps2_ = 4.0;
     trade_seen_since_snap_ = false;
@@ -275,8 +278,7 @@ public:
     const QtyLot soft_cap = static_cast<QtyLot>(
         std::llround(static_cast<double>(cfg_.max_inventory_qty) * px_notional_mult));
     const QtyLot hard_cap = soft_cap * 3;
-    const bool over_long_soft = (position_qty_ >= soft_cap);
-    const bool over_short_soft = (position_qty_ <= -soft_cap);
+    const QtyLot abs_pos = abs_i64(position_qty_);
     bool quote_bids = (effective != MMRegimeMode::PullAllBids) &&
                       (position_qty_ < hard_cap);
     const bool quote_asks = (position_qty_ > -hard_cap);
@@ -284,7 +286,48 @@ public:
       ++toxicity_pull_count_;
     }
 
-    // 2. Avellaneda-Stoikov spread & bounded inventory skew
+    // Optional gentle healthy-book emergency inventory trim (primary MM1 only, NEVER into wide vacuum!).
+    // Runs after BatchCancel so it never self-trades, and caps clip at 25% of opposing top-3 book depth.
+    if (cfg_.enable_emergency_rebalance &&
+        (effective == MMRegimeMode::Normal || effective == MMRegimeMode::DefensiveWiden) &&
+        abs_pos > soft_cap * 2 &&
+        snap.best_bid > 0 && snap.best_ask > 0 &&
+        snap.spread_bps_x100 > 0 && snap.spread_bps_x100 <= 2'500) {
+      if (last_rebalance_ts_ns_ > snap.sim_ts_ns) {
+        last_rebalance_ts_ns_ = 0;
+      }
+      if (last_rebalance_ts_ns_ == 0 ||
+          snap.sim_ts_ns >= last_rebalance_ts_ns_ + cfg_.rebalance_cooldown_ns) {
+        const Side trim_side = (position_qty_ > 0) ? Side::Sell : Side::Buy;
+        const auto& opp_levels = (trim_side == Side::Sell) ? snap.bids : snap.asks;
+        const uint32_t opp_cnt = std::min<uint32_t>(
+            3U, static_cast<uint32_t>((trim_side == Side::Sell) ? snap.bid_levels_count : snap.ask_levels_count));
+        QtyLot opp_depth = 0;
+        for (uint32_t i = 0; i < opp_cnt; ++i) {
+          opp_depth += opp_levels[i].qty;
+        }
+        if (opp_depth >= kQtyScale * 20) {
+          const QtyLot excess = abs_pos - soft_cap;
+          const QtyLot desired = std::min(excess / 8, std::max<QtyLot>(kQtyScale, soft_cap / 8));
+          const QtyLot clip = std::min({abs_pos, desired, opp_depth / 4});
+          if (clip >= kQtyScale) {
+            NewOrderReq trim{};
+            trim.client_order_id = ++next_coid_;
+            trim.account_id = cfg_.account_id;
+            trim.side = trim_side;
+            trim.order_type = OrderType::Market;
+            trim.tif = TimeInForce::IOC;
+            trim.flags = static_cast<uint8_t>(OrderFlags::ReduceOnly);
+            trim.price = 0;
+            trim.qty = clip;
+            on_new_order(trim);
+            last_rebalance_ts_ns_ = snap.sim_ts_ns;
+          }
+        }
+      }
+    }
+
+    // 2. Volatility-adaptive Avellaneda-Stoikov spread & unconstrained inventory skew
     double spread_mult = static_cast<double>(cfg_.spread_mult_ppm) / kRateScale;
     double depth_scale = static_cast<double>(cfg_.depth_scale_ppm) / kRateScale;
     if (effective == MMRegimeMode::DefensiveWiden) {
@@ -295,8 +338,14 @@ public:
       depth_scale *= 0.4;
     }
 
+    // Smooth realized-volatility surcharge so calm/choppy spread + maker rebate covers adverse selection
+    // while keeping normal-regime quotes comfortably within the 35 bps SLA.
+    const double vol_markup_bps =
+        std::clamp(std::max(0.0, vol_bps - 4.0) * 0.45, 0.0, 14.0);
     const double base_spread_bps = std::clamp(
-        (static_cast<double>(cfg_.base_spread_bps_x100) / 100.0) * spread_mult, 2.0, 300.0);
+        (static_cast<double>(cfg_.base_spread_bps_x100) / 100.0 + vol_markup_bps) * spread_mult,
+        2.0,
+        300.0);
     const double half_spread_bps = std::max(1.0, base_spread_bps * 0.5);
     const double step_bps = std::clamp(
         (static_cast<double>(cfg_.level_step_bps_x100) / 100.0) * std::max(1.0, spread_mult * 0.8),
@@ -307,32 +356,46 @@ public:
     const double q_norm = std::clamp(
         static_cast<double>(position_qty_) /
             std::max<double>(1.0, static_cast<double>(soft_cap)),
-        -1.5,
-        1.5);
-    const double sigma_bps = std::clamp(vol_bps, 2.0, 40.0);
-    const double max_skew_bps = std::min(12.0, half_spread_bps * 0.85);
-    const double raw_skew_bps = gamma * q_norm * (sigma_bps * sigma_bps) * 0.04;
+        -2.5,
+        2.5);
+    const double abs_q = std::abs(q_norm);
+    const double sigma_bps = std::clamp(vol_bps, 3.0, 40.0);
+    // True Avellaneda-Stoikov reservation skew: calm linear inventory drift + gamma * q * sigma^2
+    const double max_skew_bps = std::clamp(half_spread_bps * 2.5 + 8.0, 10.0, 45.0);
+    const double raw_skew_bps = gamma * q_norm * (28.0 + (sigma_bps * sigma_bps) * 0.08);
     const double skew_bps = std::clamp(raw_skew_bps, -max_skew_bps, max_skew_bps);
     const PriceTick reservation_px = std::max<PriceTick>(
         1,
         ref_mid - static_cast<PriceTick>(std::llround(
                       static_cast<double>(ref_mid) * skew_bps / 10'000.0)));
 
-    const double bid_extra_bps = over_long_soft ? 18.0 : 0.0;
-    const double ask_extra_bps = over_short_soft ? 18.0 : 0.0;
-    const double bid_size_scale = over_long_soft ? 0.30 : 1.0;
-    const double ask_size_scale = over_short_soft ? 0.30 : 1.0;
+    // Progressive asymmetric quoting starting above 35% of soft_cap:
+    // - Inventory-increasing side widens (+0 -> +20 bps) & shrinks size (1.0x -> 0.15x)
+    // - Inventory-reducing side stays tight & boosts size (1.0x -> 1.45x) to attract passive unwind fills
+    const double excess_q = std::max(0.0, abs_q - 0.35);
+    const double penalty_frac = std::clamp(excess_q / 1.15, 0.0, 1.0);
+    const double long_penalty = (position_qty_ > 0) ? penalty_frac : 0.0;
+    const double short_penalty = (position_qty_ < 0) ? penalty_frac : 0.0;
+    const double bid_extra_bps = long_penalty * 20.0;
+    const double ask_extra_bps = short_penalty * 20.0;
+    const double bid_size_scale = (position_qty_ > 0)
+                                      ? (1.0 - 0.85 * long_penalty)
+                                      : (1.0 + 0.45 * short_penalty);
+    const double ask_size_scale = (position_qty_ < 0)
+                                      ? (1.0 - 0.85 * short_penalty)
+                                      : (1.0 + 0.45 * long_penalty);
 
-    PriceTick best_bid_q = std::max<PriceTick>(
+    // Center quotes directly around reservation_px (PostOnly anti-crossing clamp below guards book safety)
+    const PriceTick bid_half_ticks = std::max<PriceTick>(
         1,
-        std::min<PriceTick>(
-            std::max<PriceTick>(1, ref_mid - 1),
-            reservation_px - static_cast<PriceTick>(std::llround(
-                                 static_cast<double>(ref_mid) * (half_spread_bps + bid_extra_bps) / 10'000.0))));
-    PriceTick best_ask_q = std::max<PriceTick>(
-        std::max<PriceTick>(ref_mid + 1, best_bid_q + 1),
-        reservation_px + static_cast<PriceTick>(std::llround(
-                             static_cast<double>(ref_mid) * (half_spread_bps + ask_extra_bps) / 10'000.0)));
+        static_cast<PriceTick>(std::llround(
+            static_cast<double>(ref_mid) * (half_spread_bps + bid_extra_bps) / 10'000.0)));
+    const PriceTick ask_half_ticks = std::max<PriceTick>(
+        1,
+        static_cast<PriceTick>(std::llround(
+            static_cast<double>(ref_mid) * (half_spread_bps + ask_extra_bps) / 10'000.0)));
+    PriceTick best_bid_q = (reservation_px > bid_half_ticks) ? (reservation_px - bid_half_ticks) : 1;
+    PriceTick best_ask_q = std::max<PriceTick>(best_bid_q + 1, reservation_px + ask_half_ticks);
 
     // Book-aware PostOnly anti-crossing clamp: prevents permanent PostOnlyWouldCross deadlock
     // when another MM or resting 3rd-party GTC order sits across ref_mid!
@@ -436,6 +499,7 @@ private:
   double ext_vol_bps_ = 0.0;
   double ewma_var_bps2_ = 9.0; // Initial 3 bps std
   SimTimeNs last_quote_ts_ns_ = 0;
+  SimTimeNs last_rebalance_ts_ns_ = 0;
   ClientOrderId next_coid_ = 100'000;
   uint64_t toxicity_pull_count_ = 0;
 };
