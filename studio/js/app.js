@@ -419,10 +419,33 @@ function renderBook(snap) {
   obiEl.className = `badge mono ${obi >= 0 ? "up" : "down"}`;
 }
 
+function formatProviderTag(rawProvider, rawModel = "") {
+  const full = String(rawModel || rawProvider || "demo").trim();
+  const provRaw = full.includes("/") ? full.split("/")[0] : String(rawProvider || "demo");
+  const p = provRaw.trim().toLowerCase();
+  if (p.includes("fallback")) {
+    return { short: "FALLBACK", cls: "prov-fallback", tip: full };
+  }
+  if (p === "budget-guard") {
+    return { short: "CAP", cls: "prov-fallback", tip: "Budget cap reached" };
+  }
+  if (p === "deepseek") return { short: "DS", cls: "prov-real", tip: full || "DeepSeek API" };
+  if (p === "openai") return { short: "GPT", cls: "prov-real", tip: full || "OpenAI API" };
+  if (p === "gemini") return { short: "GEM", cls: "prov-real", tip: full || "Gemini API" };
+  if (p === "claude") return { short: "CLD", cls: "prov-real", tip: full || "Claude API" };
+  if (p === "ollama") return { short: "LOCAL", cls: "prov-local", tip: full || "Ollama Local" };
+  return { short: "DEMO", cls: "prov-demo", tip: "Built-in Demo Engine" };
+}
+
 function ensureDeskEntry(d) {
   if (!d || !d.account_id) return null;
   const existing = state.desks.get(d.account_id);
-  if (existing) return existing;
+  if (existing) {
+    if (d.model_provider) existing.model_provider = String(d.model_provider);
+    if (d.model_name) existing.model_name = String(d.model_name);
+    if (typeof d.is_custom === "boolean") existing.is_custom = d.is_custom;
+    return existing;
+  }
   const initial = Number(d.initial || d.initial_balance_usd || 500_000);
   const entry = {
     agent_id: d.agent_id || `Acct-${d.account_id}`,
@@ -435,6 +458,9 @@ function ensureDeskEntry(d) {
     eliminated: false,
     guardrails: 0,
     is_custom: Boolean(d.is_custom),
+    model_provider: String(d.model_provider || "demo"),
+    model_name: String(d.model_name || ""),
+    last_runtime_model: "",
   };
   state.desks.set(d.account_id, entry);
   return entry;
@@ -457,8 +483,14 @@ function renderLeaderboard() {
           ? `$${(r.equity_usd / 1_000_000).toFixed(2)}M`
           : `$${(r.equity_usd / 1_000).toFixed(1)}k`;
       const customMark = r.is_custom ? `<span class="custom-dot" title="Custom AI">★</span>` : "";
+      const effModel = r.last_runtime_model || (r.model_provider ? `${r.model_provider}/${r.model_name || ""}` : "demo");
+      const provTag = formatProviderTag(r.model_provider, effModel);
+      const showProvPill = r.is_custom || provTag.short !== "DEMO";
+      const provHtml = showProvPill
+        ? `<span class="prov-pill ${provTag.cls}" title="${escHtml(provTag.tip)}">${escHtml(provTag.short)}</span>`
+        : "";
       return `<tr class="${r.eliminated ? "eliminated" : ""}">
-        <td>${customMark}${escHtml(r.agent_id)}</td>
+        <td>${customMark}${escHtml(r.agent_id)}${provHtml}</td>
         <td><span class="tier-tag">T${Number(r.tier) || 0}</span></td>
         <td class="${r.position_qty >= 0 ? "up" : "down"}">${r.position_qty >= 0 ? "+" : ""}${r.position_qty.toFixed(1)}</td>
         <td>${eqStr}</td>
@@ -697,7 +729,12 @@ function ingestEvent(type, data, isFastForward = false) {
       if (typeof renderVaultSquad === "function") renderVaultSquad();
     }
     if (data.ok && added.length) {
-      const names = added.map((a) => `${a.desk.agent_id}(#${a.desk.account_id})`).join("、");
+      const names = added
+        .map((a) => {
+          const pTag = formatProviderTag(a.desk.model_provider, a.desk.model_name);
+          return `${a.desk.agent_id}[${pTag.short}]`;
+        })
+        .join("、");
       const grpLbl = data.group_name ? `[${data.group_name}] ` : "";
       const errNote = errors.length ? ` | 跳过 ${errors.length}: ${errors.join("; ")}` : "";
       showStudioFeedback("ok", `✓ ${t("msgGroupLaunched")} ${grpLbl}${added.length} (${names})${errNote}`);
@@ -919,10 +956,17 @@ function ingestEvent(type, data, isFastForward = false) {
   if (type === "agent_thought") {
     state.thoughtCount += 1;
     $("thoughtCount").textContent = String(state.thoughtCount);
+    const provTag = formatProviderTag("", data.model || "demo");
+    const desk = data.account_id ? state.desks.get(data.account_id) : null;
+    if (desk && data.model && desk.last_runtime_model !== data.model) {
+      desk.last_runtime_model = String(data.model);
+      renderLeaderboard();
+    }
+    const latStr = provTag.short !== "DEMO" && Number(data.latency_ms) > 0 ? ` · ${Math.round(Number(data.latency_ms))}ms` : "";
     const card = document.createElement("div");
     card.className = "feed-card thought-card";
     const actTag = `${(data.action_type || "hold").toUpperCase()} ${(data.side || "").toUpperCase()}`.trim();
-    card.innerHTML = `<div class="card-meta"><span class="card-author">${escHtml(data.agent_id)} <span class="violet">[${escHtml(actTag)}]</span></span><span>${escHtml(data.trigger || "")} · ${formatSimTime(data.sim_ts_ns)}</span></div><div class="card-body"></div>`;
+    card.innerHTML = `<div class="card-meta"><span class="card-author">${escHtml(data.agent_id)} <span class="prov-pill ${provTag.cls}" title="${escHtml(provTag.tip)}">${escHtml(provTag.short)}</span> <span class="violet">[${escHtml(actTag)}]</span></span><span>${escHtml(data.trigger || "")}${latStr} · ${formatSimTime(data.sim_ts_ns)}</span></div><div class="card-body"></div>`;
     card.querySelector(".card-body").textContent = data.thought || "";
     prependLimited($("thoughtFeed"), card, 50);
     return;
@@ -1286,7 +1330,8 @@ const vaultState = {
   vaultPath: "config/local/ai_studio_vault.json",
   keys: [],
   groups: [],
-  selectedKeyId: "builtin-demo",
+  selectedKeyId: "",
+  _userPickedKey: false,
   selectedGroupId: "",
   editingKeyId: null,
   editingBotId: null,
@@ -1398,8 +1443,10 @@ function applyVaultPayload(data) {
   vaultState.keys = Array.isArray(data.keys) ? data.keys : [];
   vaultState.groups = Array.isArray(data.groups) ? data.groups : [];
 
-  if (!vaultState.keys.some((k) => k.id === vaultState.selectedKeyId)) {
-    const firstCustom = vaultState.keys.find((k) => !k.builtin);
+  const hasSelected = vaultState.keys.some((k) => k.id === vaultState.selectedKeyId);
+  const firstReadyCustom = vaultState.keys.find((k) => !k.builtin && isKeyReadyForUse(k));
+  const firstCustom = firstReadyCustom || vaultState.keys.find((k) => !k.builtin);
+  if (!hasSelected || (!vaultState._userPickedKey && vaultState.selectedKeyId === "builtin-demo" && firstCustom)) {
     vaultState.selectedKeyId = firstCustom ? firstCustom.id : (vaultState.keys[0]?.id || "builtin-demo");
   }
   if (!vaultState.groups.some((g) => g.id === vaultState.selectedGroupId)) {
@@ -1582,9 +1629,24 @@ function renderVaultSquad() {
 
   const grp = getSelectedGroup();
   const bots = grp?.bots || [];
-  const enabledCount = bots.filter((b) => b.enabled !== false).length;
+  const keyMap = new Map(vaultState.keys.map((k) => [k.id, k]));
+  const enabledBots = bots.filter((b) => b.enabled !== false);
+  const enabledCount = enabledBots.length;
   if (launchBtn) {
-    launchBtn.textContent = `${t("btnLaunchGroup")} (${enabledCount})`;
+    const provCounts = new Map();
+    for (const b of enabledBots) {
+      const kObj = keyMap.get(b.key_id) || keyMap.get("builtin-demo");
+      const tag = formatProviderTag(kObj?.provider || "demo", kObj?.model || "").short;
+      provCounts.set(tag, (provCounts.get(tag) || 0) + 1);
+    }
+    let summary = "";
+    if (provCounts.size === 1) {
+      const [onlyProv] = provCounts.keys();
+      summary = ` · ${onlyProv}`;
+    } else if (provCounts.size > 1) {
+      summary = ` · ${Array.from(provCounts.entries()).map(([k, v]) => `${v}×${k}`).join("/")}`;
+    }
+    launchBtn.textContent = `${t("btnLaunchGroup")} (${enabledCount}${summary})`;
     launchBtn.disabled = enabledCount === 0;
   }
 
@@ -1594,7 +1656,6 @@ function renderVaultSquad() {
   }
 
   const liveNames = new Set(Array.from(state.desks.values()).map((d) => d.agent_id));
-  const keyMap = new Map(vaultState.keys.map((k) => [k.id, k]));
 
   grid.innerHTML = bots
     .map((b) => {
@@ -2060,6 +2121,7 @@ function bindEvents() {
       const baseUrl = $("keBaseUrl")?.value.trim() || "";
 
       let targetId = vaultState.editingKeyId;
+      const isNewKey = !targetId;
       let nextKeys;
       if (targetId) {
         nextKeys = vaultState.keys.map((k) =>
@@ -2074,13 +2136,34 @@ function bindEvents() {
           { id: targetId, label, provider, model, base_url: baseUrl, builtin: false, _newApiKey: newApiKey },
         ];
       }
+      // If user adds a new ready API Key while active squad is still 100% bound to starter builtin-demo,
+      // automatically switch the active squad to the new key so launching actually calls the real API!
+      let nextGroups = null;
+      let autoBoundSquad = false;
+      const curGrp = getSelectedGroup();
+      const keyIsReady = provider === "ollama" || Boolean(newApiKey);
+      if (
+        isNewKey &&
+        keyIsReady &&
+        curGrp &&
+        (curGrp.bots || []).length > 0 &&
+        curGrp.bots.every((b) => !b.key_id || b.key_id === "builtin-demo")
+      ) {
+        autoBoundSquad = true;
+        nextGroups = vaultState.groups.map((g) =>
+          g.id === curGrp.id
+            ? { ...g, bots: (g.bots || []).map((b) => ({ ...b, key_id: targetId })) }
+            : g
+        );
+      }
       try {
         vaultState.selectedKeyId = targetId;
-        await syncVaultToServer({ persist: false, keysOverride: nextKeys });
+        vaultState._userPickedKey = true;
+        await syncVaultToServer({ persist: false, keysOverride: nextKeys, groupsOverride: nextGroups });
         vaultState.selectedKeyId = targetId;
         closeKeyDrawer();
         renderStudioModal();
-        showStudioFeedback("ok", `✓ ${label} · ${t("msgKeySavedRam")}`);
+        showStudioFeedback("ok", `✓ ${label} · ${t(autoBoundSquad ? "msgKeyAutoBound" : "msgKeySavedRam")}`);
       } catch (err) {
         showStudioFeedback("err", `⚠ ${err.message}`);
       }
@@ -2115,6 +2198,7 @@ function bindEvents() {
       const card = e.target.closest("[data-key-select]");
       if (card) {
         vaultState.selectedKeyId = card.dataset.keySelect;
+        vaultState._userPickedKey = true;
         renderVaultKeys();
         renderActiveKeyBanner();
       }

@@ -214,11 +214,87 @@ class TestMarketMakerProAndPauseGuards(unittest.TestCase):
         self.assertIn('id="pausedPill"', html)
         self.assertIn('id="studioToast"', html)
         self.assertIn(".pill-paused", css)
+        self.assertIn(".prov-pill", css)
         self.assertIn("syncPauseUI", app_js)
+        self.assertIn("formatProviderTag", app_js)
+        self.assertIn('selectedKeyId: ""', app_js)
+        self.assertIn("autoBoundSquad", app_js)
         self.assertIn('type === "cmd_error"', app_js)
         self.assertIn('type === "clock_state"', app_js)
         self.assertIn("pillPaused", i18n_js)
         self.assertIn("msgPausedBlocked", i18n_js)
+        self.assertIn("msgKeyAutoBound", i18n_js)
+
+    def test_launch_ai_group_routes_saved_deepseek_key_to_personas(self) -> None:
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as td:
+            vpath = str(Path(td) / "vault.json")
+            rt = SwarmRuntime(provider="demo", enable_ws=False, vault_path=vpath)
+            fake = _FakeClient()
+            rt.client = fake  # type: ignore[assignment]
+            rt.scheduler.client = fake  # type: ignore[assignment]
+            rt.scheduler.is_paused = True  # prevent background real HTTP call during unit test
+
+            # Save a DeepSeek key profile + group bound to it in isolated temp vault
+            rt.vault.update_state(
+                {
+                    "save_keys": True,
+                    "keys": [
+                        {
+                            "id": "key-ds-test",
+                            "label": "My DeepSeek",
+                            "provider": "deepseek",
+                            "model": "deepseek-chat",
+                            "api_key": "sk-test-fake-deepseek-key-1234567890",
+                        }
+                    ],
+                    "groups": [
+                        {
+                            "id": "grp-ds",
+                            "name": "DS Squad",
+                            "bots": [
+                                {
+                                    "id": "b1",
+                                    "agent_id": "DS-Trend",
+                                    "key_id": "key-ds-test",
+                                    "strategy_style": "momentum",
+                                    "tier": 2,
+                                    "initial_balance_usd": 500_000,
+                                    "max_leverage": 5,
+                                    "budget_rmb": 20.0,
+                                    "enabled": True,
+                                }
+                            ],
+                        }
+                    ],
+                },
+                persist=True,
+            )
+
+            async def _launch() -> dict:
+                res = await rt.handle_god_command(
+                    {"cmd": "launch_ai_group", "group_id": "grp-ds", "lang": "zh"}
+                )
+                assert res is not None
+                return res
+
+            ack = asyncio.run(_launch())
+            self.assertTrue(ack["ok"])
+            self.assertEqual(len(ack["added"]), 1)
+            desk_meta = ack["added"][0]["desk"]
+            self.assertEqual(desk_meta["agent_id"], "DS-Trend")
+            self.assertEqual(desk_meta["model_provider"], "deepseek")
+            self.assertEqual(desk_meta["model_name"], "deepseek-chat")
+            self.assertNotIn("api_key", desk_meta)
+
+            # Verify live mounted PersonaSpec holds the resolved DeepSeek credentials!
+            mounted = get_persona_by_id("DS-Trend", rt.scheduler.personas)
+            self.assertIsNotNone(mounted)
+            assert mounted is not None
+            self.assertEqual(mounted.model_provider, "deepseek")
+            self.assertEqual(mounted.model_name, "deepseek-chat")
+            self.assertEqual(mounted.api_key, "sk-test-fake-deepseek-key-1234567890")
 
 
 if __name__ == "__main__":

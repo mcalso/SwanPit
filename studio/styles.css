@@ -750,6 +750,37 @@ html, body {
 .lb-scroll { flex: 1; overflow-y: auto; min-height: 0; }
 .panel-truman { flex: 1; }
 .custom-dot { color: var(--cyan); margin-right: 3px; font-size: 9px; }
+.prov-pill {
+  display: inline-block;
+  font-family: var(--mono);
+  font-size: 8.5px;
+  font-weight: 700;
+  padding: 0.5px 4px;
+  margin-left: 4px;
+  border-radius: 2px;
+  vertical-align: middle;
+  letter-spacing: 0.03em;
+}
+.prov-real {
+  background: rgba(16, 185, 129, 0.18);
+  color: #34d399;
+  border: 1px solid rgba(16, 185, 129, 0.5);
+}
+.prov-local {
+  background: rgba(56, 189, 248, 0.16);
+  color: #7dd3fc;
+  border: 1px solid rgba(56, 189, 248, 0.45);
+}
+.prov-demo {
+  background: rgba(148, 163, 184, 0.12);
+  color: #94a3b8;
+  border: 1px solid rgba(148, 163, 184, 0.3);
+}
+.prov-fallback {
+  background: rgba(245, 158, 11, 0.2);
+  color: #fcd34d;
+  border: 1px solid rgba(245, 158, 11, 0.65);
+}
 
 .lb-table {
   width: 100%;

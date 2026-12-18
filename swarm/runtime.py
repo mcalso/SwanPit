@@ -928,6 +928,7 @@ class SwarmRuntime:
                             "initial": p.initial_balance_usd,
                             "strategy_style": p.strategy_style,
                             "model_provider": p.model_provider,
+                            "model_name": p.model_name,
                             "is_custom": p.is_custom,
                         }
                         for p in self.scheduler.personas
