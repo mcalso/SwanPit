@@ -1361,3 +1361,237 @@ export class DepthHeatmapChart {
     this._dirty = false;
   }
 }
+
+// ============================================================================
+// 4. Desk Equity Curve Chart (Interactive Area Chart w/ Initial Baseline & Hover)
+// ============================================================================
+export class EquityCurveChart {
+  constructor(canvas) {
+    this.canvas = canvas;
+    this.ctx = canvas.getContext("2d");
+    this.points = []; // Array of [sim_ts_ns, equity_usd, pos_qty]
+    this.initialCapital = 1_000_000;
+    this.simBaseNs = 0;
+    this.hoverIdx = -1;
+    this._dirty = true;
+    this._bindInteractions();
+  }
+
+  _bindInteractions() {
+    this.canvas.addEventListener("mousemove", (e) => {
+      if (!this.points.length) return;
+      const rect = this.canvas.getBoundingClientRect();
+      const x = e.clientX - rect.left;
+      const plotW = Math.max(20, rect.width - 68);
+      const frac = Math.max(0, Math.min(1, (x - 8) / plotW));
+      const idx = Math.round(frac * (this.points.length - 1));
+      if (idx !== this.hoverIdx) {
+        this.hoverIdx = idx;
+        this._dirty = true;
+        this.render(true);
+      }
+    });
+    this.canvas.addEventListener("mouseleave", () => {
+      if (this.hoverIdx !== -1) {
+        this.hoverIdx = -1;
+        this._dirty = true;
+        this.render(true);
+      }
+    });
+  }
+
+  setData(points, initialCapital, simBaseNs = 0) {
+    this.points = Array.isArray(points)
+      ? points.filter((p) => Array.isArray(p) && p.length >= 2 && Number.isFinite(Number(p[1])))
+      : [];
+    this.initialCapital = Math.max(1, Number(initialCapital) || 1_000_000);
+    this.simBaseNs = Number(simBaseNs) || (this.points.length ? Number(this.points[0][0] || 0) : 0);
+    this._dirty = true;
+    this.render(true);
+  }
+
+  _fmtUsdCompact(v) {
+    const abs = Math.abs(v);
+    const sign = v < 0 ? "-" : "";
+    if (abs >= 1_000_000) return `${sign}$${(abs / 1_000_000).toFixed(2)}M`;
+    if (abs >= 1_000) return `${sign}$${(abs / 1_000).toFixed(1)}k`;
+    return `${sign}$${abs.toFixed(0)}`;
+  }
+
+  _fmtRelTime(tsNs) {
+    const rel = Math.max(0, (Number(tsNs || 0) - this.simBaseNs) / 1e9);
+    const m = Math.floor(rel / 60);
+    const s = Math.floor(rel % 60);
+    return `${String(m).padStart(2, "0")}:${String(s).padStart(2, "0")}`;
+  }
+
+  render(force = false) {
+    if (!force && !this._dirty) return;
+    const rect = this.canvas.getBoundingClientRect();
+    if (rect.width < 40 || rect.height < 30) return;
+
+    const dpr = window.devicePixelRatio || 1;
+    const cw = Math.round(rect.width * dpr);
+    const ch = Math.round(rect.height * dpr);
+    if (this.canvas.width !== cw || this.canvas.height !== ch) {
+      this.canvas.width = cw;
+      this.canvas.height = ch;
+    }
+
+    const ctx = this.ctx;
+    ctx.save();
+    ctx.scale(dpr, dpr);
+    const W = rect.width;
+    const H = rect.height;
+    ctx.clearRect(0, 0, W, H);
+    ctx.fillStyle = "#060a11";
+    ctx.fillRect(0, 0, W, H);
+
+    const padL = 8;
+    const padR = 64;
+    const padT = 14;
+    const padB = 20;
+    const plotW = Math.max(20, W - padL - padR);
+    const plotH = Math.max(20, H - padT - padB);
+
+    if (!this.points.length) {
+      ctx.fillStyle = "#64748b";
+      ctx.font = "11px JetBrains Mono, monospace";
+      ctx.fillText(t("deskEquityEmpty"), 16, H / 2);
+      ctx.restore();
+      this._dirty = false;
+      return;
+    }
+
+    const pts = this.points.length === 1
+      ? [this.points[0], [Number(this.points[0][0]) + 1_000_000_000, this.points[0][1], this.points[0][2] || 0]]
+      : this.points;
+
+    let minEq = this.initialCapital;
+    let maxEq = this.initialCapital;
+    for (const p of pts) {
+      const eq = Number(p[1]);
+      if (eq < minEq) minEq = eq;
+      if (eq > maxEq) maxEq = eq;
+    }
+    const rawSpan = Math.max(maxEq - minEq, this.initialCapital * 0.01, 100);
+    const yMin = Math.max(0, minEq - rawSpan * 0.14);
+    const yMax = maxEq + rawSpan * 0.14;
+    const ySpan = Math.max(1, yMax - yMin);
+
+    const xOf = (i) => padL + (i / Math.max(1, pts.length - 1)) * plotW;
+    const yOf = (eq) => padT + ((yMax - eq) / ySpan) * plotH;
+
+    // Horizontal gridlines & right Y-axis labels
+    ctx.strokeStyle = "rgba(30, 42, 59, 0.55)";
+    ctx.lineWidth = 1;
+    ctx.font = "9.5px JetBrains Mono, monospace";
+    for (let g = 0; g <= 3; g++) {
+      const val = yMin + (ySpan * g) / 3;
+      const y = Math.round(yOf(val)) + 0.5;
+      ctx.beginPath();
+      ctx.moveTo(padL, y);
+      ctx.lineTo(padL + plotW, y);
+      ctx.stroke();
+      ctx.fillStyle = "#7e8fa8";
+      ctx.fillText(this._fmtUsdCompact(val), padL + plotW + 5, y + 3);
+    }
+
+    // Initial capital reference dashed baseline
+    const baseY = Math.round(yOf(this.initialCapital)) + 0.5;
+    if (baseY >= padT && baseY <= padT + plotH) {
+      ctx.save();
+      ctx.strokeStyle = "rgba(148, 163, 184, 0.45)";
+      ctx.setLineDash([4, 4]);
+      ctx.beginPath();
+      ctx.moveTo(padL, baseY);
+      ctx.lineTo(padL + plotW, baseY);
+      ctx.stroke();
+      ctx.restore();
+    }
+
+    const lastEq = Number(pts[pts.length - 1][1]);
+    const isProfit = lastEq >= this.initialCapital;
+    const lineCol = isProfit ? "#10b981" : "#f43f5e";
+
+    // Area gradient under curve
+    const grad = ctx.createLinearGradient(0, padT, 0, padT + plotH);
+    grad.addColorStop(0, isProfit ? "rgba(16, 185, 129, 0.28)" : "rgba(244, 63, 94, 0.28)");
+    grad.addColorStop(1, "rgba(6, 10, 17, 0.02)");
+
+    ctx.beginPath();
+    ctx.moveTo(xOf(0), padT + plotH);
+    for (let i = 0; i < pts.length; i++) {
+      ctx.lineTo(xOf(i), yOf(Number(pts[i][1])));
+    }
+    ctx.lineTo(xOf(pts.length - 1), padT + plotH);
+    ctx.closePath();
+    ctx.fillStyle = grad;
+    ctx.fill();
+
+    // Main equity polyline
+    ctx.strokeStyle = lineCol;
+    ctx.lineWidth = 1.8;
+    ctx.beginPath();
+    for (let i = 0; i < pts.length; i++) {
+      const x = xOf(i);
+      const y = yOf(Number(pts[i][1]));
+      if (i === 0) ctx.moveTo(x, y);
+      else ctx.lineTo(x, y);
+    }
+    ctx.stroke();
+
+    // Bottom time labels
+    ctx.fillStyle = "#64748b";
+    ctx.font = "9px JetBrains Mono, monospace";
+    const tSlots = 4;
+    for (let k = 0; k <= tSlots; k++) {
+      const idx = Math.min(pts.length - 1, Math.round((pts.length - 1) * (k / tSlots)));
+      const tx = xOf(idx);
+      const lbl = this._fmtRelTime(pts[idx][0]);
+      const tw = ctx.measureText(lbl).width;
+      const drawX = Math.max(padL, Math.min(padL + plotW - tw, tx - tw / 2));
+      ctx.fillText(lbl, drawX, H - 5);
+    }
+
+    // Hover crosshair + callout box
+    if (this.hoverIdx >= 0 && this.hoverIdx < pts.length) {
+      const hp = pts[this.hoverIdx];
+      const hx = xOf(this.hoverIdx);
+      const hy = yOf(Number(hp[1]));
+      const hEq = Number(hp[1]);
+      const hPnlPct = ((hEq - this.initialCapital) / this.initialCapital) * 100;
+      const hPos = Number(hp[2] || 0);
+
+      ctx.save();
+      ctx.strokeStyle = "rgba(56, 189, 248, 0.55)";
+      ctx.setLineDash([2, 3]);
+      ctx.beginPath();
+      ctx.moveTo(hx, padT);
+      ctx.lineTo(hx, padT + plotH);
+      ctx.stroke();
+      ctx.setLineDash([]);
+
+      ctx.fillStyle = lineCol;
+      ctx.beginPath();
+      ctx.arc(hx, hy, 3.5, 0, Math.PI * 2);
+      ctx.fill();
+
+      const txt = `${this._fmtRelTime(hp[0])} · ${this._fmtUsdCompact(hEq)} (${hPnlPct >= 0 ? "+" : ""}${hPnlPct.toFixed(2)}%) · POS ${hPos >= 0 ? "+" : ""}${hPos.toFixed(1)}`;
+      ctx.font = "bold 9.5px JetBrains Mono, monospace";
+      const tw = ctx.measureText(txt).width + 12;
+      const bx = Math.max(padL + 2, Math.min(padL + plotW - tw - 2, hx - tw / 2));
+      const by = 2;
+      ctx.fillStyle = "rgba(11, 16, 24, 0.94)";
+      ctx.strokeStyle = "rgba(56, 189, 248, 0.65)";
+      ctx.fillRect(bx, by, tw, 17);
+      ctx.strokeRect(bx, by, tw, 17);
+      ctx.fillStyle = "#e2e8f0";
+      ctx.fillText(txt, bx + 6, by + 12);
+      ctx.restore();
+    }
+
+    ctx.restore();
+    this._dirty = false;
+  }
+}

@@ -287,6 +287,7 @@
                   <th data-i18n="thDesk">DESK</th>
                   <th data-i18n="thTier">T</th>
                   <th data-i18n="thPos">POS</th>
+                  <th data-i18n="thVol">VOL</th>
                   <th data-i18n="thEquity">EQUITY</th>
                   <th data-i18n="thPnl">PNL</th>
                   <th data-i18n="thStatus">ST</th>
@@ -310,8 +311,11 @@
           <div id="tabSplit" class="truman-split">
             <div class="subpane">
               <div class="subpane-hdr">
-                <span><span data-i18n="hdrSquare">MARKET SQUARE</span> <small class="muted" data-i18n="hdrSquareSub">(PUBLIC FLOOR CHAT)</small></span>
-                <span id="sentimentReadout" class="mono">SENT +0.00</span>
+                <span class="subpane-title"><span data-i18n="hdrSquare">MARKET SQUARE</span> <small class="muted" data-i18n="hdrSquareSub">(PUBLIC)</small></span>
+                <div class="subpane-tools">
+                  <select id="selSquareFilter" class="mini-select feed-filter" data-i18n-title="filterBotTip" title="Filter posts by bot"></select>
+                  <span id="sentimentReadout" class="mono">SENT +0.00</span>
+                </div>
               </div>
               <div class="sentiment-track">
                 <div id="sentimentBar" class="sentiment-fill"></div>
@@ -321,8 +325,11 @@
 
             <div class="subpane subpane-thoughts">
               <div class="subpane-hdr">
-                <span><span data-i18n="hdrMonologue">PRIVATE INNER MONOLOGUE</span> <small class="violet" data-i18n="hdrMonologueSub">(GOD VIEW — ISOLATED)</small></span>
-                <span id="thoughtCount" class="mono muted">0</span>
+                <span class="subpane-title"><span data-i18n="hdrMonologue">PRIVATE INNER MONOLOGUE</span> <small class="violet" data-i18n="hdrMonologueSub">(GOD VIEW)</small></span>
+                <div class="subpane-tools">
+                  <select id="selThoughtFilter" class="mini-select feed-filter" data-i18n-title="filterBotTip" title="Filter thoughts by bot"></select>
+                  <span id="thoughtCount" class="mono muted">0</span>
+                </div>
               </div>
               <div id="thoughtFeed" class="scroll-list feed-cards"></div>
             </div>
@@ -518,6 +525,47 @@
         <div class="modal-actions">
           <button id="btnSaveVault" type="button" class="btn btn-amber" data-i18n="btnSaveLocal">SAVE GROUP LOCALLY</button>
           <button id="btnLaunchGroup" type="button" class="btn btn-green-outline" data-i18n="btnLaunchGroup">🚀 LAUNCH AI GROUP</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Desk Performance & Equity Inspector Modal -->
+  <div id="deskDetailModal" class="modal-backdrop hidden" role="dialog" aria-modal="true">
+    <div class="modal-card modal-desk">
+      <div class="modal-hdr modal-hdr-cyan">
+        <div class="modal-title-group">
+          <span id="deskModalTitle" class="mono">DESK INSPECTOR</span>
+          <span id="deskModalBadges" class="desk-hdr-badges"></span>
+        </div>
+        <div class="modal-actions">
+          <button id="btnDeskSoloFilter" type="button" class="btn btn-cyan" data-i18n="btnDeskSolo">FILTER THIS BOT</button>
+          <button id="btnCloseDeskModal" type="button" class="btn btn-red-outline" data-i18n="btnClose">CLOSE</button>
+        </div>
+      </div>
+
+      <div class="desk-modal-body">
+        <div id="deskKpiGrid" class="desk-kpi-grid mono"></div>
+
+        <div class="desk-equity-box">
+          <div class="desk-section-hdr">
+            <span data-i18n="deskEquityTitle">EQUITY CURVE</span>
+            <span id="deskEquityMeta" class="mono muted">—</span>
+          </div>
+          <div class="desk-equity-canvas-wrap">
+            <canvas id="deskEquityCanvas"></canvas>
+          </div>
+        </div>
+
+        <div class="desk-detail-tabs">
+          <div class="desk-tab-bar">
+            <button type="button" class="desk-tab-btn active" data-desk-tab="thoughts" data-i18n="deskTabThoughts">INNER MONOLOGUE</button>
+            <button type="button" class="desk-tab-btn" data-desk-tab="posts" data-i18n="deskTabPosts">SQUARE POSTS</button>
+            <button type="button" class="desk-tab-btn" data-desk-tab="fills" data-i18n="deskTabFills">TRADE FILLS</button>
+          </div>
+          <div id="deskTabThoughts" class="desk-tab-pane scroll-list feed-cards"></div>
+          <div id="deskTabPosts" class="desk-tab-pane scroll-list feed-cards hidden"></div>
+          <div id="deskTabFills" class="desk-tab-pane scroll-list hidden"></div>
         </div>
       </div>
     </div>

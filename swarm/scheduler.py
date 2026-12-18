@@ -79,6 +79,53 @@ class AgentRuntimeState:
     queued_trigger_reason: str = ""
     queued_trigger_priority: int = 0
     queued_bypass_cooldown: bool = False
+    # Per-desk execution & quant performance metrics
+    fill_count: int = 0
+    maker_fill_count: int = 0
+    taker_fill_count: int = 0
+    volume_contracts: float = 0.0
+    volume_notional_usd: float = 0.0
+    buy_volume_usd: float = 0.0
+    sell_volume_usd: float = 0.0
+    closed_trades: int = 0
+    winning_trades: int = 0
+    losing_trades: int = 0
+    gross_profit_usd: float = 0.0
+    gross_loss_usd: float = 0.0
+    realized_pnl_usd: float = 0.0
+    peak_equity_usd: float = 0.0
+    max_drawdown_pct: float = 0.0
+    _sim_pos_qty: float = 0.0
+    _sim_avg_entry: float = 0.0
+    equity_curve: list[list[float]] = field(default_factory=list)
+    recent_fills: list[dict[str, Any]] = field(default_factory=list)
+    recent_thoughts: list[dict[str, Any]] = field(default_factory=list)
+
+    def __post_init__(self) -> None:
+        if self.peak_equity_usd <= 0.0:
+            self.peak_equity_usd = float(self.persona.initial_balance_usd)
+
+    def reset_metrics(self) -> None:
+        self.fill_count = 0
+        self.maker_fill_count = 0
+        self.taker_fill_count = 0
+        self.volume_contracts = 0.0
+        self.volume_notional_usd = 0.0
+        self.buy_volume_usd = 0.0
+        self.sell_volume_usd = 0.0
+        self.closed_trades = 0
+        self.winning_trades = 0
+        self.losing_trades = 0
+        self.gross_profit_usd = 0.0
+        self.gross_loss_usd = 0.0
+        self.realized_pnl_usd = 0.0
+        self.peak_equity_usd = float(self.persona.initial_balance_usd)
+        self.max_drawdown_pct = 0.0
+        self._sim_pos_qty = 0.0
+        self._sim_avg_entry = 0.0
+        self.equity_curve.clear()
+        self.recent_fills.clear()
+        self.recent_thoughts.clear()
 
 
 class SwarmScheduler:
@@ -185,6 +232,7 @@ class SwarmScheduler:
             st.queued_trigger_reason = ""
             st.queued_trigger_priority = 0
             st.queued_bypass_cooldown = False
+            st.reset_metrics()
 
     async def reset_for_new_session(self, reregister_accounts: bool = True) -> None:
         """Resets all cognitive/exchange caches, agent states, and optionally re-registers accounts."""
@@ -221,6 +269,7 @@ class SwarmScheduler:
             st.queued_trigger_reason = ""
             st.queued_trigger_priority = 0
             st.queued_bypass_cooldown = False
+            st.reset_metrics()
 
         if reregister_accounts and self.client.is_connected:
             await self.bootstrap_accounts()
@@ -406,9 +455,12 @@ class SwarmScheduler:
         elif msg_type == MsgType.AccountStateEvent:
             assert isinstance(ev, AccountStateEvent)
             self.account_states[ev.account_id] = ev
-            if ev.is_eliminated and ev.account_id in self.acct_to_agent:
-                aid = self.acct_to_agent[ev.account_id]
-                self.agents[aid].eliminated = True
+            aid = self.acct_to_agent.get(ev.account_id)
+            if aid and aid in self.agents:
+                st = self.agents[aid]
+                if ev.is_eliminated:
+                    st.eliminated = True
+                self._record_account_equity_sample(st, ev)
 
         elif msg_type == MsgType.ShockBroadcast:
             assert isinstance(ev, ShockBroadcast)
@@ -453,15 +505,236 @@ class SwarmScheduler:
                 )
                 self._spawn(self._wake_batch([aid], f"GUARDRAIL_TRIGGERED:{ev.reason.name}", bypass_cooldown=False))
 
+    def _record_account_equity_sample(self, st: AgentRuntimeState, ev: AccountStateEvent) -> None:
+        equity = (ev.wallet_balance + ev.unrealized_pnl) / QUOTE_SCALE
+        pos = ev.position_qty / QTY_SCALE
+        if st.peak_equity_usd <= 0.0:
+            st.peak_equity_usd = max(float(st.persona.initial_balance_usd), equity)
+        if equity > st.peak_equity_usd:
+            st.peak_equity_usd = equity
+        if st.peak_equity_usd > 0.0:
+            dd = max(0.0, (st.peak_equity_usd - equity) / st.peak_equity_usd * 100.0)
+            if dd > st.max_drawdown_pct:
+                st.max_drawdown_pct = dd
+        ts = int(ev.sim_ts_ns or self._sim_ts_ns)
+        curve = st.equity_curve
+        should_append = False
+        if not curve:
+            should_append = True
+        else:
+            last_ts, last_eq, _ = curve[-1]
+            if ts < last_ts:
+                curve.clear()
+                should_append = True
+            elif ts - last_ts >= 1_000_000_000:
+                should_append = True
+            elif abs(equity - last_eq) >= max(1.0, abs(last_eq) * 0.005):
+                should_append = True
+        if should_append:
+            curve.append([ts, round(equity, 2), round(pos, 3)])
+            if len(curve) > 600:
+                # Preserve origin + decimate older half while keeping recent tail high-res
+                head = curve[:300:2]
+                st.equity_curve = head + curve[300:]
+
     def _apply_local_trade_position(self, te: TradeEvent) -> None:
-        """Keeps local position cache synchronized immediately on fills."""
-        for acct_id, side_mult in (
-            (te.taker_acct, 1 if te.aggressor_side == Side.Buy else -1),
-            (te.maker_acct, -1 if te.aggressor_side == Side.Buy else 1),
+        """Keeps local position cache and per-desk volume/win-rate metrics synchronized on fills."""
+        px = te.price / PRICE_SCALE
+        qty = te.qty / QTY_SCALE
+        notional = px * qty
+        for acct_id, side_mult, is_maker in (
+            (te.taker_acct, 1 if te.aggressor_side == Side.Buy else -1, False),
+            (te.maker_acct, -1 if te.aggressor_side == Side.Buy else 1, True),
         ):
-            st = self.account_states.get(acct_id)
-            if st is not None:
-                st.position_qty += side_mult * te.qty
+            st_ev = self.account_states.get(acct_id)
+            if st_ev is not None:
+                st_ev.position_qty += side_mult * te.qty
+
+            aid = self.acct_to_agent.get(acct_id)
+            if not aid or aid not in self.agents:
+                continue
+            st = self.agents[aid]
+            st.fill_count += 1
+            if is_maker:
+                st.maker_fill_count += 1
+            else:
+                st.taker_fill_count += 1
+            st.volume_contracts += qty
+            st.volume_notional_usd += notional
+            if side_mult > 0:
+                st.buy_volume_usd += notional
+            else:
+                st.sell_volume_usd += notional
+
+            prev_pos = st._sim_pos_qty
+            signed_qty = float(side_mult) * qty
+            closing = False
+            realized_pnl = 0.0
+            if prev_pos == 0.0 or (prev_pos > 0.0 and signed_qty > 0.0) or (prev_pos < 0.0 and signed_qty < 0.0):
+                new_abs = abs(prev_pos) + qty
+                st._sim_avg_entry = (
+                    (abs(prev_pos) * st._sim_avg_entry + qty * px) / new_abs if new_abs > 1e-12 else 0.0
+                )
+                st._sim_pos_qty = prev_pos + signed_qty
+            else:
+                closing = True
+                close_qty = min(abs(prev_pos), qty)
+                if prev_pos > 0.0:
+                    realized_pnl = (px - st._sim_avg_entry) * close_qty
+                else:
+                    realized_pnl = (st._sim_avg_entry - px) * close_qty
+                st.realized_pnl_usd += realized_pnl
+                st.closed_trades += 1
+                if realized_pnl > 1e-6:
+                    st.winning_trades += 1
+                    st.gross_profit_usd += realized_pnl
+                elif realized_pnl < -1e-6:
+                    st.losing_trades += 1
+                    st.gross_loss_usd += abs(realized_pnl)
+
+                rem = prev_pos + signed_qty
+                if abs(rem) <= 1e-9:
+                    st._sim_pos_qty = 0.0
+                    st._sim_avg_entry = 0.0
+                elif (prev_pos > 0.0 and rem < 0.0) or (prev_pos < 0.0 and rem > 0.0):
+                    st._sim_pos_qty = rem
+                    st._sim_avg_entry = px
+                else:
+                    st._sim_pos_qty = rem
+
+            st.recent_fills.append(
+                {
+                    "sim_ts_ns": te.sim_ts_ns,
+                    "side": "buy" if side_mult > 0 else "sell",
+                    "role": "maker" if is_maker else "taker",
+                    "price": round(px, 4),
+                    "qty": round(qty, 4),
+                    "notional_usd": round(notional, 2),
+                    "realized_pnl_usd": round(realized_pnl, 2) if closing else None,
+                }
+            )
+            if len(st.recent_fills) > 80:
+                st.recent_fills = st.recent_fills[-80:]
+
+    def build_desk_detail(
+        self,
+        *,
+        account_id: Optional[int] = None,
+        agent_id: str = "",
+    ) -> Optional[dict[str, Any]]:
+        """Builds a complete quantitative profile & history payload for a single trading desk."""
+        target_aid = agent_id.strip()
+        if not target_aid and account_id is not None:
+            target_aid = self.acct_to_agent.get(int(account_id), "")
+        st = self.agents.get(target_aid)
+        if st is None:
+            return None
+        p = st.persona
+        acct = self.account_states.get(p.account_id)
+        if acct is not None:
+            wallet_usd = acct.wallet_balance / QUOTE_SCALE
+            upnl_usd = acct.unrealized_pnl / QUOTE_SCALE
+            equity_usd = wallet_usd + upnl_usd
+            pos_qty = acct.position_qty / QTY_SCALE
+            liq_price = acct.liq_price / PRICE_SCALE
+            realized_fee_usd = acct.realized_fee_total / QUOTE_SCALE
+            avg_entry = (
+                (acct.entry_notional / QUOTE_SCALE) / abs(pos_qty)
+                if abs(pos_qty) > 1e-9 and acct.entry_notional > 0
+                else st._sim_avg_entry
+            )
+        else:
+            wallet_usd = float(p.initial_balance_usd)
+            upnl_usd = 0.0
+            equity_usd = wallet_usd
+            pos_qty = st._sim_pos_qty
+            liq_price = 0.0
+            realized_fee_usd = 0.0
+            avg_entry = st._sim_avg_entry
+
+        pnl_usd = equity_usd - float(p.initial_balance_usd)
+        pnl_pct = (pnl_usd / float(p.initial_balance_usd) * 100.0) if p.initial_balance_usd > 0 else 0.0
+        win_rate_pct = (
+            round(st.winning_trades / st.closed_trades * 100.0, 1)
+            if st.closed_trades > 0
+            else None
+        )
+        profit_factor = (
+            round(st.gross_profit_usd / st.gross_loss_usd, 2)
+            if st.gross_loss_usd > 1e-6
+            else (99.99 if st.gross_profit_usd > 1e-6 else None)
+        )
+        cost_summary = self.router.cost.summary()
+        llm_cost_usd = float((cost_summary.get("cost_by_agent_usd") or {}).get(p.agent_id, 0.0))
+        llm_calls = int((cost_summary.get("calls_by_agent") or {}).get(p.agent_id, 0))
+
+        curve = list(st.equity_curve)
+        if not curve:
+            curve = [[self._sim_ts_ns, round(equity_usd, 2), round(pos_qty, 3)]]
+        elif abs(curve[-1][1] - round(equity_usd, 2)) >= 0.01:
+            curve.append([self._sim_ts_ns, round(equity_usd, 2), round(pos_qty, 3)])
+
+        posts = [
+            {
+                "post_id": post.post_id,
+                "sim_ts_ns": post.sim_ts_ns,
+                "author": post.author,
+                "account_id": post.account_id,
+                "social_post": post.social_post,
+                "sentiment": round(post.sentiment, 3),
+            }
+            for post in self.social_bus.all_posts
+            if post.author == p.agent_id
+        ][-60:]
+
+        return {
+            "agent_id": p.agent_id,
+            "account_id": p.account_id,
+            "role_title": p.role_title,
+            "tier": p.tier,
+            "strategy_style": p.strategy_style,
+            "model_provider": p.model_provider,
+            "model_name": p.model_name,
+            "is_custom": p.is_custom,
+            "max_leverage": p.max_leverage,
+            "initial_balance_usd": p.initial_balance_usd,
+            "budget_rmb": round(p.budget_usd * 7.2, 2),
+            "status": "ELIMINATED" if st.eliminated else "ALIVE",
+            "wallet_usd": round(wallet_usd, 2),
+            "unrealized_pnl_usd": round(upnl_usd, 2),
+            "realized_pnl_usd": round(st.realized_pnl_usd, 2),
+            "equity_usd": round(equity_usd, 2),
+            "pnl_usd": round(pnl_usd, 2),
+            "pnl_pct": round(pnl_pct, 2),
+            "peak_equity_usd": round(st.peak_equity_usd, 2),
+            "max_drawdown_pct": round(st.max_drawdown_pct, 2),
+            "position_qty": round(pos_qty, 4),
+            "avg_entry_price": round(avg_entry, 4),
+            "liq_price": round(liq_price, 4),
+            "realized_fee_usd": round(realized_fee_usd, 2),
+            "fills": st.fill_count,
+            "maker_fills": st.maker_fill_count,
+            "taker_fills": st.taker_fill_count,
+            "volume_contracts": round(st.volume_contracts, 3),
+            "volume_usd": round(st.volume_notional_usd, 2),
+            "buy_volume_usd": round(st.buy_volume_usd, 2),
+            "sell_volume_usd": round(st.sell_volume_usd, 2),
+            "closed_trades": st.closed_trades,
+            "winning_trades": st.winning_trades,
+            "losing_trades": st.losing_trades,
+            "win_rate_pct": win_rate_pct,
+            "profit_factor": profit_factor,
+            "wakeups": st.wakeup_count,
+            "orders_submitted": st.orders_submitted,
+            "guardrail_trips": st.guardrail_trips,
+            "llm_calls": llm_calls,
+            "llm_cost_usd": round(llm_cost_usd, 6),
+            "llm_cost_rmb": round(llm_cost_usd * 7.2, 4),
+            "equity_curve": curve,
+            "recent_fills": list(st.recent_fills),
+            "recent_thoughts": list(st.recent_thoughts),
+            "recent_posts": posts,
+        }
 
     async def _on_wire_bulletin(self, bulletin: WireBulletin) -> None:
         """Dispatches Tier-1 & Tier-2 wire wakeups; Tier 3 NEVER receives direct wire!"""
@@ -719,6 +992,11 @@ class SwarmScheduler:
                 "model": f"{llm_res.provider}/{llm_res.model}",
             }
             self.private_thoughts.append(thought_record)
+            if len(self.private_thoughts) > 600:
+                self.private_thoughts = self.private_thoughts[-600:]
+            st.recent_thoughts.append(thought_record)
+            if len(st.recent_thoughts) > 80:
+                st.recent_thoughts = st.recent_thoughts[-80:]
             await self._emit_ui("agent_thought", thought_record)
 
             # Detect authentic two-faced deception (e.g., selling aggressively while pumping Square!)

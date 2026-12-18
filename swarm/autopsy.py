@@ -42,6 +42,11 @@ def generate_crash_autopsy(
             pos = 0.0
         pnl = equity - float(p.initial_balance_usd)
         pnl_pct = (pnl / float(p.initial_balance_usd) * 100.0) if p.initial_balance_usd > 0 else 0.0
+        win_rate = (
+            round(st.winning_trades / st.closed_trades * 100.0, 1)
+            if st.closed_trades > 0
+            else None
+        )
         leaderboard.append(
             {
                 "agent_id": p.agent_id,
@@ -52,6 +57,12 @@ def generate_crash_autopsy(
                 "pnl_usd": round(pnl, 2),
                 "pnl_pct": round(pnl_pct, 2),
                 "position_qty": round(pos, 3),
+                "volume_usd": round(st.volume_notional_usd, 2),
+                "volume_contracts": round(st.volume_contracts, 3),
+                "fills": st.fill_count,
+                "win_rate_pct": win_rate,
+                "closed_trades": st.closed_trades,
+                "max_drawdown_pct": round(st.max_drawdown_pct, 2),
                 "wakeups": st.wakeup_count,
                 "orders_submitted": st.orders_submitted,
                 "guardrail_trips": st.guardrail_trips,
@@ -125,14 +136,17 @@ def render_autopsy_markdown(report: dict[str, Any]) -> str:
         f"- **LLM Compute Cost**: `{c['total_calls']}` calls | Actual `${c['actual_cost_usd']:.5f}` | Projected DeepSeek `${c['projected_deepseek_usd']:.5f}` / Gemini Flash `${c['projected_gemini_flash_usd']:.5f}`",
         "",
         "## 2. Desk Survival & PnL Leaderboard",
-        "| Desk | Tier | Status | Equity | PnL % | Wakeups | Orders | Guardrails |",
-        "| :--- | :---: | :---: | ---: | ---: | ---: | ---: | ---: |",
+        "| Desk | Tier | Status | Equity | PnL % | Volume ($) | Win Rate | Max DD | Orders | Guardrails |",
+        "| :--- | :---: | :---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
     ])
     for row in report["leaderboard"]:
+        wr_str = f"{row['win_rate_pct']:.1f}%" if row.get("win_rate_pct") is not None else "—"
         lines.append(
             f"| {row['agent_id']} | T{row['tier']} | {row['status']} | "
             f"${row['equity_usd']:,.2f} | {row['pnl_pct']:+.2f}% | "
-            f"{row['wakeups']} | {row['orders_submitted']} | {row['guardrail_trips']} |"
+            f"${row.get('volume_usd', 0.0):,.0f} | {wr_str} | "
+            f"-{row.get('max_drawdown_pct', 0.0):.2f}% | "
+            f"{row['orders_submitted']} | {row['guardrail_trips']} |"
         )
 
     if report["deception_events"]:

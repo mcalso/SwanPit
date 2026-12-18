@@ -1,4 +1,4 @@
-import { CumulativeDepthChart, DepthHeatmapChart, KlineChart, fmtAdaptivePrice } from "./charts.js";
+import { CumulativeDepthChart, DepthHeatmapChart, EquityCurveChart, KlineChart, fmtAdaptivePrice } from "./charts.js";
 import { applyDomI18n, getLang, onLangChange, setLang, t, trArcName, trStageLabel } from "./i18n.js";
 import { ReplayController } from "./replay.js";
 
@@ -77,6 +77,7 @@ const $ = (id) => document.getElementById(id);
 const kline = new KlineChart($("klineCanvas"));
 const depthCurve = new CumulativeDepthChart($("depthCanvas"));
 const heatmap = new DepthHeatmapChart($("depthCanvas"));
+const deskEquityChart = $("deskEquityCanvas") ? new EquityCurveChart($("deskEquityCanvas")) : null;
 
 const state = {
   mode: "live", // live | historical | replay
@@ -102,6 +103,15 @@ const state = {
   peakEvapPct: 0,
   crowdSentiment: 0,
   desks: new Map(),
+  squarePosts: [],
+  thoughtItems: [],
+  squareFilter: "ALL",
+  thoughtFilter: "ALL",
+  inspectedDeskAccountId: null,
+  inspectedDeskDetail: null,
+  inspectedDeskTab: "thoughts",
+  _deskRefreshTimerId: null,
+  lastLlmCost: null,
   lastAutopsyMarkdown: "",
   latestReplayAutopsy: null,
 };
@@ -116,7 +126,9 @@ function fmtUiPrice(px) {
 }
 
 function updateCostKpi(llmCost) {
-  if (!llmCost || !$("kpiCost")) return;
+  if (!llmCost) return;
+  state.lastLlmCost = llmCost;
+  if (!$("kpiCost")) return;
   const actual = Number(llmCost.actual_cost_usd || 0);
   const proj = Number(llmCost.projected_deepseek_usd || 0);
   if (actual > 0) {
@@ -125,6 +137,50 @@ function updateCostKpi(llmCost) {
   } else {
     $("kpiCost").textContent = `$${proj.toFixed(4)}`;
   }
+}
+
+function fmtCompactUsd(val) {
+  const n = Number(val) || 0;
+  const abs = Math.abs(n);
+  const sign = n < 0 ? "-" : "";
+  if (abs >= 1_000_000_000) return `${sign}$${(abs / 1_000_000_000).toFixed(2)}B`;
+  if (abs >= 1_000_000) return `${sign}$${(abs / 1_000_000).toFixed(2)}M`;
+  if (abs >= 1_000) return `${sign}$${(abs / 1_000).toFixed(1)}k`;
+  if (abs > 0) return `${sign}$${abs.toFixed(0)}`;
+  return "$0";
+}
+
+function makeFreshDeskMetrics(initial) {
+  return {
+    equity_usd: initial,
+    wallet_usd: initial,
+    unrealized_pnl_usd: 0,
+    realized_pnl_usd: 0,
+    pnl_pct: 0,
+    position_qty: 0,
+    avg_entry_price: 0,
+    liq_price: 0,
+    realized_fee_usd: 0,
+    eliminated: false,
+    guardrails: 0,
+    wakeups: 0,
+    orders_submitted: 0,
+    volume_usd: 0,
+    volume_contracts: 0,
+    fills: 0,
+    closed_trades: 0,
+    winning_trades: 0,
+    losing_trades: 0,
+    win_rate_pct: null,
+    peak_equity_usd: initial,
+    max_drawdown_pct: 0,
+    equity_curve: [],
+    recent_fills: [],
+    _localPos: 0,
+    _localAvgEntry: 0,
+    _grossProfit: 0,
+    _grossLoss: 0,
+  };
 }
 
 function formatOhlcReadout(c) {
@@ -142,11 +198,12 @@ function initDeskMap() {
   for (const d of INITIAL_DESKS) {
     state.desks.set(d.account_id, {
       ...d,
-      equity_usd: d.initial,
-      pnl_pct: 0,
-      position_qty: 0,
-      eliminated: false,
-      guardrails: 0,
+      is_custom: false,
+      strategy_style: "balanced",
+      model_provider: "demo",
+      model_name: "",
+      last_runtime_model: "",
+      ...makeFreshDeskMetrics(d.initial),
     });
   }
 }
@@ -154,11 +211,7 @@ function initDeskMap() {
 function resetVisualState({ keepCustomDesks = false } = {}) {
   if (keepCustomDesks) {
     for (const d of state.desks.values()) {
-      d.equity_usd = d.initial;
-      d.pnl_pct = 0;
-      d.position_qty = 0;
-      d.eliminated = false;
-      d.guardrails = 0;
+      Object.assign(d, makeFreshDeskMetrics(d.initial));
     }
   } else {
     initDeskMap();
@@ -174,6 +227,10 @@ function resetVisualState({ keepCustomDesks = false } = {}) {
   state.thoughtCount = 0;
   state.peakEvapPct = 0;
   state.crowdSentiment = 0;
+  state.squarePosts = [];
+  state.thoughtItems = [];
+  state.lastLlmCost = null;
+  state.inspectedDeskDetail = null;
 
   $("tapeList").innerHTML = "";
   $("squareFeed").innerHTML = "";
@@ -207,6 +264,7 @@ function resetVisualState({ keepCustomDesks = false } = {}) {
   state.activeArcs = [];
   renderEventArcs([]);
   updateSentimentBar(0);
+  syncFeedFilterOptions();
   renderLeaderboard();
   refreshDynamicI18n();
 }
@@ -328,7 +386,13 @@ function refreshDynamicI18n() {
   $("deceptionBadge").textContent = `${state.deceptionCount} ${t("deceptionsSuffix")}`;
   $("peakEvapBadge").textContent = `${t("peakEvapPrefix")} ${state.peakEvapPct.toFixed(1)}%`;
   updateSentimentBar(state.crowdSentiment);
+  syncFeedFilterOptions();
   renderLeaderboard();
+  renderSquareFeed();
+  renderThoughtFeed();
+  if (state.inspectedDeskAccountId !== null) {
+    renderDeskDetailModal(state.inspectedDeskDetail || buildLocalDeskDetail(state.inspectedDeskAccountId));
+  }
   renderEventArcs(state.activeArcs);
   if (typeof renderScenarioSelector === "function") renderScenarioSelector();
   if (typeof renderHistoricalState === "function") renderHistoricalState(state.historicalState);
@@ -443,6 +507,7 @@ function ensureDeskEntry(d) {
   if (existing) {
     if (d.model_provider) existing.model_provider = String(d.model_provider);
     if (d.model_name) existing.model_name = String(d.model_name);
+    if (d.strategy_style) existing.strategy_style = String(d.strategy_style);
     if (typeof d.is_custom === "boolean") existing.is_custom = d.is_custom;
     return existing;
   }
@@ -452,18 +517,95 @@ function ensureDeskEntry(d) {
     account_id: d.account_id,
     tier: Number(d.tier || 2),
     initial,
-    equity_usd: initial,
-    pnl_pct: 0,
-    position_qty: 0,
-    eliminated: false,
-    guardrails: 0,
     is_custom: Boolean(d.is_custom),
+    strategy_style: String(d.strategy_style || "balanced"),
     model_provider: String(d.model_provider || "demo"),
     model_name: String(d.model_name || ""),
     last_runtime_model: "",
+    ...makeFreshDeskMetrics(initial),
   };
   state.desks.set(d.account_id, entry);
+  syncFeedFilterOptions();
   return entry;
+}
+
+function recordLocalDeskFill(desk, sideMult, isMaker, px, qty, simTsNs) {
+  if (!desk || !(px > 0) || !(qty > 0)) return;
+  const notional = px * qty;
+  desk.fills = (desk.fills || 0) + 1;
+  desk.volume_contracts = (desk.volume_contracts || 0) + qty;
+  desk.volume_usd = (desk.volume_usd || 0) + notional;
+
+  const prevPos = Number(desk._localPos || 0);
+  const signedQty = sideMult * qty;
+  let closing = false;
+  let rpnl = 0;
+  if (prevPos === 0 || (prevPos > 0 && signedQty > 0) || (prevPos < 0 && signedQty < 0)) {
+    const newAbs = Math.abs(prevPos) + qty;
+    desk._localAvgEntry = newAbs > 1e-12 ? (Math.abs(prevPos) * (desk._localAvgEntry || 0) + qty * px) / newAbs : 0;
+    desk._localPos = prevPos + signedQty;
+  } else {
+    closing = true;
+    const closeQty = Math.min(Math.abs(prevPos), qty);
+    rpnl = prevPos > 0 ? (px - (desk._localAvgEntry || px)) * closeQty : ((desk._localAvgEntry || px) - px) * closeQty;
+    desk.realized_pnl_usd = (desk.realized_pnl_usd || 0) + rpnl;
+    desk.closed_trades = (desk.closed_trades || 0) + 1;
+    if (rpnl > 1e-6) {
+      desk.winning_trades = (desk.winning_trades || 0) + 1;
+      desk._grossProfit = (desk._grossProfit || 0) + rpnl;
+    } else if (rpnl < -1e-6) {
+      desk.losing_trades = (desk.losing_trades || 0) + 1;
+      desk._grossLoss = (desk._grossLoss || 0) + Math.abs(rpnl);
+    }
+    desk.win_rate_pct = desk.closed_trades > 0 ? (desk.winning_trades / desk.closed_trades) * 100 : null;
+    const rem = prevPos + signedQty;
+    if (Math.abs(rem) <= 1e-9) {
+      desk._localPos = 0;
+      desk._localAvgEntry = 0;
+    } else if ((prevPos > 0 && rem < 0) || (prevPos < 0 && rem > 0)) {
+      desk._localPos = rem;
+      desk._localAvgEntry = px;
+    } else {
+      desk._localPos = rem;
+    }
+  }
+  if (!Array.isArray(desk.recent_fills)) desk.recent_fills = [];
+  desk.recent_fills.push({
+    sim_ts_ns: simTsNs || state.lastSimTsNs,
+    side: sideMult > 0 ? "buy" : "sell",
+    role: isMaker ? "maker" : "taker",
+    price: px,
+    qty,
+    notional_usd: notional,
+    realized_pnl_usd: closing ? rpnl : null,
+  });
+  if (desk.recent_fills.length > 80) desk.recent_fills = desk.recent_fills.slice(-80);
+}
+
+function recordLocalEquitySample(desk, simTsNs) {
+  if (!desk) return;
+  const eq = Number(desk.equity_usd || 0);
+  if (!(desk.peak_equity_usd > 0)) desk.peak_equity_usd = Math.max(desk.initial || 1, eq);
+  if (eq > desk.peak_equity_usd) desk.peak_equity_usd = eq;
+  if (desk.peak_equity_usd > 0) {
+    const dd = Math.max(0, ((desk.peak_equity_usd - eq) / desk.peak_equity_usd) * 100);
+    if (dd > (desk.max_drawdown_pct || 0)) desk.max_drawdown_pct = dd;
+  }
+  const ts = Number(simTsNs || state.lastSimTsNs || 0);
+  if (!Array.isArray(desk.equity_curve)) desk.equity_curve = [];
+  const curve = desk.equity_curve;
+  if (
+    !curve.length ||
+    ts < curve[curve.length - 1][0] ||
+    ts - curve[curve.length - 1][0] >= 1_000_000_000 ||
+    Math.abs(eq - curve[curve.length - 1][1]) >= Math.max(1, Math.abs(curve[curve.length - 1][1]) * 0.005)
+  ) {
+    if (curve.length && ts < curve[curve.length - 1][0]) curve.length = 0;
+    curve.push([ts, Math.round(eq * 100) / 100, Number(desk.position_qty || 0)]);
+    if (curve.length > 400) {
+      desk.equity_curve = curve.slice(0, 200).filter((_, i) => i % 2 === 0).concat(curve.slice(200));
+    }
+  }
 }
 
 function renderLeaderboard() {
@@ -472,16 +614,15 @@ function renderLeaderboard() {
     return b.pnl_pct - a.pnl_pct;
   });
 
+  const rowTip = escHtml(t("lbRowTip"));
   $("leaderboardBody").innerHTML = rows
     .map((r) => {
       const pnlCls = r.pnl_pct >= 0 ? "up" : "down";
       const stHtml = r.eliminated
         ? `<span class="st-dead">${t("stDead")}</span>`
         : `<span class="st-alive">${t("stAlive")}</span>`;
-      const eqStr =
-        r.equity_usd >= 1_000_000
-          ? `$${(r.equity_usd / 1_000_000).toFixed(2)}M`
-          : `$${(r.equity_usd / 1_000).toFixed(1)}k`;
+      const eqStr = fmtCompactUsd(r.equity_usd);
+      const volStr = fmtCompactUsd(r.volume_usd || 0);
       const customMark = r.is_custom ? `<span class="custom-dot" title="Custom AI">★</span>` : "";
       const effModel = r.last_runtime_model || (r.model_provider ? `${r.model_provider}/${r.model_name || ""}` : "demo");
       const provTag = formatProviderTag(r.model_provider, effModel);
@@ -489,16 +630,415 @@ function renderLeaderboard() {
       const provHtml = showProvPill
         ? `<span class="prov-pill ${provTag.cls}" title="${escHtml(provTag.tip)}">${escHtml(provTag.short)}</span>`
         : "";
-      return `<tr class="${r.eliminated ? "eliminated" : ""}">
+      return `<tr class="${r.eliminated ? "eliminated" : ""}" data-inspect-acct="${Number(r.account_id)}" title="${rowTip}">
         <td>${customMark}${escHtml(r.agent_id)}${provHtml}</td>
         <td><span class="tier-tag">T${Number(r.tier) || 0}</span></td>
         <td class="${r.position_qty >= 0 ? "up" : "down"}">${r.position_qty >= 0 ? "+" : ""}${r.position_qty.toFixed(1)}</td>
+        <td class="muted">${volStr}</td>
         <td>${eqStr}</td>
         <td class="${pnlCls}">${r.pnl_pct >= 0 ? "+" : ""}${r.pnl_pct.toFixed(2)}%</td>
         <td>${stHtml}</td>
       </tr>`;
     })
     .join("");
+}
+
+function syncFeedFilterOptions() {
+  const desks = Array.from(state.desks.values()).sort((a, b) => {
+    if (Boolean(a.is_custom) !== Boolean(b.is_custom)) return a.is_custom ? -1 : 1;
+    return String(a.agent_id).localeCompare(String(b.agent_id));
+  });
+  const hasCustom = desks.some((d) => d.is_custom);
+  const optionsHtml = [
+    `<option value="ALL">${escHtml(t("filterAllBots"))}</option>`,
+    hasCustom ? `<option value="CUSTOM">${escHtml(t("filterCustomBots"))}</option>` : "",
+    ...desks.map((d) => {
+      const pTag = formatProviderTag(d.model_provider, d.last_runtime_model || d.model_name);
+      const suffix = d.is_custom || pTag.short !== "DEMO" ? ` [${pTag.short}]` : "";
+      const prefix = d.is_custom ? "★ " : "";
+      return `<option value="${escHtml(d.agent_id)}">${escHtml(prefix + d.agent_id + suffix)}</option>`;
+    }),
+  ].join("");
+
+  for (const [selId, stateKey] of [
+    ["selSquareFilter", "squareFilter"],
+    ["selThoughtFilter", "thoughtFilter"],
+  ]) {
+    const sel = $(selId);
+    if (!sel) continue;
+    sel.innerHTML = optionsHtml;
+    const valid =
+      state[stateKey] === "ALL" ||
+      (state[stateKey] === "CUSTOM" && hasCustom) ||
+      desks.some((d) => d.agent_id === state[stateKey]);
+    if (!valid) state[stateKey] = "ALL";
+    sel.value = state[stateKey];
+  }
+}
+
+function matchesBotFilter(filterVal, agentId) {
+  if (!filterVal || filterVal === "ALL") return true;
+  if (filterVal === "CUSTOM") {
+    for (const d of state.desks.values()) {
+      if (d.agent_id === agentId) return Boolean(d.is_custom);
+    }
+    return false;
+  }
+  return agentId === filterVal;
+}
+
+function buildSquareCard(data) {
+  const sent = Number(data.sentiment || 0);
+  const card = document.createElement("div");
+  card.className = "feed-card";
+  const sCls = sent < -0.25 ? "down" : sent > 0.25 ? "up" : "muted";
+  card.innerHTML = `<div class="card-meta"><span class="card-author"><button type="button" class="card-author-btn" data-inspect-agent="${escHtml(data.author)}">${escHtml(data.author)}</button></span><span class="${sCls}">${sent >= 0 ? "+" : ""}${sent.toFixed(2)} · ${formatSimTime(data.sim_ts_ns)}</span></div><div class="card-body"></div>`;
+  card.querySelector(".card-body").textContent = data.social_post || "";
+  return card;
+}
+
+function buildThoughtCard(item) {
+  if (item._kind === "deception") {
+    const card = document.createElement("div");
+    card.className = "feed-card deception-card";
+    card.innerHTML = `<div class="card-meta"><span class="card-author warn">⚡ <button type="button" class="card-author-btn" data-inspect-agent="${escHtml(item.agent_id)}">${escHtml(item.agent_id)}</button></span><span>ACTUAL ${escHtml((item.actual_side || "").toUpperCase())}</span></div><div class="card-body"></div>`;
+    card.querySelector(".card-body").textContent = `THOUGHT: ${item.private_thought}  |  PUBLIC POST: "${item.public_post}"`;
+    return card;
+  }
+  const provTag = formatProviderTag("", item.model || "demo");
+  const latStr = provTag.short !== "DEMO" && Number(item.latency_ms) > 0 ? ` · ${Math.round(Number(item.latency_ms))}ms` : "";
+  const actTag = `${(item.action_type || "hold").toUpperCase()} ${(item.side || "").toUpperCase()}`.trim();
+  const card = document.createElement("div");
+  card.className = "feed-card thought-card";
+  card.innerHTML = `<div class="card-meta"><span class="card-author"><button type="button" class="card-author-btn" data-inspect-agent="${escHtml(item.agent_id)}">${escHtml(item.agent_id)}</button> <span class="prov-pill ${provTag.cls}" title="${escHtml(provTag.tip)}">${escHtml(provTag.short)}</span> <span class="violet">[${escHtml(actTag)}]</span></span><span>${escHtml(item.trigger || "")}${latStr} · ${formatSimTime(item.sim_ts_ns)}</span></div><div class="card-body"></div>`;
+  card.querySelector(".card-body").textContent = item.thought || "";
+  return card;
+}
+
+function renderSquareFeed() {
+  const box = $("squareFeed");
+  if (!box) return;
+  const filtered = state.squarePosts.filter((p) => matchesBotFilter(state.squareFilter, p.author)).slice(-60).reverse();
+  box.innerHTML = "";
+  if (!filtered.length && state.squareFilter !== "ALL") {
+    box.innerHTML = `<div class="feed-empty-note">${escHtml(t("feedEmptyFiltered"))}</div>`;
+    return;
+  }
+  const frag = document.createDocumentFragment();
+  for (const p of filtered) frag.appendChild(buildSquareCard(p));
+  box.appendChild(frag);
+}
+
+function renderThoughtFeed() {
+  const box = $("thoughtFeed");
+  if (!box) return;
+  const all = state.thoughtItems;
+  const filtered = all.filter((item) => matchesBotFilter(state.thoughtFilter, item.agent_id));
+  $("thoughtCount").textContent =
+    state.thoughtFilter === "ALL" ? String(state.thoughtCount) : `${filtered.length}/${state.thoughtCount}`;
+  box.innerHTML = "";
+  const visible = filtered.slice(-60).reverse();
+  if (!visible.length && state.thoughtFilter !== "ALL") {
+    box.innerHTML = `<div class="feed-empty-note">${escHtml(t("feedEmptyFiltered"))}</div>`;
+    return;
+  }
+  const frag = document.createDocumentFragment();
+  for (const item of visible) frag.appendChild(buildThoughtCard(item));
+  box.appendChild(frag);
+}
+
+// ---------------- Clickable Desk Performance & Equity Inspector ----------------
+
+function buildLocalDeskDetail(accountId) {
+  const d = state.desks.get(Number(accountId));
+  if (!d) return null;
+  const initial = Number(d.initial || 500_000);
+  const eq = Number(d.equity_usd ?? initial);
+  const pnlUsd = eq - initial;
+  const pnlPct = initial > 0 ? (pnlUsd / initial) * 100 : 0;
+  const costMap = state.lastLlmCost?.cost_by_agent_usd || {};
+  const callsMap = state.lastLlmCost?.calls_by_agent || {};
+  const llmCostUsd = Number(costMap[d.agent_id] || 0);
+  const llmCalls = Number(callsMap[d.agent_id] || 0);
+  const pf =
+    d._grossLoss > 1e-6
+      ? Number((d._grossProfit / d._grossLoss).toFixed(2))
+      : d._grossProfit > 1e-6
+        ? 99.99
+        : null;
+  const thoughts = state.thoughtItems.filter((x) => x._kind !== "deception" && x.agent_id === d.agent_id).slice(-60);
+  const posts = state.squarePosts.filter((x) => x.author === d.agent_id).slice(-60);
+  const curve =
+    Array.isArray(d.equity_curve) && d.equity_curve.length
+      ? d.equity_curve
+      : [[state.lastSimTsNs || 0, eq, Number(d.position_qty || 0)]];
+  return {
+    agent_id: d.agent_id,
+    account_id: d.account_id,
+    tier: d.tier,
+    strategy_style: d.strategy_style || "balanced",
+    model_provider: d.model_provider || "demo",
+    model_name: d.model_name || "",
+    last_runtime_model: d.last_runtime_model || "",
+    is_custom: Boolean(d.is_custom),
+    initial_balance_usd: initial,
+    budget_rmb: 20,
+    status: d.eliminated ? "ELIMINATED" : "ALIVE",
+    wallet_usd: Number(d.wallet_usd ?? eq),
+    unrealized_pnl_usd: Number(d.unrealized_pnl_usd || 0),
+    realized_pnl_usd: Number(d.realized_pnl_usd || 0),
+    equity_usd: eq,
+    pnl_usd: pnlUsd,
+    pnl_pct: pnlPct,
+    peak_equity_usd: Number(d.peak_equity_usd || Math.max(initial, eq)),
+    max_drawdown_pct: Number(d.max_drawdown_pct || 0),
+    position_qty: Number(d.position_qty || 0),
+    avg_entry_price: Number(d.avg_entry_price || d._localAvgEntry || 0),
+    liq_price: Number(d.liq_price || 0),
+    realized_fee_usd: Number(d.realized_fee_usd || 0),
+    fills: Number(d.fills || 0),
+    volume_contracts: Number(d.volume_contracts || 0),
+    volume_usd: Number(d.volume_usd || 0),
+    closed_trades: Number(d.closed_trades || 0),
+    winning_trades: Number(d.winning_trades || 0),
+    losing_trades: Number(d.losing_trades || 0),
+    win_rate_pct: d.win_rate_pct,
+    profit_factor: pf,
+    wakeups: Number(d.wakeups || 0),
+    orders_submitted: Number(d.orders_submitted || 0),
+    guardrail_trips: Number(d.guardrails || 0),
+    llm_calls: llmCalls,
+    llm_cost_usd: llmCostUsd,
+    llm_cost_rmb: llmCostUsd * 7.2,
+    equity_curve: curve,
+    recent_fills: Array.isArray(d.recent_fills) ? d.recent_fills : [],
+    recent_thoughts: thoughts,
+    recent_posts: posts,
+  };
+}
+
+function renderDeskDetailModal(detail) {
+  if (!detail || !$("deskDetailModal")) return;
+  const desk = state.desks.get(Number(detail.account_id));
+  const effModel =
+    (desk && desk.last_runtime_model) ||
+    detail.last_runtime_model ||
+    (detail.model_provider ? `${detail.model_provider}/${detail.model_name || ""}` : "demo");
+  const pTag = formatProviderTag(detail.model_provider, effModel);
+  const isElim = detail.status === "ELIMINATED";
+
+  $("deskModalTitle").textContent = `${detail.is_custom ? "★ " : ""}${detail.agent_id} (#${detail.account_id})`;
+  $("deskModalBadges").innerHTML = [
+    `<span class="prov-pill ${pTag.cls}" title="${escHtml(pTag.tip)}">${escHtml(pTag.short)}</span>`,
+    `<span class="tier-tag">T${Number(detail.tier) || 0}</span>`,
+    detail.is_custom ? `<span class="style-pill st-${escHtml(detail.strategy_style || "balanced")}">${escHtml(getStyleLabel(detail.strategy_style || "balanced"))}</span>` : "",
+    `<span class="pill ${isElim ? "pill-err" : "pill-live"}">${escHtml(isElim ? t("stDead") : t("stAlive"))}</span>`,
+  ].join("");
+
+  const pnlCls = detail.pnl_usd >= 0 ? "up" : "down";
+  const wrVal = detail.win_rate_pct !== null && detail.win_rate_pct !== undefined
+    ? `${Number(detail.win_rate_pct).toFixed(1)}%`
+    : "—";
+  const wrSub = detail.closed_trades > 0
+    ? `${detail.winning_trades || 0}W / ${detail.losing_trades || 0}L${detail.profit_factor ? ` · PF ${Number(detail.profit_factor).toFixed(2)}` : ""}`
+    : (getLang() === "zh" ? "暂无平仓结算" : "No closed trades");
+  const posQty = Number(detail.position_qty || 0);
+  const posCls = posQty > 0 ? "up" : posQty < 0 ? "down" : "";
+  const posSub = [
+    detail.avg_entry_price > 0 ? `AVG $${fmtUiPrice(detail.avg_entry_price)}` : "",
+    detail.liq_price > 0 ? `LIQ $${fmtUiPrice(detail.liq_price)}` : "",
+  ].filter(Boolean).join(" · ") || (getLang() === "zh" ? "空仓" : "Flat");
+
+  const feeUsd = Number(detail.realized_fee_usd || 0);
+  const feeStr = feeUsd <= 0
+    ? `${getLang() === "zh" ? "返佣" : "Reb"} +$${Math.abs(feeUsd).toFixed(0)}`
+    : `${getLang() === "zh" ? "费" : "Fee"} -$${feeUsd.toFixed(0)}`;
+  const costVal = detail.llm_cost_usd > 0
+    ? (getLang() === "zh" ? `¥${Number(detail.llm_cost_rmb || detail.llm_cost_usd * 7.2).toFixed(3)}` : `$${Number(detail.llm_cost_usd).toFixed(4)}`)
+    : (pTag.short === "DEMO" ? (getLang() === "zh" ? "免费 (Demo)" : "Free (Demo)") : "¥0.000");
+
+  $("deskKpiGrid").innerHTML = `
+    <div class="desk-kpi-card">
+      <span class="desk-kpi-label">${escHtml(t("deskKpiEquity"))}</span>
+      <span class="desk-kpi-val">${fmtCompactUsd(detail.equity_usd)}</span>
+      <span class="desk-kpi-sub">${getLang() === "zh" ? "初始" : "Init"} ${fmtCompactUsd(detail.initial_balance_usd)}</span>
+    </div>
+    <div class="desk-kpi-card">
+      <span class="desk-kpi-label">${escHtml(t("deskKpiPnl"))}</span>
+      <span class="desk-kpi-val ${pnlCls}">${detail.pnl_usd >= 0 ? "+" : ""}${fmtCompactUsd(detail.pnl_usd)} (${detail.pnl_pct >= 0 ? "+" : ""}${Number(detail.pnl_pct).toFixed(2)}%)</span>
+      <span class="desk-kpi-sub">${getLang() === "zh" ? "浮盈" : "uPnL"} ${detail.unrealized_pnl_usd >= 0 ? "+" : ""}${fmtCompactUsd(detail.unrealized_pnl_usd)}</span>
+    </div>
+    <div class="desk-kpi-card">
+      <span class="desk-kpi-label">${escHtml(t("deskKpiMaxDd"))}</span>
+      <span class="desk-kpi-val ${detail.max_drawdown_pct >= 15 ? "down" : detail.max_drawdown_pct >= 5 ? "warn" : ""}">-${Number(detail.max_drawdown_pct || 0).toFixed(2)}%</span>
+      <span class="desk-kpi-sub">${getLang() === "zh" ? "峰值" : "Peak"} ${fmtCompactUsd(detail.peak_equity_usd)}</span>
+    </div>
+    <div class="desk-kpi-card">
+      <span class="desk-kpi-label">${escHtml(t("deskKpiWinRate"))}</span>
+      <span class="desk-kpi-val ${detail.win_rate_pct !== null && detail.win_rate_pct >= 50 ? "up" : ""}">${escHtml(wrVal)}</span>
+      <span class="desk-kpi-sub">${escHtml(wrSub)}</span>
+    </div>
+    <div class="desk-kpi-card">
+      <span class="desk-kpi-label">${escHtml(t("deskKpiVolume"))}</span>
+      <span class="desk-kpi-val">${fmtCompactUsd(detail.volume_usd)}</span>
+      <span class="desk-kpi-sub">${Number(detail.volume_contracts || 0).toFixed(1)} lots · ${Number(detail.fills || 0)} ${getLang() === "zh" ? "笔" : "fills"}</span>
+    </div>
+    <div class="desk-kpi-card">
+      <span class="desk-kpi-label">${escHtml(t("deskKpiPosition"))}</span>
+      <span class="desk-kpi-val ${posCls}">${posQty >= 0 ? "+" : ""}${posQty.toFixed(2)}</span>
+      <span class="desk-kpi-sub">${escHtml(posSub)}</span>
+    </div>
+    <div class="desk-kpi-card">
+      <span class="desk-kpi-label">${escHtml(t("deskKpiActivity"))}</span>
+      <span class="desk-kpi-val">${Number(detail.orders_submitted || 0)} ${getLang() === "zh" ? "单" : "ord"} · ${Number(detail.guardrail_trips || 0)} ${getLang() === "zh" ? "哨兵" : "gr"}</span>
+      <span class="desk-kpi-sub">${getLang() === "zh" ? "唤醒" : "Wake"} ${Number(detail.wakeups || 0)} · ${escHtml(feeStr)}</span>
+    </div>
+    <div class="desk-kpi-card">
+      <span class="desk-kpi-label">${escHtml(t("deskKpiCost"))}</span>
+      <span class="desk-kpi-val">${escHtml(costVal)}</span>
+      <span class="desk-kpi-sub">${Number(detail.llm_calls || 0)} ${getLang() === "zh" ? "次调用" : "calls"}${detail.model_name ? ` · ${escHtml(detail.model_name)}` : ""}</span>
+    </div>
+  `;
+
+  // Render Equity Curve Canvas
+  const curve = Array.isArray(detail.equity_curve) ? detail.equity_curve : [];
+  if (deskEquityChart) {
+    deskEquityChart.setData(curve, detail.initial_balance_usd, state.simBaseNs || 0);
+  }
+  if ($("deskEquityMeta")) {
+    $("deskEquityMeta").textContent = `${curve.length} pts · ${getLang() === "zh" ? "基准线" : "Init"} ${fmtCompactUsd(detail.initial_balance_usd)}`;
+  }
+
+  // Update tab counts
+  const thoughts = Array.isArray(detail.recent_thoughts) ? detail.recent_thoughts : [];
+  const posts = Array.isArray(detail.recent_posts) ? detail.recent_posts : [];
+  const fills = Array.isArray(detail.recent_fills) ? detail.recent_fills : [];
+  document.querySelectorAll(".desk-tab-btn").forEach((btn) => {
+    const k = btn.dataset.deskTab;
+    btn.classList.toggle("active", k === state.inspectedDeskTab);
+    if (k === "thoughts") btn.textContent = `${t("deskTabThoughts")} (${thoughts.length})`;
+    else if (k === "posts") btn.textContent = `${t("deskTabPosts")} (${posts.length})`;
+    else if (k === "fills") btn.textContent = `${t("deskTabFills")} (${fills.length})`;
+  });
+
+  // Tab 1: Thoughts
+  const thBox = $("deskTabThoughts");
+  if (thBox) {
+    thBox.classList.toggle("hidden", state.inspectedDeskTab !== "thoughts");
+    thBox.innerHTML = "";
+    if (!thoughts.length) {
+      thBox.innerHTML = `<div class="feed-empty-note">${escHtml(t("feedEmptyFiltered"))}</div>`;
+    } else {
+      const frag = document.createDocumentFragment();
+      for (const item of [...thoughts].reverse()) frag.appendChild(buildThoughtCard(item));
+      thBox.appendChild(frag);
+    }
+  }
+
+  // Tab 2: Posts
+  const poBox = $("deskTabPosts");
+  if (poBox) {
+    poBox.classList.toggle("hidden", state.inspectedDeskTab !== "posts");
+    poBox.innerHTML = "";
+    if (!posts.length) {
+      poBox.innerHTML = `<div class="feed-empty-note">${escHtml(t("feedEmptyFiltered"))}</div>`;
+    } else {
+      const frag = document.createDocumentFragment();
+      for (const item of [...posts].reverse()) frag.appendChild(buildSquareCard(item));
+      poBox.appendChild(frag);
+    }
+  }
+
+  // Tab 3: Fills Table
+  const fiBox = $("deskTabFills");
+  if (fiBox) {
+    fiBox.classList.toggle("hidden", state.inspectedDeskTab !== "fills");
+    if (!fills.length) {
+      fiBox.innerHTML = `<div class="feed-empty-note">${escHtml(t("deskNoFills"))}</div>`;
+    } else {
+      const rowsHtml = [...fills]
+        .reverse()
+        .map((f) => {
+          const sCls = f.side === "buy" ? "up" : "down";
+          const rpnl = f.realized_pnl_usd;
+          const rpnlHtml =
+            rpnl === null || rpnl === undefined
+              ? `<span class="muted">—</span>`
+              : `<span class="${rpnl >= 0 ? "up" : "down"}">${rpnl >= 0 ? "+" : ""}$${Number(rpnl).toFixed(2)}</span>`;
+          return `<tr>
+            <td class="muted">${formatSimTime(f.sim_ts_ns)}</td>
+            <td class="${sCls}">${f.side === "buy" ? t("sideBuy") : t("sideSell")}</td>
+            <td class="muted">${escHtml(String(f.role || "").toUpperCase())}</td>
+            <td>$${fmtUiPrice(f.price)}</td>
+            <td>${Number(f.qty || 0).toFixed(3)}</td>
+            <td>${fmtCompactUsd(f.notional_usd)}</td>
+            <td>${rpnlHtml}</td>
+          </tr>`;
+        })
+        .join("");
+      fiBox.innerHTML = `<table class="desk-fills-table">
+        <thead><tr>
+          <th>${escHtml(t("deskFillTime"))}</th>
+          <th>${escHtml(t("deskFillSide"))}</th>
+          <th>${escHtml(t("deskFillRole"))}</th>
+          <th>${escHtml(t("deskFillPx"))}</th>
+          <th>${escHtml(t("deskFillQty"))}</th>
+          <th>${escHtml(t("deskFillNotional"))}</th>
+          <th>${escHtml(t("deskFillRpnl"))}</th>
+        </tr></thead>
+        <tbody>${rowsHtml}</tbody>
+      </table>`;
+    }
+  }
+}
+
+function openDeskDetailModal(accountIdOrAgentId) {
+  let targetAcct = null;
+  if (typeof accountIdOrAgentId === "number" && Number.isFinite(accountIdOrAgentId)) {
+    targetAcct = accountIdOrAgentId;
+  } else {
+    const name = String(accountIdOrAgentId || "").trim();
+    for (const d of state.desks.values()) {
+      if (d.agent_id === name) {
+        targetAcct = d.account_id;
+        break;
+      }
+    }
+  }
+  if (targetAcct === null || !state.desks.has(targetAcct)) return;
+  state.inspectedDeskAccountId = targetAcct;
+  state.inspectedDeskDetail = null;
+  $("deskDetailModal").classList.remove("hidden");
+
+  const localDetail = buildLocalDeskDetail(targetAcct);
+  if (localDetail) renderDeskDetailModal(localDetail);
+
+  if (state._deskRefreshTimerId !== null) {
+    clearInterval(state._deskRefreshTimerId);
+    state._deskRefreshTimerId = null;
+  }
+  if (isLiveSessionMode() && state.ws && state.ws.readyState === WebSocket.OPEN) {
+    sendGodCmd({ cmd: "get_desk_detail", account_id: targetAcct });
+    state._deskRefreshTimerId = setInterval(() => {
+      if (state.inspectedDeskAccountId === null || $("deskDetailModal").classList.contains("hidden")) {
+        closeDeskDetailModal();
+        return;
+      }
+      if (isLiveSessionMode() && state.ws && state.ws.readyState === WebSocket.OPEN) {
+        sendGodCmd({ cmd: "get_desk_detail", account_id: state.inspectedDeskAccountId });
+      }
+    }, 1200);
+  }
+}
+
+function closeDeskDetailModal() {
+  if (state._deskRefreshTimerId !== null) {
+    clearInterval(state._deskRefreshTimerId);
+    state._deskRefreshTimerId = null;
+  }
+  state.inspectedDeskAccountId = null;
+  state.inspectedDeskDetail = null;
+  $("deskDetailModal")?.classList.add("hidden");
 }
 
 function updateSentimentBar(sent) {
@@ -634,10 +1174,22 @@ function ingestEvent(type, data, isFastForward = false) {
         d.pnl_pct = row.pnl_pct;
         d.position_qty = row.position_qty;
         d.eliminated = row.status === "ELIMINATED";
+        if (typeof row.volume_usd === "number") d.volume_usd = row.volume_usd;
+        if (typeof row.volume_contracts === "number") d.volume_contracts = row.volume_contracts;
+        if (typeof row.fills === "number") d.fills = row.fills;
+        if (row.win_rate_pct !== undefined) d.win_rate_pct = row.win_rate_pct;
+        if (typeof row.closed_trades === "number") d.closed_trades = row.closed_trades;
+        if (typeof row.max_drawdown_pct === "number") d.max_drawdown_pct = row.max_drawdown_pct;
+        if (typeof row.wakeups === "number") d.wakeups = row.wakeups;
+        if (typeof row.orders_submitted === "number") d.orders_submitted = row.orders_submitted;
+        if (typeof row.guardrail_trips === "number") d.guardrails = row.guardrail_trips;
       }
     }
+    syncFeedFilterOptions();
     renderLeaderboard();
     // Clear feeds before re-hydrating so same-session WS reconnects NEVER duplicate items!
+    state.squarePosts = [];
+    state.thoughtItems = [];
     $("squareFeed").innerHTML = "";
     $("thoughtFeed").innerHTML = "";
     $("tabWire").innerHTML = "";
@@ -648,6 +1200,8 @@ function ingestEvent(type, data, isFastForward = false) {
     for (const p of data.recent_posts || []) ingestEvent("square_post", p, true);
     for (const th of data.recent_thoughts || []) ingestEvent("agent_thought", th, true);
     for (const dec of data.deception_events || []) ingestEvent("deception_highlight", dec, true);
+    renderSquareFeed();
+    renderThoughtFeed();
     if (Array.isArray(data.active_arcs)) {
       state.activeArcs = data.active_arcs;
       renderEventArcs(state.activeArcs);
@@ -799,6 +1353,16 @@ function ingestEvent(type, data, isFastForward = false) {
   if (type === "trade") {
     state.tradeCount += 1;
     kline.onTrade(data);
+    const px = Number(data.price || 0);
+    const qty = Number(data.qty || 0);
+    if (px > 0 && qty > 0) {
+      const aggBuy = data.side === "buy";
+      const takerDesk = data.taker_acct ? state.desks.get(data.taker_acct) : null;
+      const makerDesk = data.maker_acct ? state.desks.get(data.maker_acct) : null;
+      if (takerDesk) recordLocalDeskFill(takerDesk, aggBuy ? 1 : -1, false, px, qty, data.sim_ts_ns);
+      if (makerDesk) recordLocalDeskFill(makerDesk, aggBuy ? -1 : 1, true, px, qty, data.sim_ts_ns);
+      if ((takerDesk || makerDesk) && !isFastForward) renderLeaderboard();
+    }
     const c = kline.latestCandle();
     if (c) {
       $("ohlcReadout").textContent = formatOhlcReadout(c);
@@ -865,11 +1429,28 @@ function ingestEvent(type, data, isFastForward = false) {
   if (type === "account_state") {
     const d = state.desks.get(data.account_id);
     if (d) {
-      d.equity_usd = (data.wallet_usd || 0) + (data.unrealized_pnl_usd || 0);
+      d.wallet_usd = Number(data.wallet_usd || 0);
+      d.unrealized_pnl_usd = Number(data.unrealized_pnl_usd || 0);
+      d.equity_usd = d.wallet_usd + d.unrealized_pnl_usd;
       d.pnl_pct = ((d.equity_usd - d.initial) / d.initial) * 100;
-      d.position_qty = data.position_qty || 0;
+      d.position_qty = Number(data.position_qty || 0);
       d.eliminated = Boolean(data.is_eliminated);
-      renderLeaderboard();
+      if (typeof data.avg_entry_price === "number") d.avg_entry_price = data.avg_entry_price;
+      if (typeof data.liq_price === "number") d.liq_price = data.liq_price;
+      if (typeof data.realized_fee_usd === "number") d.realized_fee_usd = data.realized_fee_usd;
+      if (typeof data.volume_usd === "number") d.volume_usd = Math.max(d.volume_usd || 0, data.volume_usd);
+      if (typeof data.volume_contracts === "number") d.volume_contracts = Math.max(d.volume_contracts || 0, data.volume_contracts);
+      if (typeof data.fills === "number") d.fills = Math.max(d.fills || 0, data.fills);
+      if (data.win_rate_pct !== undefined) d.win_rate_pct = data.win_rate_pct;
+      if (typeof data.closed_trades === "number") d.closed_trades = Math.max(d.closed_trades || 0, data.closed_trades);
+      if (typeof data.max_drawdown_pct === "number") d.max_drawdown_pct = Math.max(d.max_drawdown_pct || 0, data.max_drawdown_pct);
+      recordLocalEquitySample(d, data.sim_ts_ns);
+      if (!isFastForward) {
+        renderLeaderboard();
+        if (state.mode === "replay" && state.inspectedDeskAccountId === d.account_id) {
+          renderDeskDetailModal(buildLocalDeskDetail(d.account_id));
+        }
+      }
     }
     return;
   }
@@ -944,42 +1525,66 @@ function ingestEvent(type, data, isFastForward = false) {
   if (type === "square_post") {
     const sent = Number(data.sentiment || 0);
     updateSentimentBar(state.crowdSentiment * 0.45 + sent * 0.55);
-    const card = document.createElement("div");
-    card.className = "feed-card";
-    const sCls = sent < -0.25 ? "down" : sent > 0.25 ? "up" : "muted";
-    card.innerHTML = `<div class="card-meta"><span class="card-author">${escHtml(data.author)}</span><span class="${sCls}">${sent >= 0 ? "+" : ""}${sent.toFixed(2)} · ${formatSimTime(data.sim_ts_ns)}</span></div><div class="card-body"></div>`;
-    card.querySelector(".card-body").textContent = data.social_post || "";
-    prependLimited($("squareFeed"), card, 50);
+    state.squarePosts.push(data);
+    if (state.squarePosts.length > 250) state.squarePosts = state.squarePosts.slice(-250);
+    if (!isFastForward) {
+      if (matchesBotFilter(state.squareFilter, data.author)) {
+        const box = $("squareFeed");
+        if (box.querySelector(".feed-empty-note")) box.innerHTML = "";
+        prependLimited(box, buildSquareCard(data), 60);
+      }
+    }
     return;
   }
 
   if (type === "agent_thought") {
     state.thoughtCount += 1;
-    $("thoughtCount").textContent = String(state.thoughtCount);
-    const provTag = formatProviderTag("", data.model || "demo");
+    state.thoughtItems.push(data);
+    if (state.thoughtItems.length > 300) state.thoughtItems = state.thoughtItems.slice(-300);
     const desk = data.account_id ? state.desks.get(data.account_id) : null;
-    if (desk && data.model && desk.last_runtime_model !== data.model) {
-      desk.last_runtime_model = String(data.model);
-      renderLeaderboard();
+    if (desk) {
+      desk.wakeups = Math.max(desk.wakeups || 0, (desk.wakeups || 0) + 1);
+      if (data.model && desk.last_runtime_model !== data.model) {
+        desk.last_runtime_model = String(data.model);
+        syncFeedFilterOptions();
+        renderLeaderboard();
+      }
     }
-    const latStr = provTag.short !== "DEMO" && Number(data.latency_ms) > 0 ? ` · ${Math.round(Number(data.latency_ms))}ms` : "";
-    const card = document.createElement("div");
-    card.className = "feed-card thought-card";
-    const actTag = `${(data.action_type || "hold").toUpperCase()} ${(data.side || "").toUpperCase()}`.trim();
-    card.innerHTML = `<div class="card-meta"><span class="card-author">${escHtml(data.agent_id)} <span class="prov-pill ${provTag.cls}" title="${escHtml(provTag.tip)}">${escHtml(provTag.short)}</span> <span class="violet">[${escHtml(actTag)}]</span></span><span>${escHtml(data.trigger || "")}${latStr} · ${formatSimTime(data.sim_ts_ns)}</span></div><div class="card-body"></div>`;
-    card.querySelector(".card-body").textContent = data.thought || "";
-    prependLimited($("thoughtFeed"), card, 50);
+    if (!isFastForward) {
+      if (state.thoughtFilter === "ALL") {
+        $("thoughtCount").textContent = String(state.thoughtCount);
+      } else {
+        const matchCnt = state.thoughtItems.filter((x) => matchesBotFilter(state.thoughtFilter, x.agent_id)).length;
+        $("thoughtCount").textContent = `${matchCnt}/${state.thoughtCount}`;
+      }
+      if (matchesBotFilter(state.thoughtFilter, data.agent_id)) {
+        const box = $("thoughtFeed");
+        if (box.querySelector(".feed-empty-note")) box.innerHTML = "";
+        prependLimited(box, buildThoughtCard(data), 60);
+      }
+    }
     return;
   }
 
   if (type === "deception_highlight") {
     state.deceptionCount += 1;
     $("deceptionBadge").textContent = `${state.deceptionCount} ${t("deceptionsSuffix")}`;
-    const card = document.createElement("div");
-    card.className = "feed-card deception-card";
-    card.innerHTML = `<div class="card-meta"><span class="card-author warn">⚡ TWO-FACED DECEPTION: ${escHtml(data.agent_id)}</span><span>ACTUAL ${escHtml((data.actual_side || "").toUpperCase())}</span></div><div class="card-body"></div>`;
-    card.querySelector(".card-body").textContent = `THOUGHT: ${data.private_thought}  |  PUBLIC POST: "${data.public_post}"`;
-    prependLimited($("thoughtFeed"), card, 50);
+    const decItem = { ...data, _kind: "deception" };
+    state.thoughtItems.push(decItem);
+    if (state.thoughtItems.length > 300) state.thoughtItems = state.thoughtItems.slice(-300);
+    if (!isFastForward && matchesBotFilter(state.thoughtFilter, data.agent_id)) {
+      const box = $("thoughtFeed");
+      if (box.querySelector(".feed-empty-note")) box.innerHTML = "";
+      prependLimited(box, buildThoughtCard(decItem), 60);
+    }
+    return;
+  }
+
+  if (type === "desk_detail") {
+    if (state.inspectedDeskAccountId !== null && Number(data.account_id) === state.inspectedDeskAccountId) {
+      state.inspectedDeskDetail = data;
+      renderDeskDetailModal(data);
+    }
     return;
   }
 
@@ -1116,6 +1721,12 @@ const replayCtrl = new ReplayController({
           prependLimited(tapeEl, row, 65);
         }
       }
+    }
+    renderLeaderboard();
+    renderSquareFeed();
+    renderThoughtFeed();
+    if (state.inspectedDeskAccountId !== null) {
+      renderDeskDetailModal(buildLocalDeskDetail(state.inspectedDeskAccountId));
     }
     kline.render(true);
     if (state.depthView === "curve") depthCurve.render(true);
@@ -2453,6 +3064,63 @@ function bindEvents() {
     };
   }
 
+  // Bot Feed Filters & Clickable Desk Performance Inspector
+  if ($("selSquareFilter")) {
+    $("selSquareFilter").onchange = (e) => {
+      state.squareFilter = e.target.value || "ALL";
+      renderSquareFeed();
+    };
+  }
+  if ($("selThoughtFilter")) {
+    $("selThoughtFilter").onchange = (e) => {
+      state.thoughtFilter = e.target.value || "ALL";
+      renderThoughtFeed();
+    };
+  }
+  if ($("leaderboardBody")) {
+    $("leaderboardBody").addEventListener("click", (e) => {
+      const tr = e.target.closest("tr[data-inspect-acct]");
+      if (tr) openDeskDetailModal(Number(tr.dataset.inspectAcct));
+    });
+  }
+  for (const feedId of ["squareFeed", "thoughtFeed"]) {
+    const feedEl = $(feedId);
+    if (feedEl) {
+      feedEl.addEventListener("click", (e) => {
+        const btn = e.target.closest("[data-inspect-agent]");
+        if (btn) openDeskDetailModal(btn.dataset.inspectAgent);
+      });
+    }
+  }
+  if ($("btnCloseDeskModal")) {
+    $("btnCloseDeskModal").onclick = () => closeDeskDetailModal();
+  }
+  if ($("btnDeskSoloFilter")) {
+    $("btnDeskSoloFilter").onclick = () => {
+      const d = state.desks.get(state.inspectedDeskAccountId);
+      if (d) {
+        state.squareFilter = d.agent_id;
+        state.thoughtFilter = d.agent_id;
+        syncFeedFilterOptions();
+        renderSquareFeed();
+        renderThoughtFeed();
+        // Ensure Truman Split tab is visible so user sees the filtered feeds right away
+        document.querySelectorAll(".tab-btn").forEach((b) => b.classList.toggle("active", b.dataset.tab === "split"));
+        $("tabSplit")?.classList.remove("hidden");
+        $("tabWire")?.classList.add("hidden");
+      }
+      closeDeskDetailModal();
+    };
+  }
+  document.querySelectorAll(".desk-tab-btn").forEach((btn) => {
+    btn.onclick = () => {
+      state.inspectedDeskTab = btn.dataset.deskTab || "thoughts";
+      if (state.inspectedDeskAccountId !== null) {
+        renderDeskDetailModal(state.inspectedDeskDetail || buildLocalDeskDetail(state.inspectedDeskAccountId));
+      }
+    };
+  });
+
   // Autopsy Modal
   $("btnAutopsy").onclick = () => {
     if (isLiveSessionMode() && state.ws && state.ws.readyState === WebSocket.OPEN) {
@@ -2482,16 +3150,23 @@ function bindEvents() {
   };
 
   // Backdrop click & Escape key dismissal for modals (P2 UX)
-  for (const modalId of ["addTraderModal", "autopsyModal"]) {
+  for (const modalId of ["addTraderModal", "autopsyModal", "deskDetailModal"]) {
     const modalEl = $(modalId);
     if (modalEl) {
       modalEl.addEventListener("click", (e) => {
-        if (e.target === modalEl) modalEl.classList.add("hidden");
+        if (e.target === modalEl) {
+          if (modalId === "deskDetailModal") closeDeskDetailModal();
+          else modalEl.classList.add("hidden");
+        }
       });
     }
   }
   window.addEventListener("keydown", (e) => {
     if (e.key !== "Escape") return;
+    if ($("deskDetailModal") && !$("deskDetailModal").classList.contains("hidden")) {
+      closeDeskDetailModal();
+      return;
+    }
     if ($("keyEditorDrawer") && !$("keyEditorDrawer").classList.contains("hidden")) {
       closeKeyDrawer();
       return;
@@ -2513,6 +3188,7 @@ function bindEvents() {
     kline.render(true);
     if (state.depthView === "curve") depthCurve.render(true);
     else heatmap.render(true);
+    if (deskEquityChart && state.inspectedDeskAccountId !== null) deskEquityChart.render(true);
   });
 }
 

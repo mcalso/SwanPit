@@ -8,7 +8,20 @@ from pathlib import Path
 import unittest
 
 from swarm.broker import AgentBrokerGateway
-from swarm.client.wire import ClockCommand, ClockMode, MMRegimeMode, RATE_SCALE, SetGuardrailReq
+from swarm.client.wire import (
+    AccountStateEvent,
+    ClockCommand,
+    ClockMode,
+    MMRegimeMode,
+    MsgType,
+    PRICE_SCALE,
+    QTY_SCALE,
+    QUOTE_SCALE,
+    RATE_SCALE,
+    SetGuardrailReq,
+    Side,
+    TradeEvent,
+)
 from swarm.isolation import EpistemicAuditor
 from swarm.llm_router import DemoCognitiveEngine
 from swarm.personas.catalog import get_default_personas, get_persona_by_id
@@ -295,6 +308,112 @@ class TestMarketMakerProAndPauseGuards(unittest.TestCase):
             self.assertEqual(mounted.model_provider, "deepseek")
             self.assertEqual(mounted.model_name, "deepseek-chat")
             self.assertEqual(mounted.api_key, "sk-test-fake-deepseek-key-1234567890")
+
+    def test_desk_detail_tracks_volume_win_rate_drawdown_and_equity_curve(self) -> None:
+        rt = SwarmRuntime(provider="demo", enable_ws=False)
+        fake = _FakeClient()
+        rt.client = fake  # type: ignore[assignment]
+        rt.scheduler.client = fake  # type: ignore[assignment]
+
+        # Simulate fills for Whale-Predator (account_id=30, initial $4M):
+        # 1. Buy 10 lots @ $10,000 ($100,000 notional)
+        # 2. Sell 10 lots @ $10,500 ($105,000 notional -> +$5,000 win!)
+        # 3. Buy 10 lots @ $10,500 ($105,000 notional)
+        # 4. Sell 10 lots @ $10,200 ($102,000 notional -> -$3,000 loss!)
+        trades = [
+            TradeEvent(1, 1_000_000_000, 1, 10_000 * PRICE_SCALE, 10 * QTY_SCALE, 1, 2, 10, 30, Side.Buy, 0),
+            TradeEvent(2, 2_000_000_000, 2, 10_500 * PRICE_SCALE, 10 * QTY_SCALE, 3, 4, 10, 30, Side.Sell, 0),
+            TradeEvent(3, 3_000_000_000, 3, 10_500 * PRICE_SCALE, 10 * QTY_SCALE, 5, 6, 10, 30, Side.Buy, 0),
+            TradeEvent(4, 4_000_000_000, 4, 10_200 * PRICE_SCALE, 10 * QTY_SCALE, 7, 8, 10, 30, Side.Sell, 0),
+        ]
+        # Account equity peaks at $4,500,000 then drops to $4,050,000 -> 10.0% max drawdown!
+        accts = [
+            AccountStateEvent(5, 1_000_000_000, 30, 0, 0, 4_500_000 * QUOTE_SCALE, 0, 0, 0, 0, 0, 150 * QUOTE_SCALE),
+            AccountStateEvent(6, 3_000_000_000, 30, 0, 0, 4_050_000 * QUOTE_SCALE, 0, 0, 0, 0, 0, 300 * QUOTE_SCALE),
+        ]
+
+        async def _run() -> dict:
+            for te in trades:
+                await rt.scheduler.handle_exchange_event(MsgType.TradeEvent, te)
+            for ae in accts:
+                await rt.scheduler.handle_exchange_event(MsgType.AccountStateEvent, ae)
+            res = await rt.handle_god_command({"cmd": "get_desk_detail", "account_id": 30})
+            assert res is not None
+            return res
+
+        resp = asyncio.run(_run())
+        self.assertEqual(resp["type"], "desk_detail")
+        d = resp["data"]
+        self.assertEqual(d["agent_id"], "Whale-Predator")
+        self.assertEqual(d["fills"], 4)
+        self.assertAlmostEqual(d["volume_contracts"], 40.0, places=2)
+        self.assertAlmostEqual(d["volume_usd"], 412_000.0, places=1)
+        self.assertEqual(d["closed_trades"], 2)
+        self.assertEqual(d["winning_trades"], 1)
+        self.assertEqual(d["losing_trades"], 1)
+        self.assertAlmostEqual(d["win_rate_pct"], 50.0, places=1)
+        self.assertAlmostEqual(d["realized_pnl_usd"], 2_000.0, places=1)
+        self.assertAlmostEqual(d["profit_factor"], 5000.0 / 3000.0, places=2)
+        self.assertAlmostEqual(d["max_drawdown_pct"], 10.0, places=2)
+        self.assertGreaterEqual(len(d["equity_curve"]), 2)
+        self.assertEqual(len(d["recent_fills"]), 4)
+
+    def test_studio_filters_and_equity_curve_chart_render(self) -> None:
+        import subprocess
+
+        html = (REPO_ROOT / "studio" / "index.html").read_text(encoding="utf-8")
+        app_js = (REPO_ROOT / "studio" / "js" / "app.js").read_text(encoding="utf-8")
+        self.assertIn('id="selSquareFilter"', html)
+        self.assertIn('id="selThoughtFilter"', html)
+        self.assertIn('id="deskDetailModal"', html)
+        self.assertIn('id="deskEquityCanvas"', html)
+        self.assertIn("openDeskDetailModal", app_js)
+        self.assertIn("syncFeedFilterOptions", app_js)
+
+        # Headless Node.js smoke test for EquityCurveChart rendering (no NaN / exceptions!)
+        import shutil
+        node_bin = shutil.which("node") or "/opt/homebrew/bin/node"
+        charts_url = "file://" + str(REPO_ROOT / "studio" / "js" / "charts.js")
+        node_script = f"""
+globalThis.localStorage = {{ getItem: () => "en", setItem: () => {{}} }};
+globalThis.window = {{ devicePixelRatio: 1, addEventListener: () => {{}} }};
+globalThis.document = {{ documentElement: {{ lang: "en" }}, title: "", querySelectorAll: () => [] }};
+const {{ EquityCurveChart }} = await import({json.dumps(charts_url)});
+const ops = [];
+const mockCtx = {{
+  setTransform() {{}}, scale() {{}}, save() {{}}, restore() {{}}, clearRect() {{}},
+  fillRect() {{ ops.push('fillRect'); }}, strokeRect() {{}}, beginPath() {{}},
+  moveTo() {{}}, lineTo() {{}}, closePath() {{}}, stroke() {{ ops.push('stroke'); }},
+  fill() {{ ops.push('fill'); }}, arc() {{}}, setLineDash() {{}},
+  fillText(txt) {{ ops.push('text:' + txt); }},
+  measureText(txt) {{ return {{ width: String(txt).length * 6 }}; }},
+  createLinearGradient() {{ return {{ addColorStop() {{}} }}; }},
+}};
+const mockCanvas = {{
+  width: 600, height: 180, style: {{}},
+  getContext() {{ return mockCtx; }},
+  getBoundingClientRect() {{ return {{ left: 0, top: 0, width: 600, height: 180 }}; }},
+  addEventListener() {{}},
+}};
+const chart = new EquityCurveChart(mockCanvas);
+chart.setData([
+  [1000000000, 1000000, 0],
+  [5000000000, 1150000, 25],
+  [9000000000, 1080000, 10],
+], 1000000, 1000000000);
+if (!ops.includes('stroke') || !ops.includes('fill')) {{
+  throw new Error('EquityCurveChart did not draw polyline & area');
+}}
+console.log('EQUITY_CHART_OK', ops.length);
+"""
+        proc = subprocess.run(
+            [node_bin, "--input-type=module", "-e", node_script],
+            cwd=str(REPO_ROOT),
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        self.assertIn("EQUITY_CHART_OK", proc.stdout)
 
 
 if __name__ == "__main__":

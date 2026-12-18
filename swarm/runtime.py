@@ -368,16 +368,37 @@ class SwarmRuntime:
         await self.scheduler.handle_exchange_event(msg_type, ev)
         if msg_type == MsgType.AccountStateEvent:
             assert isinstance(ev, AccountStateEvent)
-            acct_payload = {
+            aid = self.scheduler.acct_to_agent.get(ev.account_id, f"Acct-{ev.account_id}")
+            st_obj = self.scheduler.agents.get(aid)
+            pos_qty = ev.position_qty / QTY_SCALE
+            avg_entry = (
+                (ev.entry_notional / QUOTE_SCALE) / abs(pos_qty)
+                if abs(pos_qty) > 1e-9 and ev.entry_notional > 0
+                else 0.0
+            )
+            acct_payload: dict[str, Any] = {
                 "sim_ts_ns": ev.sim_ts_ns,
                 "account_id": ev.account_id,
-                "agent_id": self.scheduler.acct_to_agent.get(ev.account_id, f"Acct-{ev.account_id}"),
+                "agent_id": aid,
                 "wallet_usd": ev.wallet_balance / QUOTE_SCALE,
-                "position_qty": ev.position_qty / QTY_SCALE,
+                "position_qty": pos_qty,
                 "unrealized_pnl_usd": ev.unrealized_pnl / QUOTE_SCALE,
+                "avg_entry_price": round(avg_entry, 4),
                 "liq_price": ev.liq_price / PRICE_SCALE,
+                "realized_fee_usd": ev.realized_fee_total / QUOTE_SCALE,
                 "is_eliminated": ev.is_eliminated,
             }
+            if st_obj is not None:
+                acct_payload["volume_usd"] = round(st_obj.volume_notional_usd, 2)
+                acct_payload["volume_contracts"] = round(st_obj.volume_contracts, 3)
+                acct_payload["fills"] = st_obj.fill_count
+                acct_payload["closed_trades"] = st_obj.closed_trades
+                acct_payload["win_rate_pct"] = (
+                    round(st_obj.winning_trades / st_obj.closed_trades * 100.0, 1)
+                    if st_obj.closed_trades > 0
+                    else None
+                )
+                acct_payload["max_drawdown_pct"] = round(st_obj.max_drawdown_pct, 2)
             self._record_cog_event("account_state", acct_payload)
             if self.enable_ws and self.ws_server.client_count > 0:
                 await self.ws_server.broadcast("account_state", acct_payload)
@@ -898,6 +919,15 @@ class SwarmRuntime:
             except (ValueError, TypeError) as exc:
                 return {"type": "cmd_error", "error": str(exc)}
 
+        if action == "get_desk_detail":
+            acct_raw = cmd.get("account_id")
+            acct_id = int(acct_raw) if acct_raw is not None and str(acct_raw).strip() != "" else None
+            aid = str(cmd.get("agent_id", "")).strip()
+            detail = self.scheduler.build_desk_detail(account_id=acct_id, agent_id=aid)
+            if detail is None:
+                return {"type": "cmd_error", "error": f"Desk not found: {aid or acct_id}"}
+            return {"type": "desk_detail", "data": detail}
+
         if action == "get_autopsy":
             return {
                 "type": "autopsy",
@@ -934,8 +964,8 @@ class SwarmRuntime:
                         for p in self.scheduler.personas
                     ],
                     "llm_cost": autopsy["llm_cost"],
-                    "recent_posts": self.social_bus.recent_public_posts(20),
-                    "recent_thoughts": self.scheduler.private_thoughts[-20:],
+                    "recent_posts": self.social_bus.recent_public_posts(80),
+                    "recent_thoughts": self.scheduler.private_thoughts[-100:],
                     "recent_wires": [
                         {
                             "wire_id": w.wire_id,

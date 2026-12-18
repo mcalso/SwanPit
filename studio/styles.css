@@ -802,6 +802,13 @@ html, body {
   border-bottom: 1px solid rgba(30, 42, 59, 0.45);
   white-space: nowrap;
 }
+.lb-table tbody tr {
+  cursor: pointer;
+  transition: background 0.12s ease;
+}
+.lb-table tbody tr:hover {
+  background: rgba(56, 189, 248, 0.10);
+}
 .lb-table tr.eliminated { opacity: 0.55; background: rgba(244, 63, 94, 0.08); }
 .tier-tag {
   font-size: 9px;
@@ -850,12 +857,53 @@ html, body {
   display: flex;
   justify-content: space-between;
   align-items: center;
+  gap: 6px;
   padding: 4px 8px;
   font-family: var(--mono);
   font-size: 9.5px;
   font-weight: 700;
   background: rgba(17, 24, 36, 0.8);
   border-bottom: 1px solid rgba(30, 42, 59, 0.7);
+  flex-shrink: 0;
+}
+.subpane-title {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.subpane-tools {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+.feed-filter {
+  font-size: 9.5px;
+  padding: 1px 5px;
+  max-width: 138px;
+  height: 20px;
+}
+.card-author-btn {
+  background: none;
+  border: none;
+  padding: 0;
+  font: inherit;
+  font-weight: 700;
+  color: inherit;
+  cursor: pointer;
+  text-align: left;
+}
+.card-author-btn:hover {
+  color: var(--cyan);
+  text-decoration: underline;
+}
+.feed-empty-note {
+  padding: 16px 10px;
+  text-align: center;
+  color: var(--muted);
+  font-family: var(--mono);
+  font-size: 10px;
 }
 
 .sentiment-track {
@@ -1474,4 +1522,145 @@ html, body {
   .workspace { grid-template-columns: 195px minmax(340px, 1fr) 265px; }
   .kpi-strip { gap: 8px; }
   #clockModePill { display: none; }
+}
+
+/* ---------- DESK INSPECTOR MODAL ---------- */
+.modal-desk {
+  width: min(920px, 95vw);
+  max-height: 90vh;
+}
+.desk-hdr-badges {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex-wrap: wrap;
+}
+.desk-modal-body {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 12px 14px;
+  overflow-y: auto;
+  min-height: 0;
+  flex: 1;
+}
+.desk-kpi-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 8px;
+}
+.desk-kpi-card {
+  background: var(--bg-0);
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  padding: 8px 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+.desk-kpi-label {
+  font-size: 9px;
+  color: var(--muted);
+  letter-spacing: 0.05em;
+}
+.desk-kpi-val {
+  font-size: 14px;
+  font-weight: 700;
+  color: var(--text);
+}
+.desk-kpi-sub {
+  font-size: 9.5px;
+  color: var(--muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.desk-equity-box {
+  background: var(--bg-0);
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  overflow: hidden;
+}
+.desk-section-hdr {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  padding: 5px 10px;
+  background: var(--bg-2);
+  border-bottom: 1px solid var(--border);
+  font-family: var(--mono);
+  font-size: 10px;
+  font-weight: 700;
+  color: #cbd5e1;
+}
+.desk-equity-canvas-wrap {
+  position: relative;
+  height: 172px;
+  width: 100%;
+}
+.desk-equity-canvas-wrap canvas {
+  width: 100%;
+  height: 100%;
+  display: block;
+}
+.desk-detail-tabs {
+  background: var(--bg-0);
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  display: flex;
+  flex-direction: column;
+  min-height: 205px;
+  max-height: 280px;
+  overflow: hidden;
+}
+.desk-tab-bar {
+  display: flex;
+  gap: 4px;
+  padding: 5px 8px;
+  background: var(--bg-2);
+  border-bottom: 1px solid var(--border);
+}
+.desk-tab-btn {
+  background: transparent;
+  border: 1px solid transparent;
+  color: var(--muted);
+  font-family: var(--mono);
+  font-size: 10px;
+  font-weight: 700;
+  padding: 3px 9px;
+  border-radius: 3px;
+  cursor: pointer;
+}
+.desk-tab-btn.active {
+  background: var(--bg-3);
+  color: var(--cyan);
+  border-color: rgba(56, 189, 248, 0.35);
+}
+.desk-tab-pane {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+}
+.desk-fills-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-family: var(--mono);
+  font-size: 10px;
+}
+.desk-fills-table th, .desk-fills-table td {
+  padding: 5px 8px;
+  border-bottom: 1px solid rgba(30, 42, 59, 0.5);
+  text-align: right;
+  white-space: nowrap;
+}
+.desk-fills-table th:first-child, .desk-fills-table td:first-child { text-align: left; }
+.desk-fills-table th {
+  position: sticky;
+  top: 0;
+  background: var(--bg-1);
+  color: var(--muted);
+  font-size: 9px;
+}
+@media (max-width: 720px) {
+  .desk-kpi-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }
