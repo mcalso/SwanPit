@@ -276,8 +276,14 @@
       <!-- RIGHT COLUMN: PnL Leaderboard + Truman Split Cognitive Feed -->
       <section class="col col-right">
         <div class="panel panel-leaderboard">
-          <div class="panel-hdr">
-            <span data-i18n="hdrLeaderboard">DESK SURVIVAL &amp; PNL LEADERBOARD</span>
+          <div class="panel-hdr lb-panel-hdr">
+            <div class="lb-hdr-left">
+              <span data-i18n="hdrLeaderboard">LEADERBOARD</span>
+              <div class="btn-group lb-view-tabs" id="lbViewTabs">
+                <button class="chip active" data-lb-view="ai" data-i18n="lbTabAi">AI</button>
+                <button class="chip" data-lb-view="pools" data-i18n="lbTabPools">POOLS</button>
+              </div>
+            </div>
             <span id="liqCounterBadge" class="badge badge-red mono">0 LIQS</span>
           </div>
           <div class="lb-scroll">

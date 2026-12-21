@@ -48,6 +48,107 @@ BroadcastFn = Callable[[str, dict[str, Any]], Awaitable[None] | None]
 
 _RESERVED_ACCOUNT_IDS = frozenset({99})  # 99 = HumanWhale anonymous desk
 
+SYSTEM_POOL_SPECS: tuple[dict[str, Any], ...] = (
+    {
+        "account_id": 11,
+        "agent_id": "MM-2 Passive",
+        "role_title": "Secondary Passive Cushion MM (C++20)",
+        "pool_kind": "mm",
+        "initial_balance_usd": 20_000_000,
+        "max_leverage": 5,
+    },
+    {
+        "account_id": 20,
+        "agent_id": "Retail-Hawkes",
+        "role_title": "Hawkes Self-Exciting Retail Flow Pool (C++20)",
+        "pool_kind": "flow",
+        "initial_balance_usd": 100_000_000,
+        "max_leverage": 5,
+    },
+    {
+        "account_id": 21,
+        "agent_id": "Arb-MeanRev",
+        "role_title": "Mean-Reversion / Cross-Venue Arbitrage Pool (C++20)",
+        "pool_kind": "flow",
+        "initial_balance_usd": 50_000_000,
+        "max_leverage": 5,
+    },
+    {
+        "account_id": 22,
+        "agent_id": "Momentum-Chaser",
+        "role_title": "Breakout Momentum Chaser Pool (C++20)",
+        "pool_kind": "flow",
+        "initial_balance_usd": 30_000_000,
+        "max_leverage": 5,
+    },
+    {
+        "account_id": 99,
+        "agent_id": "Human-Whale",
+        "role_title": "Human Whale Console Account",
+        "pool_kind": "human",
+        "initial_balance_usd": 25_000_000,
+        "max_leverage": 4,
+    },
+)
+
+
+@dataclass
+class SystemPoolRuntimeState:
+    account_id: int
+    agent_id: str
+    role_title: str
+    pool_kind: str
+    initial_balance_usd: int
+    max_leverage: int = 5
+    eliminated: bool = False
+    respawn_count: int = 0
+    fill_count: int = 0
+    maker_fill_count: int = 0
+    taker_fill_count: int = 0
+    volume_contracts: float = 0.0
+    volume_notional_usd: float = 0.0
+    buy_volume_usd: float = 0.0
+    sell_volume_usd: float = 0.0
+    closed_trades: int = 0
+    winning_trades: int = 0
+    losing_trades: int = 0
+    gross_profit_usd: float = 0.0
+    gross_loss_usd: float = 0.0
+    realized_pnl_usd: float = 0.0
+    peak_equity_usd: float = 0.0
+    max_drawdown_pct: float = 0.0
+    _sim_pos_qty: float = 0.0
+    _sim_avg_entry: float = 0.0
+    equity_curve: list[list[float]] = field(default_factory=list)
+    recent_fills: list[dict[str, Any]] = field(default_factory=list)
+
+    def __post_init__(self) -> None:
+        if self.peak_equity_usd <= 0.0:
+            self.peak_equity_usd = float(self.initial_balance_usd)
+
+    def reset_metrics(self) -> None:
+        self.eliminated = False
+        self.respawn_count = 0
+        self.fill_count = 0
+        self.maker_fill_count = 0
+        self.taker_fill_count = 0
+        self.volume_contracts = 0.0
+        self.volume_notional_usd = 0.0
+        self.buy_volume_usd = 0.0
+        self.sell_volume_usd = 0.0
+        self.closed_trades = 0
+        self.winning_trades = 0
+        self.losing_trades = 0
+        self.gross_profit_usd = 0.0
+        self.gross_loss_usd = 0.0
+        self.realized_pnl_usd = 0.0
+        self.peak_equity_usd = float(self.initial_balance_usd)
+        self.max_drawdown_pct = 0.0
+        self._sim_pos_qty = 0.0
+        self._sim_avg_entry = 0.0
+        self.equity_curve.clear()
+        self.recent_fills.clear()
+
 
 def _trigger_priority(reason: str) -> int:
     if reason == "WIRE_NEWS":
@@ -157,6 +258,9 @@ class SwarmScheduler:
             p.agent_id: AgentRuntimeState(persona=p) for p in self.personas
         }
         self.acct_to_agent: dict[int, str] = {p.account_id: p.agent_id for p in self.personas}
+        self.system_pools: dict[int, SystemPoolRuntimeState] = {
+            int(sp["account_id"]): SystemPoolRuntimeState(**sp) for sp in SYSTEM_POOL_SPECS
+        }
 
         self.latest_book: Optional[BookL2Snapshot] = None
         self.account_states: dict[int, AccountStateEvent] = {}
@@ -233,6 +337,8 @@ class SwarmScheduler:
             st.queued_trigger_priority = 0
             st.queued_bypass_cooldown = False
             st.reset_metrics()
+        for sp in self.system_pools.values():
+            sp.reset_metrics()
 
     async def reset_for_new_session(self, reregister_accounts: bool = True) -> None:
         """Resets all cognitive/exchange caches, agent states, and optionally re-registers accounts."""
@@ -270,6 +376,8 @@ class SwarmScheduler:
             st.queued_trigger_priority = 0
             st.queued_bypass_cooldown = False
             st.reset_metrics()
+        for sp in self.system_pools.values():
+            sp.reset_metrics()
 
         if reregister_accounts and self.client.is_connected:
             await self.bootstrap_accounts()
@@ -465,7 +573,21 @@ class SwarmScheduler:
                 elif ev.position_qty == 0 and abs(st._sim_pos_qty) > 1e-6:
                     st._sim_pos_qty = 0.0
                     st._sim_avg_entry = 0.0
-                self._record_account_equity_sample(st, ev)
+                self._record_account_equity_sample(st, ev, float(st.persona.initial_balance_usd))
+            elif ev.account_id in self.system_pools:
+                sp = self.system_pools[ev.account_id]
+                if ev.is_eliminated:
+                    sp.eliminated = True
+                    sp._sim_pos_qty = 0.0
+                    sp._sim_avg_entry = 0.0
+                else:
+                    if sp.eliminated:
+                        sp.eliminated = False
+                        sp.respawn_count += 1
+                    if ev.position_qty == 0 and abs(sp._sim_pos_qty) > 1e-6:
+                        sp._sim_pos_qty = 0.0
+                        sp._sim_avg_entry = 0.0
+                self._record_account_equity_sample(sp, ev, float(sp.initial_balance_usd))
 
         elif msg_type == MsgType.ShockBroadcast:
             assert isinstance(ev, ShockBroadcast)
@@ -510,11 +632,16 @@ class SwarmScheduler:
                 )
                 self._spawn(self._wake_batch([aid], f"GUARDRAIL_TRIGGERED:{ev.reason.name}", bypass_cooldown=False))
 
-    def _record_account_equity_sample(self, st: AgentRuntimeState, ev: AccountStateEvent) -> None:
+    def _record_account_equity_sample(
+        self,
+        st: AgentRuntimeState | SystemPoolRuntimeState,
+        ev: AccountStateEvent,
+        initial_balance_usd: float,
+    ) -> None:
         equity = (ev.wallet_balance + ev.unrealized_pnl) / QUOTE_SCALE
         pos = ev.position_qty / QTY_SCALE
         if st.peak_equity_usd <= 0.0:
-            st.peak_equity_usd = max(float(st.persona.initial_balance_usd), equity)
+            st.peak_equity_usd = max(initial_balance_usd, equity)
         if equity > st.peak_equity_usd:
             st.peak_equity_usd = equity
         if st.peak_equity_usd > 0.0:
@@ -543,7 +670,7 @@ class SwarmScheduler:
                 st.equity_curve = head + curve[300:]
 
     def _apply_local_trade_position(self, te: TradeEvent) -> None:
-        """Keeps local position cache and per-desk volume/win-rate metrics synchronized on fills."""
+        """Keeps local position cache and per-desk/system-pool volume & win-rate metrics synchronized."""
         px = te.price / PRICE_SCALE
         qty = te.qty / QTY_SCALE
         notional = px * qty
@@ -555,10 +682,14 @@ class SwarmScheduler:
             if st_ev is not None:
                 st_ev.position_qty += side_mult * te.qty
 
+            st: Optional[AgentRuntimeState | SystemPoolRuntimeState] = None
             aid = self.acct_to_agent.get(acct_id)
-            if not aid or aid not in self.agents:
+            if aid and aid in self.agents:
+                st = self.agents[aid]
+            elif acct_id in self.system_pools:
+                st = self.system_pools[acct_id]
+            if st is None:
                 continue
-            st = self.agents[aid]
             st.fill_count += 1
             if is_maker:
                 st.maker_fill_count += 1
@@ -621,19 +752,93 @@ class SwarmScheduler:
             if len(st.recent_fills) > 80:
                 st.recent_fills = st.recent_fills[-80:]
 
+    def build_system_pools_summary(self) -> list[dict[str, Any]]:
+        """Builds a compact live leaderboard snapshot for off-leaderboard system/engine pools."""
+        rows: list[dict[str, Any]] = []
+        for sp in self.system_pools.values():
+            acct = self.account_states.get(sp.account_id)
+            if acct is not None:
+                wallet_usd = acct.wallet_balance / QUOTE_SCALE
+                upnl_usd = acct.unrealized_pnl / QUOTE_SCALE
+                equity_usd = wallet_usd + upnl_usd
+                pos_qty = acct.position_qty / QTY_SCALE
+                liq_price = acct.liq_price / PRICE_SCALE
+                realized_fee_usd = acct.realized_fee_total / QUOTE_SCALE
+                avg_entry = (
+                    (acct.entry_notional / QUOTE_SCALE) / abs(pos_qty)
+                    if abs(pos_qty) > 1e-9 and acct.entry_notional > 0
+                    else sp._sim_avg_entry
+                )
+            else:
+                wallet_usd = float(sp.initial_balance_usd)
+                upnl_usd = 0.0
+                equity_usd = wallet_usd
+                pos_qty = sp._sim_pos_qty
+                liq_price = 0.0
+                realized_fee_usd = 0.0
+                avg_entry = sp._sim_avg_entry
+            pnl_pct = (
+                (equity_usd - float(sp.initial_balance_usd)) / float(sp.initial_balance_usd) * 100.0
+                if sp.initial_balance_usd > 0
+                else 0.0
+            )
+            rows.append(
+                {
+                    "account_id": sp.account_id,
+                    "agent_id": sp.agent_id,
+                    "role_title": sp.role_title,
+                    "pool_kind": sp.pool_kind,
+                    "initial": sp.initial_balance_usd,
+                    "max_leverage": sp.max_leverage,
+                    "wallet_usd": round(wallet_usd, 2),
+                    "unrealized_pnl_usd": round(upnl_usd, 2),
+                    "equity_usd": round(equity_usd, 2),
+                    "pnl_pct": round(pnl_pct, 2),
+                    "position_qty": round(pos_qty, 4),
+                    "avg_entry_price": round(avg_entry, 4),
+                    "liq_price": round(liq_price, 4),
+                    "realized_fee_usd": round(realized_fee_usd, 2),
+                    "volume_usd": round(sp.volume_notional_usd, 2),
+                    "volume_contracts": round(sp.volume_contracts, 3),
+                    "fills": sp.fill_count,
+                    "closed_trades": sp.closed_trades,
+                    "win_rate_pct": (
+                        round(sp.winning_trades / sp.closed_trades * 100.0, 1)
+                        if sp.closed_trades > 0
+                        else None
+                    ),
+                    "max_drawdown_pct": round(sp.max_drawdown_pct, 2),
+                    "status": "ELIMINATED" if sp.eliminated else "ALIVE",
+                    "respawn_count": sp.respawn_count,
+                    "is_system_pool": True,
+                }
+            )
+        return rows
+
     def build_desk_detail(
         self,
         *,
         account_id: Optional[int] = None,
         agent_id: str = "",
     ) -> Optional[dict[str, Any]]:
-        """Builds a complete quantitative profile & history payload for a single trading desk."""
+        """Builds a complete quantitative profile & history payload for an AI desk or system engine pool."""
         target_aid = agent_id.strip()
         if not target_aid and account_id is not None:
             target_aid = self.acct_to_agent.get(int(account_id), "")
         st = self.agents.get(target_aid)
         if st is None:
-            return None
+            # Check off-leaderboard system engine pools (MM-2, Hawkes, MeanRev, Momentum, Human-Whale)
+            sp: Optional[SystemPoolRuntimeState] = None
+            if account_id is not None and int(account_id) in self.system_pools:
+                sp = self.system_pools[int(account_id)]
+            elif target_aid:
+                for cand in self.system_pools.values():
+                    if cand.agent_id == target_aid:
+                        sp = cand
+                        break
+            if sp is None:
+                return None
+            return self._build_system_pool_detail(sp)
         p = st.persona
         acct = self.account_states.get(p.account_id)
         if acct is not None:
@@ -739,6 +944,100 @@ class SwarmScheduler:
             "recent_fills": list(st.recent_fills),
             "recent_thoughts": list(st.recent_thoughts),
             "recent_posts": posts,
+            "is_system_pool": False,
+        }
+
+    def _build_system_pool_detail(self, sp: SystemPoolRuntimeState) -> dict[str, Any]:
+        acct = self.account_states.get(sp.account_id)
+        if acct is not None:
+            wallet_usd = acct.wallet_balance / QUOTE_SCALE
+            upnl_usd = acct.unrealized_pnl / QUOTE_SCALE
+            equity_usd = wallet_usd + upnl_usd
+            pos_qty = acct.position_qty / QTY_SCALE
+            liq_price = acct.liq_price / PRICE_SCALE
+            realized_fee_usd = acct.realized_fee_total / QUOTE_SCALE
+            avg_entry = (
+                (acct.entry_notional / QUOTE_SCALE) / abs(pos_qty)
+                if abs(pos_qty) > 1e-9 and acct.entry_notional > 0
+                else sp._sim_avg_entry
+            )
+        else:
+            wallet_usd = float(sp.initial_balance_usd)
+            upnl_usd = 0.0
+            equity_usd = wallet_usd
+            pos_qty = sp._sim_pos_qty
+            liq_price = 0.0
+            realized_fee_usd = 0.0
+            avg_entry = sp._sim_avg_entry
+
+        pnl_usd = equity_usd - float(sp.initial_balance_usd)
+        pnl_pct = (pnl_usd / float(sp.initial_balance_usd) * 100.0) if sp.initial_balance_usd > 0 else 0.0
+        win_rate_pct = (
+            round(sp.winning_trades / sp.closed_trades * 100.0, 1)
+            if sp.closed_trades > 0
+            else None
+        )
+        profit_factor: Optional[float] | str = (
+            round(sp.gross_profit_usd / sp.gross_loss_usd, 2)
+            if sp.gross_loss_usd > 1e-6
+            else ("inf" if sp.gross_profit_usd > 1e-6 else None)
+        )
+        curve = list(sp.equity_curve)
+        if not curve:
+            curve = [[self._sim_ts_ns, round(equity_usd, 2), round(pos_qty, 3)]]
+        elif abs(curve[-1][1] - round(equity_usd, 2)) >= 0.01:
+            curve.append([self._sim_ts_ns, round(equity_usd, 2), round(pos_qty, 3)])
+
+        return {
+            "agent_id": sp.agent_id,
+            "account_id": sp.account_id,
+            "role_title": sp.role_title,
+            "tier": 0,
+            "pool_kind": sp.pool_kind,
+            "strategy_style": sp.pool_kind,
+            "model_provider": "cpp20" if sp.pool_kind != "human" else "human",
+            "model_name": "engine-bot" if sp.pool_kind != "human" else "console",
+            "is_custom": False,
+            "is_system_pool": True,
+            "respawn_count": sp.respawn_count,
+            "max_leverage": sp.max_leverage,
+            "initial_balance_usd": sp.initial_balance_usd,
+            "budget_rmb": 0.0,
+            "status": "ELIMINATED" if sp.eliminated else "ALIVE",
+            "wallet_usd": round(wallet_usd, 2),
+            "unrealized_pnl_usd": round(upnl_usd, 2),
+            "realized_pnl_usd": round(sp.realized_pnl_usd, 2),
+            "equity_usd": round(equity_usd, 2),
+            "pnl_usd": round(pnl_usd, 2),
+            "pnl_pct": round(pnl_pct, 2),
+            "peak_equity_usd": round(sp.peak_equity_usd, 2),
+            "max_drawdown_pct": round(sp.max_drawdown_pct, 2),
+            "position_qty": round(pos_qty, 4),
+            "avg_entry_price": round(avg_entry, 4),
+            "liq_price": round(liq_price, 4),
+            "realized_fee_usd": round(realized_fee_usd, 2),
+            "fills": sp.fill_count,
+            "maker_fills": sp.maker_fill_count,
+            "taker_fills": sp.taker_fill_count,
+            "volume_contracts": round(sp.volume_contracts, 3),
+            "volume_usd": round(sp.volume_notional_usd, 2),
+            "buy_volume_usd": round(sp.buy_volume_usd, 2),
+            "sell_volume_usd": round(sp.sell_volume_usd, 2),
+            "closed_trades": sp.closed_trades,
+            "winning_trades": sp.winning_trades,
+            "losing_trades": sp.losing_trades,
+            "win_rate_pct": win_rate_pct,
+            "profit_factor": profit_factor,
+            "wakeups": 0,
+            "orders_submitted": sp.fill_count,
+            "guardrail_trips": 0,
+            "llm_calls": 0,
+            "llm_cost_usd": 0.0,
+            "llm_cost_rmb": 0.0,
+            "equity_curve": curve,
+            "recent_fills": list(sp.recent_fills),
+            "recent_thoughts": [],
+            "recent_posts": [],
         }
 
     async def _on_wire_bulletin(self, bulletin: WireBulletin) -> None:

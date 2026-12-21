@@ -51,7 +51,7 @@ struct HawkesConfig {
 class HawkesFlowBot {
 public:
   explicit HawkesFlowBot(const HawkesConfig& cfg = HawkesConfig{})
-      : cfg_(cfg), rng_(cfg.rng_seed) {}
+      : cfg_(cfg), rng_(cfg.rng_seed), wave_rng_(cfg.rng_seed ^ 0xA5A55A5A3C3CC3C3ULL) {}
 
   void on_sentiment_update(const UpdateCrowdSentimentReq& req) noexcept {
     sentiment_ = std::clamp(
@@ -92,6 +92,7 @@ public:
     last_step_ts_ns_ = 0;
     excitation_r_ = 0.0;
     micro_wave_ = 0.0;
+    regime_wave_ = 0.0;
     position_qty_ = 0;
     is_eliminated_ = false;
   }
@@ -101,6 +102,7 @@ public:
     suppress_micro_wave_ = ext_active && ((req.mode_flags & 0x02U) != 0);
     if (suppress_micro_wave_) {
       micro_wave_ = 0.0;
+      regime_wave_ = 0.0;
     }
   }
 
@@ -131,20 +133,34 @@ public:
     // Self-excite on own arrival
     excitation_r_ = std::min(25.0, excitation_r_ + 1.0);
 
-    // Mean-reverting Ornstein-Uhlenbeck micro-wave (suppressed during Historical Arena so background noise doesn't fight spot index)
+    // Two-timescale organic market wave (fast micro-wave + slow 30-90s multi-bar tide)
+    // Generates realistic +-1%-3% swings, local highs/lows & pullbacks in calm regimes while
+    // staying strictly suppressed during Historical Arena so background flow never fights spot index.
+    double total_wave = 0.0;
     if (!suppress_micro_wave_) {
-      micro_wave_ *= std::exp(-0.65 * dt_sec);
-      if (rng_.uniform01() < std::min(0.40, dt_sec * 1.2)) {
-        micro_wave_ = std::clamp(micro_wave_ + (rng_.uniform01() * 2.0 - 1.0) * 0.14, -0.14, 0.14);
+      micro_wave_ *= std::exp(-0.55 * dt_sec);
+      if (rng_.uniform01() < std::min(0.42, dt_sec * 1.3)) {
+        micro_wave_ = std::clamp(micro_wave_ + (rng_.uniform01() * 2.0 - 1.0) * 0.14, -0.15, 0.15);
       }
+      // Slow multi-minute buy/sell tide (half-life ~35s) with occasional regime shifts
+      regime_wave_ *= std::exp(-0.020 * dt_sec);
+      if (wave_rng_.uniform01() < std::min(0.18, dt_sec * 0.28)) {
+        const double shock = (wave_rng_.uniform01() * 2.0 - 1.0) * 0.14;
+        regime_wave_ = std::clamp(regime_wave_ + shock, -0.18, 0.18);
+      } else if (std::abs(regime_wave_) < 0.04 && wave_rng_.uniform01() < std::min(0.12, dt_sec * 0.15)) {
+        // Nudge out of dead-flat neutral zones into a gentle directional wave
+        regime_wave_ = (wave_rng_.uniform01() < 0.5) ? -0.11 : 0.11;
+      }
+      total_wave = std::clamp(regime_wave_ + micro_wave_, -0.22, 0.22);
     } else {
       micro_wave_ = 0.0;
+      regime_wave_ = 0.0;
     }
 
     // Sentiment skews buy probability from 0.50 (neutral) to 0.15 (-1.0) or 0.85 (+1.0)
     const double base_buy_prob = std::clamp(0.50 + 0.35 * sentiment_, 0.15, 0.85);
     double eff_buy_prob =
-        (std::abs(sentiment_) > 0.35) ? base_buy_prob : std::clamp(base_buy_prob + micro_wave_, 0.32, 0.68);
+        (std::abs(sentiment_) > 0.35) ? base_buy_prob : std::clamp(base_buy_prob + total_wave, 0.28, 0.72);
 
     // Price-adaptive notional-USD inventory guard: keeps the aggregate retail crowd pool
     // mean-reverting around flat across 10x rallies ($100k) and -99% crashes ($1 LUNA)
@@ -177,7 +193,7 @@ public:
 
     // Power-law / heavy-tailed order sizing scaled gently to preserve realistic dollar clip
     const double u = rng_.uniform01();
-    const double size_factor = u * u * (1.0 + 0.8 * std::abs(sentiment_));
+    const double size_factor = u * u * (1.0 + 0.8 * std::abs(sentiment_) + 1.1 * std::abs(total_wave));
     const double px_size_mult = std::clamp(10'000.0 / px_usd, 0.25, 25.0);
     const QtyLot span = std::max<QtyLot>(1, cfg_.max_order_qty - cfg_.min_order_qty);
     const double raw_qty =
@@ -223,10 +239,12 @@ private:
 
   HawkesConfig cfg_{};
   FastRng rng_;
+  FastRng wave_rng_;
   double sentiment_ = 0.0;
   double panic_intensity_ = 0.0;
   double excitation_r_ = 0.0;
   double micro_wave_ = 0.0;
+  double regime_wave_ = 0.0;
   bool suppress_micro_wave_ = false;
   bool is_eliminated_ = false;
   QtyLot position_qty_ = 0;

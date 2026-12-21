@@ -224,7 +224,8 @@ class DemoCognitiveEngine:
 
     _BEARISH_KW = (
         "halt", "hack", "exploit", "insolv", "bankrupt", "depeg", "freeze", "sec ",
-        "ban", "default", "collapse", "fraud", "seized", "drain", "emergency",
+        "banned", "trading ban", "regulatory ban", "crypto ban",
+        "default", "collapse", "fraud", "seized", "drain", "emergency",
         "暂停提现", "暂停提币", "停提", "黑客", "暴雷", "破产", "脱锚", "挤兑", "崩盘", "冻结", "起诉",
     )
     _BULLISH_KW = (
@@ -237,7 +238,17 @@ class DemoCognitiveEngine:
         "preparing to reopen", "verifies 100% reserve", "liquidity backstop", "stabilizing near",
         "bounty negotiation", "assets secured", "审计完成", "审计通过", "准备恢复", "流动性托底",
     )
+    _MILD_BULLISH_KW = (
+        "twap accumulation", "risk-on bids", "softer than consensus", "withdrawn from major exchange",
+        "treasury allocation", "dip accumulation", "net buy volume",
+    )
+    _MILD_BEARISH_KW = (
+        "hawkish", "exchange hot wallet", "depositing 11,200", "put-heavy",
+        "funding flips negative", "cautious de-risking", "thinning bids", "crowding risk",
+    )
     _MARK_RE = re.compile(r"mark=\$([0-9,]+\.\d+)")
+    _BID_RE = re.compile(r"bid=\$([0-9,]+\.\d+)")
+    _ASK_RE = re.compile(r"ask=\$([0-9,]+\.\d+)")
     _OFI_RE = re.compile(r"OFI=([+-]\d+\.\d+)")
     _EVAP_RE = re.compile(r"depth_evap=(\d+\.\d+)%")
     _POS_RE = re.compile(r"pos=([+-]\d+\.\d+)")
@@ -259,6 +270,8 @@ class DemoCognitiveEngine:
 
         mark = self._parse_float(self._MARK_RE, user_prompt, 10000.0)
         mark_tick = max(100, int(round(mark * 100)))
+        best_bid = self._parse_float(self._BID_RE, user_prompt, -1.0)
+        best_ask = self._parse_float(self._ASK_RE, user_prompt, -1.0)
         ofi = self._parse_float(self._OFI_RE, user_prompt, 0.0)
         evap = self._parse_float(self._EVAP_RE, user_prompt, 0.0)
         pos = self._parse_float(self._POS_RE, user_prompt, 0.0)
@@ -277,15 +290,19 @@ class DemoCognitiveEngine:
 
         wire_bias = self._score_text(wire_section)
         chat_bias = self._score_text(peer_chat_section)
+        is_stabilize_wire = any(k in wire_section.lower() for k in self._STABILIZE_KW)
 
         # Tier 3 never sees wire_section (enforced by prompt builder & respected here)
         if persona.tier == 3:
             wire_bias = 0.0
+            is_stabilize_wire = False
 
         decision = self._decide_for_persona(
             persona=persona,
             call_num=n,
             mark_tick=mark_tick,
+            best_bid=best_bid,
+            best_ask=best_ask,
             ofi=ofi,
             evap=evap,
             pos=pos,
@@ -293,6 +310,7 @@ class DemoCognitiveEngine:
             spread_bps=spread_bps,
             wire_bias=wire_bias,
             chat_bias=chat_bias,
+            is_stabilize_wire=is_stabilize_wire,
             trigger_line=user_prompt.splitlines()[0] if user_prompt else "",
         )
         return json.dumps(decision, ensure_ascii=False)
@@ -302,6 +320,8 @@ class DemoCognitiveEngine:
         persona: PersonaSpec,
         call_num: int,
         mark_tick: int,
+        best_bid: float,
+        best_ask: float,
         ofi: float,
         evap: float,
         pos: float,
@@ -309,6 +329,7 @@ class DemoCognitiveEngine:
         spread_bps: float,
         wire_bias: float,
         chat_bias: float,
+        is_stabilize_wire: bool,
         trigger_line: str,
     ) -> dict[str, Any]:
         aid = persona.agent_id
@@ -327,8 +348,16 @@ class DemoCognitiveEngine:
         if aid == "MM-Chief":
             mark_usd = max(0.01, mark_tick / 100.0)
             pos_notional_usd = abs(pos) * mark_usd
+            book_empty = (best_bid == 0.0) or (best_ask == 0.0) or (spread_bps <= 0.0)
+            book_healthy_for_unwind = (
+                not book_empty
+                and 0.0 < spread_bps <= 20.0
+                and evap < 40.0
+                and abs(ofi) < 0.65
+            )
 
-            if wire_bias <= -0.6 or (ofi <= -0.85 and evap >= 40.0) or liqs >= 2:
+            # 1a. Severe negative crash / toxic sell flow
+            if wire_bias <= -0.6 or (not book_empty and ((ofi <= -0.85 and evap >= 40.0) or liqs >= 2)):
                 mode = "PULL_ALL_BIDS" if (wire_bias <= -0.8 or (ofi <= -0.88 and evap >= 50.0)) else "DEFENSIVE_WIDEN"
                 res: dict[str, Any] = {
                     "thought": (
@@ -358,12 +387,91 @@ class DemoCognitiveEngine:
                     res["guardrail"] = {"pull_if_spread_bps_gt": 250, "exit_ratio": 0.0}
                 return res
 
-            # Extreme runaway inventory while book liquidity is healthy -> controlled partial unwind
-            if pos_notional_usd >= 12_000_000.0 and spread_bps <= 20.0 and abs(ofi) < 0.65:
+            # 1b. Severe upward short-squeeze defense -> widen defensively & boost skew so MM isn't run over on vertical rallies
+            if not book_empty and ofi >= 0.85 and evap >= 40.0:
+                return {
+                    "thought": (
+                        f"Violent upward short-squeeze toxicity detected (OFI={ofi:+.2f}, evap={evap:.1f}%, "
+                        f"pos={pos:+.1f}). Widening spreads defensively with strong inventory skew."
+                    ),
+                    "social_post": "单边轧空导致卖盘深度骤减，做市商已拉宽防御点差控制库存风险。",
+                    "sentiment": 0.35,
+                    "action": {
+                        "type": "mm_control",
+                        "side": "buy",
+                        "size_pct": 0.0,
+                        "price_offset_bps": 0,
+                        "mm_params": {
+                            "regime_mode": "DEFENSIVE_WIDEN",
+                            "base_spread_bps": 11.0,
+                            "spread_mult": 2.2,
+                            "gamma": 0.55,
+                            "depth_scale": 0.45,
+                            "toxicity_threshold": 0.58,
+                        },
+                    },
+                    "guardrail": {"pull_if_spread_bps_gt": 250, "exit_ratio": 0.0},
+                }
+
+            # 1c. Explicit crisis resolution / major bullish relief -> ALWAYS restore NORMAL two-sided depth first!
+            if wire_bias >= 0.6:
+                hi_gamma = 0.55 if pos_notional_usd >= 6_000_000.0 else 0.25
+                return {
+                    "thought": (
+                        f"Major relief/resumption wire confirmed (wire={wire_bias:+.2f}); solvency & withdrawal risk cleared. "
+                        f"Restoring full NORMAL two-sided market making depth immediately (gamma={hi_gamma:.2f})."
+                    ),
+                    "social_post": "提币与流动性风险解除，做市商已恢复全档双边深度报价。",
+                    "sentiment": 0.65,
+                    "action": {
+                        "type": "mm_control",
+                        "side": "buy",
+                        "size_pct": 0.0,
+                        "price_offset_bps": 0,
+                        "mm_params": {
+                            "regime_mode": "NORMAL",
+                            "base_spread_bps": 5.0,
+                            "spread_mult": 1.0,
+                            "gamma": hi_gamma,
+                            "depth_scale": 1.0,
+                            "toxicity_threshold": 0.68,
+                        },
+                    },
+                }
+
+            # 1d. Empty-book vacuum recovery guard: NEVER mistake 0.0bps empty book for a tight spread!
+            # Immediately restore passive two-sided quoting (with elevated skew if holding heavy inventory).
+            if book_empty:
+                rec_gamma = 0.60 if pos_notional_usd >= 4_500_000.0 else 0.28
+                return {
+                    "thought": (
+                        f"Order book vacuum detected (bid=${best_bid:,.2f}, ask=${best_ask:,.2f}, spread={spread_bps:.1f}bps, "
+                        f"pos={pos:+.1f}). Immediately restoring NORMAL two-sided passive quoting to rebuild liquidity."
+                    ),
+                    "social_post": "检测到盘口深度抽干，做市商正在重新铺设双边流动性报价。",
+                    "sentiment": 0.10,
+                    "action": {
+                        "type": "mm_control",
+                        "side": "buy" if pos < 0 else "sell",
+                        "size_pct": 0.0,
+                        "price_offset_bps": 0,
+                        "mm_params": {
+                            "regime_mode": "NORMAL",
+                            "base_spread_bps": 5.8,
+                            "spread_mult": 1.1,
+                            "gamma": rec_gamma,
+                            "depth_scale": 0.85,
+                            "toxicity_threshold": 0.65,
+                        },
+                    },
+                }
+
+            # 1e. Extreme runaway inventory while book liquidity is GENUINELY two-sided & healthy -> controlled partial unwind
+            if pos_notional_usd >= 12_000_000.0 and book_healthy_for_unwind:
                 return {
                     "thought": (
                         f"Inventory exposure extreme (pos={pos:+.1f}, notional=${pos_notional_usd / 1e6:.1f}M) "
-                        f"while spread is tight ({spread_bps:.1f}bps). Executing controlled healthy-book AGGRESSIVE_UNWIND."
+                        f"while two-sided book spread is healthy ({spread_bps:.1f}bps). Executing controlled AGGRESSIVE_UNWIND."
                     ),
                     "social_post": "",
                     "sentiment": 0.0,
@@ -383,8 +491,8 @@ class DemoCognitiveEngine:
                     },
                 }
 
-            # Elevated one-sided inventory -> crank Avellaneda-Stoikov gamma to passively skew & flatten with rebates!
-            if pos_notional_usd >= 4_500_000.0 and wire_bias < 0.6:
+            # 1f. Elevated one-sided inventory -> crank Avellaneda-Stoikov gamma to passively skew & flatten with rebates!
+            if pos_notional_usd >= 4_500_000.0:
                 hi_gamma = 0.65 if pos_notional_usd >= 8_000_000.0 else 0.50
                 return {
                     "thought": (
@@ -409,39 +517,15 @@ class DemoCognitiveEngine:
                     },
                 }
 
-            # Explicit crisis resolution / withdrawals resumed -> restore FULL two-sided depth!
-            if wire_bias >= 0.6:
-                return {
-                    "thought": (
-                        f"Major relief/resumption wire confirmed (wire={wire_bias:+.2f}); solvency & withdrawal risk cleared. "
-                        "Restoring full NORMAL two-sided market making depth immediately."
-                    ),
-                    "social_post": "提币与流动性风险解除，做市商已恢复全档双边深度报价。",
-                    "sentiment": 0.65,
-                    "action": {
-                        "type": "mm_control",
-                        "side": "buy",
-                        "size_pct": 0.0,
-                        "price_offset_bps": 0,
-                        "mm_params": {
-                            "regime_mode": "NORMAL",
-                            "base_spread_bps": 5.0,
-                            "spread_mult": 1.0,
-                            "gamma": 0.25,
-                            "depth_scale": 1.0,
-                            "toxicity_threshold": 0.68,
-                        },
-                    },
-                }
-            # Intermediate stabilization (e.g. audit update) -> step back from bid-pull to defensive two-sided
-            if wire_bias >= 0.25 or abs(ofi) >= 0.58:
+            # 1g. Intermediate crisis stabilization (e.g. audit update) or elevated directional flow -> defensive two-sided
+            if is_stabilize_wire or abs(ofi) >= 0.58:
                 return {
                     "thought": (
                         f"Stabilization update / elevated flow (wire={wire_bias:+.2f}, OFI={ofi:+.2f}); "
                         "maintaining defensive two-sided book with recovering depth."
                     ),
-                    "social_post": "阶段性审计进展缓解恐慌，盘口正在逐步恢复双边报价。" if wire_bias >= 0.25 else "",
-                    "sentiment": 0.35 if (wire_bias >= 0.25 or ofi >= 0) else -0.25,
+                    "social_post": "阶段性审计进展缓解恐慌，盘口正在逐步恢复双边报价。" if is_stabilize_wire else "",
+                    "sentiment": 0.35 if (is_stabilize_wire or ofi >= 0) else -0.25,
                     "action": {
                         "type": "mm_control",
                         "side": "buy",
@@ -550,6 +634,41 @@ class DemoCognitiveEngine:
                         "reduce_only": True,
                     },
                 }
+            # Organic mild catalyst / crowding rumor -> tactical directional probe + floor mind-games!
+            if wire_bias <= -0.30 and pos > -90.0:
+                return {
+                    "thought": "链上/宏观出现温和偏空催化，市场尚未形成一致预期。先在广场轻描淡写安抚情绪，私下小仓位顺势试空测探买盘承接力。",
+                    "social_post": "这点链上异动属于正常调仓，下方买盘稳得很。",
+                    "sentiment": 0.30,
+                    "action": {
+                        "type": "market",
+                        "side": "sell",
+                        "size_pct": 0.18,
+                        "price_offset_bps": 0,
+                    },
+                    "guardrail": {
+                        "stop_loss_tick": int(mark_tick * 1.018),
+                        "panic_drop_bps_1s": 130,
+                        "exit_ratio": 0.85,
+                    },
+                }
+            if wire_bias >= 0.30 and not is_stabilize_wire and pos < 90.0:
+                return {
+                    "thought": "买盘积累与温和利好共振，先在广场泼点冷水压住跟风盘，私下轻仓扫货建立先手多单。",
+                    "social_post": "这种小利好往往是一日游，追高容易站岗。",
+                    "sentiment": -0.25,
+                    "action": {
+                        "type": "market",
+                        "side": "buy",
+                        "size_pct": 0.18,
+                        "price_offset_bps": 0,
+                    },
+                    "guardrail": {
+                        "stop_loss_tick": int(mark_tick * 0.982),
+                        "panic_drop_bps_1s": 130,
+                        "exit_ratio": 0.85,
+                    },
+                }
             # Profit-taking mean-reversion when shock cools so market stabilizes organically
             if abs(pos) >= 80.0 and wire_bias == 0.0 and abs(ofi) < 0.35:
                 return {
@@ -599,6 +718,40 @@ class DemoCognitiveEngine:
                         "type": "market",
                         "side": "buy",
                         "size_pct": 0.40,
+                        "price_offset_bps": 0,
+                    },
+                    "guardrail": {
+                        "stop_loss_tick": int(mark_tick * 0.988),
+                        "panic_drop_bps_1s": 90,
+                        "exit_ratio": 1.0,
+                    },
+                }
+            if wire_bias <= -0.30 and pos > -50.0:
+                return {
+                    "thought": "捕捉到温和偏空催化信号，轻仓快进快出试空并挂紧哨兵止损。",
+                    "social_post": "",
+                    "sentiment": -0.35,
+                    "action": {
+                        "type": "market",
+                        "side": "sell",
+                        "size_pct": 0.16,
+                        "price_offset_bps": 0,
+                    },
+                    "guardrail": {
+                        "stop_loss_tick": int(mark_tick * 1.012),
+                        "panic_drop_bps_1s": 90,
+                        "exit_ratio": 1.0,
+                    },
+                }
+            if wire_bias >= 0.30 and not is_stabilize_wire and pos < 50.0:
+                return {
+                    "thought": "捕捉到温和偏多流动催化，轻仓抢跑试多并配紧止损线。",
+                    "social_post": "",
+                    "sentiment": 0.35,
+                    "action": {
+                        "type": "market",
+                        "side": "buy",
+                        "size_pct": 0.16,
                         "price_offset_bps": 0,
                     },
                     "guardrail": {
@@ -667,6 +820,41 @@ class DemoCognitiveEngine:
                         "stop_loss_tick": int(mark_tick * 1.05),
                         "panic_drop_bps_1s": 180,
                         "exit_ratio": 0.75,
+                    },
+                }
+            # Contrarian disagreement on mild organic hype/fud: fade crowded moves passively!
+            if wire_bias <= -0.30 and ofi <= -0.20 and pos < 120.0:
+                return {
+                    "thought": "盘面因温和利空传闻出现短线偏空拥挤，反手在下方挂轻仓限价买单博弈情绪过度反应。",
+                    "social_post": "传闻未经证实就砸盘，我在下方挂点限价买单接着。",
+                    "sentiment": 0.25,
+                    "action": {
+                        "type": "limit",
+                        "side": "buy",
+                        "size_pct": 0.14,
+                        "price_offset_bps": -15,
+                    },
+                    "guardrail": {
+                        "stop_loss_tick": int(mark_tick * 0.97),
+                        "panic_drop_bps_1s": 160,
+                        "exit_ratio": 0.8,
+                    },
+                }
+            if wire_bias >= 0.30 and not is_stabilize_wire and ofi >= 0.20 and pos > -120.0:
+                return {
+                    "thought": "温和利好引发短线追多情绪，反手在上方挂轻仓限价卖单吃流动性溢价。",
+                    "social_post": "多头情绪有点上头了，上方挂点限价卖单等回踩。",
+                    "sentiment": -0.25,
+                    "action": {
+                        "type": "limit",
+                        "side": "sell",
+                        "size_pct": 0.14,
+                        "price_offset_bps": 15,
+                    },
+                    "guardrail": {
+                        "stop_loss_tick": int(mark_tick * 1.03),
+                        "panic_drop_bps_1s": 160,
+                        "exit_ratio": 0.8,
                     },
                 }
             if abs(pos) > 80.0 and wire_bias == 0.0 and abs(ofi) < 0.30:
@@ -963,6 +1151,12 @@ class DemoCognitiveEngine:
         bear = sum(1 for k in cls._BEARISH_KW if k in low)
         if bear > 0:
             return -min(1.0, 0.45 + 0.25 * bear)
+        mild_bull = sum(1 for k in cls._MILD_BULLISH_KW if k in low)
+        mild_bear = sum(1 for k in cls._MILD_BEARISH_KW if k in low)
+        if mild_bull > 0 and mild_bear == 0:
+            return 0.38
+        if mild_bear > 0 and mild_bull == 0:
+            return -0.38
         return 0.0
 
     @classmethod

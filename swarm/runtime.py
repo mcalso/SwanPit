@@ -135,7 +135,7 @@ class SwarmRuntime:
         ws_port: int = 8765,
         enable_ws: bool = True,
         max_budget_usd: float = 2.78,
-        ambient_noise_interval_s: float = 45.0,
+        ambient_noise_interval_s: float = 30.0,
         delay_scale: float = 1.0,
         fair_play_delay_ms: Optional[int] = None,
         record_cog_path: Optional[str] = None,
@@ -368,8 +368,12 @@ class SwarmRuntime:
         await self.scheduler.handle_exchange_event(msg_type, ev)
         if msg_type == MsgType.AccountStateEvent:
             assert isinstance(ev, AccountStateEvent)
-            aid = self.scheduler.acct_to_agent.get(ev.account_id, f"Acct-{ev.account_id}")
-            st_obj = self.scheduler.agents.get(aid)
+            sp_obj = self.scheduler.system_pools.get(ev.account_id)
+            aid = self.scheduler.acct_to_agent.get(
+                ev.account_id,
+                sp_obj.agent_id if sp_obj is not None else f"Acct-{ev.account_id}",
+            )
+            st_obj = self.scheduler.agents.get(aid) or sp_obj
             pos_qty = ev.position_qty / QTY_SCALE
             avg_entry = (
                 (ev.entry_notional / QUOTE_SCALE) / abs(pos_qty)
@@ -399,6 +403,9 @@ class SwarmRuntime:
                     else None
                 )
                 acct_payload["max_drawdown_pct"] = round(st_obj.max_drawdown_pct, 2)
+                if sp_obj is not None:
+                    acct_payload["is_system_pool"] = True
+                    acct_payload["respawn_count"] = sp_obj.respawn_count
             self._record_cog_event("account_state", acct_payload)
             if self.enable_ws and self.ws_server.client_count > 0:
                 await self.ws_server.broadcast("account_state", acct_payload)
@@ -454,7 +461,11 @@ class SwarmRuntime:
         elif msg_type == MsgType.LiquidationEvent:
             assert isinstance(ev, LiquidationEvent)
             self._total_liqs += 1
-            agent_id = self.scheduler.acct_to_agent.get(ev.account_id, f"Acct-{ev.account_id}")
+            sp_obj = self.scheduler.system_pools.get(ev.account_id)
+            agent_id = self.scheduler.acct_to_agent.get(
+                ev.account_id,
+                sp_obj.agent_id if sp_obj is not None else f"Acct-{ev.account_id}",
+            )
             exec_px = ev.exec_price / PRICE_SCALE
             self._record_kline_marker(ev.sim_ts_ns, "liquidation", exec_px, f"LIQ {agent_id}")
             liq_payload = {
@@ -955,6 +966,7 @@ class SwarmRuntime:
                     "clock_mode": self.scheduler.clock_mode.name,
                     "provider": self.router.default_provider,
                     "leaderboard": autopsy["leaderboard"],
+                    "system_pools": self.scheduler.build_system_pools_summary(),
                     "desks": [
                         {
                             "agent_id": p.agent_id,

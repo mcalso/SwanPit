@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <limits>
 #include <vector>
 
 namespace swanpit::bots {
@@ -68,6 +69,7 @@ struct MMConfig {
   int32_t level_step_bps_x100 = 300;        // 3.00 bps spacing between levels
   QtyLot base_level_qty = 10'000;           // 10.000 contracts at touch, grows deeper
   QtyLot max_inventory_qty = 500'000;       // 500.000 contracts max inventory limit
+  int32_t imr_ppm = 200'000;                // 20% IMR (5x leverage) for equity-aware quote sizing
 
   // Auto-defense thresholds
   double vol_widen_threshold_bps = 18.0;    // short-term EWMA return std > 18 bps widens quotes
@@ -104,11 +106,17 @@ public:
     force_refresh_ = true;
     is_eliminated_ = false;
     position_qty_ = 0;
+    wallet_balance_ = 0;
+    unrealized_pnl_ = 0;
+    has_account_state_ = false;
   }
 
   void on_account_state(const AccountStateEvent& ev) noexcept {
     if (ev.account_id != cfg_.account_id) return;
     position_qty_ = ev.position_qty;
+    wallet_balance_ = ev.wallet_balance;
+    unrealized_pnl_ = ev.unrealized_pnl;
+    has_account_state_ = true;
     is_eliminated_ = (ev.is_eliminated != 0);
   }
 
@@ -246,42 +254,61 @@ public:
       bc.account_id = cfg_.account_id;
       bc.side_filter = SideFilter::Both;
       on_batch_cancel(bc);
-      if (position_qty_ != 0) {
+      const bool has_opp_liq =
+          (position_qty_ > 0) ? (snap.best_bid > 0) : (position_qty_ < 0 ? (snap.best_ask > 0) : false);
+      if (position_qty_ != 0 && has_opp_liq) {
         const QtyLot abs_pos = abs_i64(position_qty_);
+        const Side uw_side = (position_qty_ > 0) ? Side::Sell : Side::Buy;
+        const auto& opp_levels = (uw_side == Side::Sell) ? snap.bids : snap.asks;
+        const uint32_t opp_cnt = std::min<uint32_t>(
+            3U, static_cast<uint32_t>((uw_side == Side::Sell) ? snap.bid_levels_count : snap.ask_levels_count));
+        QtyLot opp_depth = 0;
+        for (uint32_t i = 0; i < opp_cnt; ++i) {
+          opp_depth += opp_levels[i].qty;
+        }
+        QtyLot uw_qty = std::min(abs_pos, std::max<QtyLot>(kQtyScale, abs_pos / 2));
+        // When L2 opposing depth is known, cap clip to 50% of top-3 depth so unwind doesn't wipe the book
+        if (opp_depth > 0) {
+          uw_qty = std::min(uw_qty, std::max<QtyLot>(kQtyScale, opp_depth / 2));
+          uw_qty = std::min(uw_qty, abs_pos);
+        }
         NewOrderReq unwind{};
         unwind.client_order_id = ++next_coid_;
         unwind.account_id = cfg_.account_id;
-        unwind.side = (position_qty_ > 0) ? Side::Sell : Side::Buy;
+        unwind.side = uw_side;
         unwind.order_type = OrderType::Market;
         unwind.tif = TimeInForce::IOC;
         unwind.flags = static_cast<uint8_t>(OrderFlags::ReduceOnly);
         unwind.price = 0;
-        // Clamp to abs_pos so fractional < 1.0 lot positions are never rejected by ReduceOnly!
-        unwind.qty = std::min(abs_pos, std::max<QtyLot>(kQtyScale, abs_pos / 2));
+        unwind.qty = uw_qty;
         on_new_order(unwind);
+        sla_.record_sample(is_normal_vol, false, 0);
+        return;
       }
-      sla_.record_sample(is_normal_vol, false, 0);
-      return;
-    }
-
-    // Cancel stale ladder before posting updated quotes
-    {
+      // Vacuum safety fallback: if opposing depth is empty (or already flat), NEVER leave a 0/0 book!
+      // Fall through to passive quoting (defensive if still holding inventory, normal if flat).
+      effective = (position_qty_ != 0) ? MMRegimeMode::DefensiveWiden : MMRegimeMode::Normal;
+    } else {
+      // Cancel stale ladder before posting updated quotes
       BatchCancelReq bc{};
       bc.account_id = cfg_.account_id;
       bc.side_filter = SideFilter::Both;
       on_batch_cancel(bc);
     }
 
-    // Preserve healthy dollar depth & inventory limits during extreme low-price crashes (e.g. LUNA $1)
+    // Preserve healthy dollar depth & inventory limits symmetrically across BOTH crashes ($1 LUNA)
+    // AND multi-fold rallies ($50k-$100k short squeezes) so high prices never cause margin starvation!
     const double px_notional_mult = std::clamp(
-        1'000'000.0 / static_cast<double>(std::max<PriceTick>(10'000, ref_mid)), 1.0, 40.0);
-    const QtyLot soft_cap = static_cast<QtyLot>(
-        std::llround(static_cast<double>(cfg_.max_inventory_qty) * px_notional_mult));
+        1'000'000.0 / static_cast<double>(std::max<PriceTick>(10'000, ref_mid)), 0.02, 40.0);
+    const QtyLot soft_cap = std::max<QtyLot>(
+        kQtyScale * 5,
+        static_cast<QtyLot>(
+            std::llround(static_cast<double>(cfg_.max_inventory_qty) * px_notional_mult)));
     const QtyLot hard_cap = soft_cap * 3;
     const QtyLot abs_pos = abs_i64(position_qty_);
     bool quote_bids = (effective != MMRegimeMode::PullAllBids) &&
                       (position_qty_ < hard_cap);
-    const bool quote_asks = (position_qty_ > -hard_cap);
+    bool quote_asks = (position_qty_ > -hard_cap);
     if (effective == MMRegimeMode::PullAllBids) {
       ++toxicity_pull_count_;
     }
@@ -420,6 +447,80 @@ public:
         std::ceil(20'000.0 / static_cast<double>(std::max<PriceTick>(1, ref_mid))));
 
     const uint32_t levels = std::max<uint32_t>(1, cfg_.num_levels);
+
+    // Equity & free-margin-aware ladder scaling:
+    // Prevents total quote rejection (InsufficientMargin) after heavy drawdowns or 5x rallies!
+    // Inventory-reducing quotes (strictly_reducing in RiskEngine) need ZERO extra initial margin
+    // as long as cumulative reducing quotes <= |position_qty_|.
+    double bid_margin_scale = 1.0;
+    double ask_margin_scale = 1.0;
+    QtyLot bid_qty_cap = std::numeric_limits<QtyLot>::max();
+    QtyLot ask_qty_cap = std::numeric_limits<QtyLot>::max();
+    QtyLot min_order_lot = kQtyScale;
+
+    if (has_account_state_) {
+      const double equity_usd =
+          static_cast<double>(wallet_balance_ + unrealized_pnl_) / static_cast<double>(kQuoteScale);
+      const double px_usd =
+          std::max(0.01, static_cast<double>(ref_mid) / static_cast<double>(kPriceScale));
+      const double imr = std::clamp(
+          static_cast<double>(cfg_.imr_ppm) / static_cast<double>(kRateScale), 0.01, 1.0);
+      // 22% safety cushion covers price ticks + taker fee reserve in RiskEngine::check_new_order
+      const double max_gross_usd = std::max(0.0, (equity_usd / imr) * 0.78);
+      const double pos_usd =
+          (static_cast<double>(abs_pos) / static_cast<double>(kQtyScale)) * px_usd;
+      const double free_notional_usd = std::max(0.0, max_gross_usd - pos_usd);
+      const double free_contracts = free_notional_usd / px_usd;
+      const QtyLot free_lots =
+          static_cast<QtyLot>(std::floor(free_contracts * static_cast<double>(kQtyScale)));
+
+      double planned_bid_lots = 0.0;
+      double planned_ask_lots = 0.0;
+      for (uint32_t lvl = 0; lvl < levels; ++lvl) {
+        const double lvl_mult =
+            (1.0 + 0.2 * static_cast<double>(lvl)) * depth_scale * px_notional_mult;
+        if (quote_bids) {
+          planned_bid_lots += static_cast<double>(cfg_.base_level_qty) * lvl_mult * bid_size_scale;
+        }
+        if (quote_asks) {
+          planned_ask_lots += static_cast<double>(cfg_.base_level_qty) * lvl_mult * ask_size_scale;
+        }
+      }
+
+      // Compute side caps: reducing side gets |pos| + free_lots (strictly_reducing uses 0 margin!)
+      const QtyLot max_bid_lots = (position_qty_ < 0)
+                                      ? (abs_pos + free_lots)
+                                      : free_lots;
+      const QtyLot max_ask_lots = (position_qty_ > 0)
+                                      ? (abs_pos + free_lots)
+                                      : free_lots;
+
+      const QtyLot min_viable_lot = (px_usd >= 20'000.0) ? (kQtyScale / 10) : (kQtyScale / 4);
+      if (quote_bids) {
+        if (max_bid_lots < min_viable_lot) {
+          quote_bids = false;
+        } else if (planned_bid_lots > static_cast<double>(max_bid_lots) && planned_bid_lots > 1.0) {
+          bid_margin_scale = static_cast<double>(max_bid_lots) / planned_bid_lots;
+          bid_qty_cap = max_bid_lots;
+          min_order_lot = std::min(min_order_lot, min_viable_lot);
+        }
+      }
+      if (quote_asks) {
+        if (max_ask_lots < min_viable_lot) {
+          quote_asks = false;
+        } else if (planned_ask_lots > static_cast<double>(max_ask_lots) && planned_ask_lots > 1.0) {
+          ask_margin_scale = static_cast<double>(max_ask_lots) / planned_ask_lots;
+          ask_qty_cap = max_ask_lots;
+          min_order_lot = std::min(min_order_lot, min_viable_lot);
+        }
+      }
+    }
+
+    QtyLot emitted_bid_lots = 0;
+    QtyLot emitted_ask_lots = 0;
+    bool posted_any_bid = false;
+    bool posted_any_ask = false;
+
     for (uint32_t lvl = 0; lvl < levels; ++lvl) {
       const PriceTick raw_offset = static_cast<PriceTick>(
           std::llround(static_cast<double>(ref_mid) * (step_bps * lvl) / 10'000.0));
@@ -428,40 +529,54 @@ public:
       // Deeper levels carry gradually larger size (1.0x -> 2.4x)
       const double lvl_size_mult = (1.0 + 0.2 * static_cast<double>(lvl)) * depth_scale * px_notional_mult;
 
-      if (quote_bids && best_bid_q > offset_ticks) {
-        const QtyLot bid_qty =
-            std::max<QtyLot>(kQtyScale, static_cast<QtyLot>(std::llround(
-                                            static_cast<double>(cfg_.base_level_qty) * lvl_size_mult * bid_size_scale)));
-        const PriceTick bp = best_bid_q - offset_ticks;
-        NewOrderReq ord{};
-        ord.client_order_id = ++next_coid_;
-        ord.account_id = cfg_.account_id;
-        ord.side = Side::Buy;
-        ord.order_type = OrderType::Limit;
-        ord.tif = TimeInForce::PostOnly;
-        ord.price = bp;
-        ord.qty = bid_qty;
-        on_new_order(ord);
+      if (quote_bids && best_bid_q > offset_ticks && emitted_bid_lots < bid_qty_cap) {
+        QtyLot bid_qty = std::max<QtyLot>(
+            min_order_lot,
+            static_cast<QtyLot>(std::llround(
+                static_cast<double>(cfg_.base_level_qty) * lvl_size_mult * bid_size_scale * bid_margin_scale)));
+        const QtyLot rem_bid = bid_qty_cap - emitted_bid_lots;
+        if (bid_qty > rem_bid) bid_qty = rem_bid;
+        if (bid_qty >= min_order_lot) {
+          const PriceTick bp = best_bid_q - offset_ticks;
+          NewOrderReq ord{};
+          ord.client_order_id = ++next_coid_;
+          ord.account_id = cfg_.account_id;
+          ord.side = Side::Buy;
+          ord.order_type = OrderType::Limit;
+          ord.tif = TimeInForce::PostOnly;
+          ord.price = bp;
+          ord.qty = bid_qty;
+          on_new_order(ord);
+          emitted_bid_lots += bid_qty;
+          posted_any_bid = true;
+        }
       }
 
-      if (quote_asks) {
-        const QtyLot ask_qty =
-            std::max<QtyLot>(kQtyScale, static_cast<QtyLot>(std::llround(
-                                            static_cast<double>(cfg_.base_level_qty) * lvl_size_mult * ask_size_scale)));
-        const PriceTick ap = best_ask_q + offset_ticks;
-        NewOrderReq ord{};
-        ord.client_order_id = ++next_coid_;
-        ord.account_id = cfg_.account_id;
-        ord.side = Side::Sell;
-        ord.order_type = OrderType::Limit;
-        ord.tif = TimeInForce::PostOnly;
-        ord.price = ap;
-        ord.qty = ask_qty;
-        on_new_order(ord);
+      if (quote_asks && emitted_ask_lots < ask_qty_cap) {
+        QtyLot ask_qty = std::max<QtyLot>(
+            min_order_lot,
+            static_cast<QtyLot>(std::llround(
+                static_cast<double>(cfg_.base_level_qty) * lvl_size_mult * ask_size_scale * ask_margin_scale)));
+        const QtyLot rem_ask = ask_qty_cap - emitted_ask_lots;
+        if (ask_qty > rem_ask) ask_qty = rem_ask;
+        if (ask_qty >= min_order_lot) {
+          const PriceTick ap = best_ask_q + offset_ticks;
+          NewOrderReq ord{};
+          ord.client_order_id = ++next_coid_;
+          ord.account_id = cfg_.account_id;
+          ord.side = Side::Sell;
+          ord.order_type = OrderType::Limit;
+          ord.tif = TimeInForce::PostOnly;
+          ord.price = ap;
+          ord.qty = ask_qty;
+          on_new_order(ord);
+          emitted_ask_lots += ask_qty;
+          posted_any_ask = true;
+        }
       }
     }
 
-    sla_.record_sample(is_normal_vol, quote_bids && quote_asks, quoted_spread_bps, min_2tick_bps);
+    sla_.record_sample(is_normal_vol, posted_any_bid && posted_any_ask, quoted_spread_bps, min_2tick_bps);
   }
 
   [[nodiscard]] const MMConfig& config() const noexcept { return cfg_; }
@@ -490,6 +605,9 @@ private:
   MMObligationSLA sla_{};
   MMRegimeMode last_effective_regime_ = MMRegimeMode::Normal;
   QtyLot position_qty_ = 0;
+  QuoteAmount wallet_balance_ = 0;
+  QuoteAmount unrealized_pnl_ = 0;
+  bool has_account_state_ = false;
   bool is_eliminated_ = false;
   bool force_refresh_ = true;
   bool trade_seen_since_snap_ = false;

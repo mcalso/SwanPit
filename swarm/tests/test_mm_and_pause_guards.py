@@ -22,7 +22,7 @@ from swarm.client.wire import (
     Side,
     TradeEvent,
 )
-from swarm.isolation import EpistemicAuditor
+from swarm.isolation import AmbientNoiseFeed, EpistemicAuditor, NewsWireFormatter
 from swarm.llm_router import DemoCognitiveEngine
 from swarm.personas.catalog import get_default_personas, get_persona_by_id
 from swarm.runtime import SwarmRuntime
@@ -419,6 +419,168 @@ console.log('EQUITY_CHART_OK', ops.length);
             check=True,
         )
         self.assertIn("EQUITY_CHART_OK", proc.stdout)
+
+    def test_mm_chief_empty_book_recovery_and_short_squeeze_defense(self) -> None:
+        engine = DemoCognitiveEngine()
+        mm = get_persona_by_id("MM-Chief", get_default_personas("demo"))
+        assert mm is not None
+
+        # 1. Exact live incident repro: empty book (bid=$0, ask=$0, spread=0.00bps) with $13.8M inventory
+        #    MUST NEVER enter AGGRESSIVE_UNWIND — must immediately recover NORMAL quoting!
+        empty_book_prompt = (
+            "WAKEUP_TRIGGER: WIRE_NEWS\n"
+            "ACCOUNT: equity=$2,870,402.00 pos=+264.700\n"
+            "MARKET: mark=$52,382.64 last=$52,387.20 bid=$0.00 ask=$0.00 spread=0.00bps "
+            "OBI=+0.00 OFI=+0.00 top5_bid=0.0 lots ($0.00M) top5_ask=0.0 lots ($0.00M) "
+            "depth_evap=0.0% recent_liquidations=0\n"
+            "WIRE_FEED:\n[WIRE]: Routine check\nTRADING_FLOOR_CHAT:\n(quiet)\n"
+        )
+        d_rec = validate_decision(engine.infer(mm, empty_book_prompt), mm)
+        assert d_rec.action.mm_params is not None
+        self.assertEqual(d_rec.action.mm_params.regime_mode, MMRegimeMode.Normal)
+        self.assertGreaterEqual(d_rec.action.mm_params.inventory_skew_gamma_ppm, 500_000)
+
+        # 2. Major relief/resumption wire with heavy inventory MUST restore NORMAL (never AGGRESSIVE_UNWIND!)
+        relief_prompt = (
+            "WAKEUP_TRIGGER: WIRE_NEWS\n"
+            "ACCOUNT: equity=$2,870,402.00 pos=+264.700\n"
+            "MARKET: mark=$52,382.64 bid=$52,370.00 ask=$52,395.00 spread=4.77bps "
+            "OBI=+0.05 OFI=+0.05 depth_evap=0.0% recent_liquidations=0\n"
+            "WIRE_FEED:\n[WIRE]: RESOLVED: withdrawals officially RESUMED across all liquidity pools\n"
+            "TRADING_FLOOR_CHAT:\n(quiet)\n"
+        )
+        d_relief = validate_decision(engine.infer(mm, relief_prompt), mm)
+        assert d_relief.action.mm_params is not None
+        self.assertEqual(d_relief.action.mm_params.regime_mode, MMRegimeMode.Normal)
+
+        # 3. Violent upward short squeeze (OFI >= +0.85, evap >= 40%) -> DEFENSIVE_WIDEN + cancel-only guardrail!
+        squeeze_prompt = (
+            "WAKEUP_TRIGGER: PRICE_MOVE_PCT\n"
+            "ACCOUNT: equity=$25,000,000.00 pos=-120.000\n"
+            "MARKET: mark=$14,500.00 bid=$14,480.00 ask=$14,520.00 spread=27.59bps "
+            "OBI=+0.82 OFI=+0.91 depth_evap=55.0% recent_liquidations=0\n"
+            "WIRE_FEED:\n(none)\nTRADING_FLOOR_CHAT:\n(quiet)\n"
+        )
+        d_sq = validate_decision(engine.infer(mm, squeeze_prompt), mm)
+        assert d_sq.action.mm_params is not None
+        self.assertEqual(d_sq.action.mm_params.regime_mode, MMRegimeMode.DefensiveWiden)
+        self.assertIsNotNone(d_sq.guardrail)
+        assert d_sq.guardrail is not None
+        self.assertEqual(d_sq.guardrail.exit_ratio_ppm, 0)
+
+    def test_organic_ambient_wire_feed_catalysts_and_epistemic_hygiene(self) -> None:
+        feed = AmbientNoiseFeed()
+        engine = DemoCognitiveEngine()
+        mm = get_persona_by_id("MM-Chief", get_default_personas("demo"))
+        whale = get_persona_by_id("Whale-Predator", get_default_personas("demo"))
+        assert mm is not None and whale is not None
+
+        # Index 0 MUST stay strictly neutral for cold-start discipline
+        first = feed.next_headline()
+        self.assertEqual(engine._score_text(first), 0.0)
+
+        mild_bull_seen = 0
+        mild_bear_seen = 0
+        for i in range(18):
+            h = feed.next_headline()
+            EpistemicAuditor.assert_clean(h, context_label=f"ambient_{i}")
+            w = NewsWireFormatter.format_bulletin(900_000 + i, (i + 1) * 1_000_000_000, h)
+            sc = engine._score_text(w.formatted_text)
+            if 0.25 <= sc < 0.60:
+                mild_bull_seen += 1
+            elif -0.60 < sc <= -0.25:
+                mild_bear_seen += 1
+            # Mild organic catalysts MUST NEVER panic MM-Chief into PULL_ALL_BIDS!
+            mm_prompt = (
+                "WAKEUP_TRIGGER: WIRE_NEWS\n"
+                "ACCOUNT: equity=$30,000,000.00 pos=+10.000\n"
+                "MARKET: mark=$10,000.00 bid=$9,997.50 ask=$10,002.50 spread=5.00bps "
+                "OBI=+0.02 OFI=+0.05 depth_evap=0.0% recent_liquidations=0\n"
+                f"WIRE_FEED:\n  {w.formatted_text}\nTRADING_FLOOR_CHAT:\n(quiet)\n"
+            )
+            d_mm = validate_decision(engine.infer(mm, mm_prompt), mm)
+            assert d_mm.action.mm_params is not None
+            self.assertEqual(d_mm.action.mm_params.regime_mode, MMRegimeMode.Normal)
+
+        self.assertGreaterEqual(mild_bull_seen, 2)
+        self.assertGreaterEqual(mild_bear_seen, 2)
+
+        # Whale-Predator tactically engages on a mild bearish organic catalyst instead of always holding!
+        bear_h = next(h for h in AmbientNoiseFeed.ORGANIC_CATALYST_HEADLINES if engine._score_text(h) < 0)
+        whale_prompt = (
+            "WAKEUP_TRIGGER: WIRE_NEWS\n"
+            "ACCOUNT: equity=$4,000,000.00 pos=+0.000\n"
+            "MARKET: mark=$10,000.00 bid=$9,997.50 ask=$10,002.50 spread=5.00bps "
+            "OBI=-0.10 OFI=-0.15 depth_evap=0.0% recent_liquidations=0\n"
+            f"WIRE_FEED:\n  [00:01:00 UTC] [WIRE] {bear_h}\nTRADING_FLOOR_CHAT:\n(quiet)\n"
+        )
+        d_whale = validate_decision(engine.infer(whale, whale_prompt), whale)
+        self.assertEqual(d_whale.action.action_type, "market")
+        self.assertEqual(d_whale.action.side, "sell")
+
+    def test_system_pools_tracking_respawn_and_desk_inspector(self) -> None:
+        rt = SwarmRuntime(provider="demo", enable_ws=False)
+        fake = _FakeClient()
+        rt.client = fake  # type: ignore[assignment]
+        rt.scheduler.client = fake  # type: ignore[assignment]
+
+        async def _run() -> tuple[dict, dict, dict]:
+            # Simulate fills + liquidation + respawn on MM-2 Passive (acct 11) and a fill on Human-Whale (acct 99)
+            t1 = TradeEvent(1, 1_000_000_000, 1, 10_000 * PRICE_SCALE, 20 * QTY_SCALE, 1, 2, 11, 99, Side.Buy, 0)
+            await rt.scheduler.handle_exchange_event(MsgType.TradeEvent, t1)
+            a_elim = AccountStateEvent(
+                seq_no=2, sim_ts_ns=2_000_000_000, account_id=11, is_eliminated=True, role_flags=1,
+                wallet_balance=0, position_qty=0, entry_notional=0, unrealized_pnl=0,
+                open_order_margin=0, liq_price=0, realized_fee_total=0,
+            )
+            await rt.scheduler.handle_exchange_event(MsgType.AccountStateEvent, a_elim)
+            a_respawn = AccountStateEvent(
+                seq_no=3, sim_ts_ns=8_000_000_000, account_id=11, is_eliminated=False, role_flags=1,
+                wallet_balance=20_000_000 * QUOTE_SCALE, position_qty=0, entry_notional=0,
+                unrealized_pnl=0, open_order_margin=0, liq_price=0, realized_fee_total=0,
+            )
+            await rt.scheduler.handle_exchange_event(MsgType.AccountStateEvent, a_respawn)
+            a_human = AccountStateEvent(
+                seq_no=4, sim_ts_ns=9_000_000_000, account_id=99, is_eliminated=False, role_flags=0,
+                wallet_balance=25_000_000 * QUOTE_SCALE, position_qty=20 * QTY_SCALE,
+                entry_notional=200_000 * QUOTE_SCALE, unrealized_pnl=5_000 * QUOTE_SCALE,
+                open_order_margin=0, liq_price=0, realized_fee_total=80 * QUOTE_SCALE,
+            )
+            await rt.scheduler.handle_exchange_event(MsgType.AccountStateEvent, a_human)
+
+            init_resp = await rt.handle_god_command({"cmd": "get_state"})
+            mm2_detail = await rt.handle_god_command({"cmd": "get_desk_detail", "account_id": 11})
+            human_detail = await rt.handle_god_command({"cmd": "get_desk_detail", "account_id": 99})
+            assert init_resp and mm2_detail and human_detail
+            return init_resp, mm2_detail, human_detail
+
+        init_resp, mm2_detail, human_detail = asyncio.run(_run())
+        pools = init_resp["data"]["system_pools"]
+        self.assertEqual(len(pools), 5)
+        mm2_row = next(p for p in pools if p["account_id"] == 11)
+        self.assertEqual(mm2_row["agent_id"], "MM-2 Passive")
+        self.assertEqual(mm2_row["status"], "ALIVE")
+        self.assertEqual(mm2_row["respawn_count"], 1)
+        self.assertEqual(mm2_row["fills"], 1)
+
+        self.assertEqual(mm2_detail["type"], "desk_detail")
+        self.assertTrue(mm2_detail["data"]["is_system_pool"])
+        self.assertEqual(mm2_detail["data"]["respawn_count"], 1)
+        self.assertEqual(len(mm2_detail["data"]["recent_fills"]), 1)
+
+        self.assertEqual(human_detail["type"], "desk_detail")
+        self.assertEqual(human_detail["data"]["agent_id"], "Human-Whale")
+        self.assertEqual(human_detail["data"]["initial_balance_usd"], 25_000_000)
+        self.assertAlmostEqual(human_detail["data"]["pnl_pct"], 0.02, places=2)
+        self.assertAlmostEqual(human_detail["data"]["position_qty"], 20.0, places=2)
+        self.assertAlmostEqual(human_detail["data"]["volume_usd"], 200_000.0, places=1)
+
+        # Studio UI exposes the AI / POOLS leaderboard toggle & INITIAL_SYSTEM_POOLS
+        html = (REPO_ROOT / "studio" / "index.html").read_text(encoding="utf-8")
+        app_js = (REPO_ROOT / "studio" / "js" / "app.js").read_text(encoding="utf-8")
+        self.assertIn('id="lbViewTabs"', html)
+        self.assertIn('data-lb-view="pools"', html)
+        self.assertIn("INITIAL_SYSTEM_POOLS", app_js)
 
 
 if __name__ == "__main__":

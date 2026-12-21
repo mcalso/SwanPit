@@ -15,6 +15,14 @@ const INITIAL_DESKS = [
   { agent_id: "Degen-15x", account_id: 34, tier: 3, initial: 150_000 },
 ];
 
+const INITIAL_SYSTEM_POOLS = [
+  { agent_id: "MM-2 Passive", account_id: 11, pool_kind: "mm", initial: 20_000_000, max_leverage: 5 },
+  { agent_id: "Retail-Hawkes", account_id: 20, pool_kind: "flow", initial: 100_000_000, max_leverage: 5 },
+  { agent_id: "Arb-MeanRev", account_id: 21, pool_kind: "flow", initial: 50_000_000, max_leverage: 5 },
+  { agent_id: "Momentum-Chaser", account_id: 22, pool_kind: "flow", initial: 30_000_000, max_leverage: 5 },
+  { agent_id: "Human-Whale", account_id: 99, pool_kind: "human", initial: 25_000_000, max_leverage: 4 },
+];
+
 const PROVIDER_DEFAULT_MODELS = {
   demo: "demo-v1",
   deepseek: "deepseek-chat",
@@ -102,7 +110,9 @@ const state = {
   thoughtCount: 0,
   peakEvapPct: 0,
   crowdSentiment: 0,
+  lbView: "ai", // ai | pools
   desks: new Map(),
+  systemPools: new Map(),
   squarePosts: [],
   thoughtItems: [],
   squareFilter: "ALL",
@@ -193,12 +203,44 @@ function isLiveSessionMode() {
   return state.mode === "live" || state.mode === "historical";
 }
 
+function initSystemPoolMap() {
+  state.systemPools.clear();
+  for (const sp of INITIAL_SYSTEM_POOLS) {
+    state.systemPools.set(sp.account_id, {
+      ...sp,
+      tier: 0,
+      is_custom: false,
+      is_system_pool: true,
+      respawn_count: 0,
+      strategy_style: sp.pool_kind,
+      model_provider: sp.pool_kind === "human" ? "human" : "cpp20",
+      model_name: sp.pool_kind === "human" ? "console" : "engine-bot",
+      last_runtime_model: "",
+      ...makeFreshDeskMetrics(sp.initial),
+    });
+  }
+}
+
+function getPoolDisplayName(pool) {
+  if (!pool) return "";
+  const key = `poolName${Number(pool.account_id)}`;
+  const localized = t(key);
+  return localized && localized !== key ? localized : pool.agent_id;
+}
+
+function getPoolKindTag(poolKind) {
+  if (poolKind === "mm") return { cls: "pool-mm", label: t("poolTagMm") };
+  if (poolKind === "human") return { cls: "pool-human", label: t("poolTagHuman") };
+  return { cls: "pool-flow", label: t("poolTagFlow") };
+}
+
 function initDeskMap() {
   state.desks.clear();
   for (const d of INITIAL_DESKS) {
     state.desks.set(d.account_id, {
       ...d,
       is_custom: false,
+      is_system_pool: false,
       strategy_style: "balanced",
       model_provider: "demo",
       model_name: "",
@@ -206,6 +248,7 @@ function initDeskMap() {
       ...makeFreshDeskMetrics(d.initial),
     });
   }
+  initSystemPoolMap();
 }
 
 function resetVisualState({ keepCustomDesks = false } = {}) {
@@ -213,6 +256,7 @@ function resetVisualState({ keepCustomDesks = false } = {}) {
     for (const d of state.desks.values()) {
       Object.assign(d, makeFreshDeskMetrics(d.initial));
     }
+    initSystemPoolMap();
   } else {
     initDeskMap();
   }
@@ -609,20 +653,50 @@ function recordLocalEquitySample(desk, simTsNs) {
 }
 
 function renderLeaderboard() {
-  const rows = Array.from(state.desks.values()).sort((a, b) => {
-    if (a.eliminated !== b.eliminated) return a.eliminated ? 1 : -1;
-    return b.pnl_pct - a.pnl_pct;
+  const isPoolsView = state.lbView === "pools";
+  const poolAlert = Array.from(state.systemPools.values()).some((p) => p.eliminated);
+  document.querySelectorAll("#lbViewTabs [data-lb-view]").forEach((btn) => {
+    const v = btn.dataset.lbView;
+    btn.classList.toggle("active", v === state.lbView);
+    if (v === "pools") {
+      btn.classList.toggle("pool-alert", poolAlert);
+      btn.title = t("lbTabPoolsTip");
+    }
   });
+
+  const rows = isPoolsView
+    ? Array.from(state.systemPools.values())
+    : Array.from(state.desks.values()).sort((a, b) => {
+        if (a.eliminated !== b.eliminated) return a.eliminated ? 1 : -1;
+        return b.pnl_pct - a.pnl_pct;
+      });
 
   const rowTip = escHtml(t("lbRowTip"));
   $("leaderboardBody").innerHTML = rows
     .map((r) => {
       const pnlCls = r.pnl_pct >= 0 ? "up" : "down";
+      const respawnHtml =
+        isPoolsView && Number(r.respawn_count || 0) > 0
+          ? `<span class="respawn-tag" title="Respawned ${Number(r.respawn_count)}x">↺${Number(r.respawn_count)}</span>`
+          : "";
       const stHtml = r.eliminated
         ? `<span class="st-dead">${t("stDead")}</span>`
-        : `<span class="st-alive">${t("stAlive")}</span>`;
+        : `<span class="st-alive">${t("stAlive")}</span>${respawnHtml}`;
       const eqStr = fmtCompactUsd(r.equity_usd);
       const volStr = fmtCompactUsd(r.volume_usd || 0);
+      if (isPoolsView) {
+        const displayName = getPoolDisplayName(r);
+        const tag = getPoolKindTag(r.pool_kind);
+        return `<tr class="${r.eliminated ? "eliminated" : ""}" data-inspect-acct="${Number(r.account_id)}" title="${rowTip}">
+          <td class="lb-desk-cell">${escHtml(displayName)}</td>
+          <td><span class="tier-tag ${tag.cls}">${escHtml(tag.label)}</span></td>
+          <td class="${r.position_qty >= 0 ? "up" : "down"}">${r.position_qty >= 0 ? "+" : ""}${r.position_qty.toFixed(1)}</td>
+          <td class="muted">${volStr}</td>
+          <td>${eqStr}</td>
+          <td class="${pnlCls}">${r.pnl_pct >= 0 ? "+" : ""}${r.pnl_pct.toFixed(1)}%</td>
+          <td>${stHtml}</td>
+        </tr>`;
+      }
       const customMark = r.is_custom ? `<span class="custom-dot" title="Custom AI">★</span>` : "";
       const effModel = r.last_runtime_model || (r.model_provider ? `${r.model_provider}/${r.model_name || ""}` : "demo");
       const provTag = formatProviderTag(r.model_provider, effModel);
@@ -759,8 +833,13 @@ function renderThoughtFeed() {
 
 // ---------------- Clickable Desk Performance & Equity Inspector ----------------
 
+function getTrackedAccount(accountId) {
+  const num = Number(accountId);
+  return state.desks.get(num) || state.systemPools.get(num) || null;
+}
+
 function buildLocalDeskDetail(accountId) {
-  const d = state.desks.get(Number(accountId));
+  const d = getTrackedAccount(accountId);
   if (!d) return null;
   const initial = Number(d.initial || 500_000);
   const eq = Number(d.equity_usd ?? initial);
@@ -768,16 +847,20 @@ function buildLocalDeskDetail(accountId) {
   const pnlPct = initial > 0 ? (pnlUsd / initial) * 100 : 0;
   const costMap = state.lastLlmCost?.cost_by_agent_usd || {};
   const callsMap = state.lastLlmCost?.calls_by_agent || {};
-  const llmCostUsd = Number(costMap[d.agent_id] || 0);
-  const llmCalls = Number(callsMap[d.agent_id] || 0);
+  const llmCostUsd = d.is_system_pool ? 0 : Number(costMap[d.agent_id] || 0);
+  const llmCalls = d.is_system_pool ? 0 : Number(callsMap[d.agent_id] || 0);
   const pf =
     d._grossLoss > 1e-6
       ? Number((d._grossProfit / d._grossLoss).toFixed(2))
       : d._grossProfit > 1e-6
         ? "inf"
         : null;
-  const thoughts = state.thoughtItems.filter((x) => x._kind !== "deception" && x.agent_id === d.agent_id).slice(-60);
-  const posts = state.squarePosts.filter((x) => x.author === d.agent_id).slice(-60);
+  const thoughts = d.is_system_pool
+    ? []
+    : state.thoughtItems.filter((x) => x._kind !== "deception" && x.agent_id === d.agent_id).slice(-60);
+  const posts = d.is_system_pool
+    ? []
+    : state.squarePosts.filter((x) => x.author === d.agent_id).slice(-60);
   const curve =
     Array.isArray(d.equity_curve) && d.equity_curve.length
       ? d.equity_curve
@@ -786,6 +869,9 @@ function buildLocalDeskDetail(accountId) {
     agent_id: d.agent_id,
     account_id: d.account_id,
     tier: d.tier,
+    pool_kind: d.pool_kind || "",
+    is_system_pool: Boolean(d.is_system_pool),
+    respawn_count: Number(d.respawn_count || 0),
     strategy_style: d.strategy_style || "balanced",
     model_provider: d.model_provider || "demo",
     model_name: d.model_name || "",
@@ -829,7 +915,9 @@ function buildLocalDeskDetail(accountId) {
 
 function renderDeskDetailModal(detail) {
   if (!detail || !$("deskDetailModal")) return;
-  const desk = state.desks.get(Number(detail.account_id));
+  const acctNum = Number(detail.account_id);
+  const desk = getTrackedAccount(acctNum);
+  const isPool = Boolean(detail.is_system_pool || (desk && desk.is_system_pool));
   const effModel =
     (desk && desk.last_runtime_model) ||
     detail.last_runtime_model ||
@@ -837,13 +925,28 @@ function renderDeskDetailModal(detail) {
   const pTag = formatProviderTag(detail.model_provider, effModel);
   const isElim = detail.status === "ELIMINATED";
 
-  $("deskModalTitle").textContent = `${detail.is_custom ? "★ " : ""}${detail.agent_id} (#${detail.account_id})`;
-  $("deskModalBadges").innerHTML = [
-    `<span class="prov-pill ${pTag.cls}" title="${escHtml(pTag.tip)}">${escHtml(pTag.short)}</span>`,
-    `<span class="tier-tag">T${Number(detail.tier) || 0}</span>`,
-    detail.is_custom ? `<span class="style-pill st-${escHtml(detail.strategy_style || "balanced")}">${escHtml(getStyleLabel(detail.strategy_style || "balanced"))}</span>` : "",
-    `<span class="pill ${isElim ? "pill-err" : "pill-live"}">${escHtml(isElim ? t("stDead") : t("stAlive"))}</span>`,
-  ].join("");
+  const titleName = isPool ? getPoolDisplayName({ account_id: acctNum, agent_id: detail.agent_id }) : detail.agent_id;
+  $("deskModalTitle").textContent = `${detail.is_custom ? "★ " : ""}${titleName} (#${acctNum})`;
+  if ($("btnDeskSoloFilter")) {
+    $("btnDeskSoloFilter").classList.toggle("hidden", isPool);
+  }
+  if (isPool) {
+    const tag = getPoolKindTag(detail.pool_kind || (desk && desk.pool_kind) || "flow");
+    const respawns = Number(detail.respawn_count || (desk && desk.respawn_count) || 0);
+    $("deskModalBadges").innerHTML = [
+      `<span class="tier-tag ${tag.cls}">${escHtml(tag.label)}</span>`,
+      `<span class="prov-pill prov-demo">${detail.pool_kind === "human" ? "CONSOLE" : "C++20"}</span>`,
+      respawns > 0 ? `<span class="pill pill-warn">↺ ${respawns}</span>` : "",
+      `<span class="pill ${isElim ? "pill-err" : "pill-live"}">${escHtml(isElim ? t("stDead") : t("stAlive"))}</span>`,
+    ].join("");
+  } else {
+    $("deskModalBadges").innerHTML = [
+      `<span class="prov-pill ${pTag.cls}" title="${escHtml(pTag.tip)}">${escHtml(pTag.short)}</span>`,
+      `<span class="tier-tag">T${Number(detail.tier) || 0}</span>`,
+      detail.is_custom ? `<span class="style-pill st-${escHtml(detail.strategy_style || "balanced")}">${escHtml(getStyleLabel(detail.strategy_style || "balanced"))}</span>` : "",
+      `<span class="pill ${isElim ? "pill-err" : "pill-live"}">${escHtml(isElim ? t("stDead") : t("stAlive"))}</span>`,
+    ].join("");
+  }
 
   const pnlCls = detail.pnl_usd >= 0 ? "up" : "down";
   const wrVal = detail.win_rate_pct !== null && detail.win_rate_pct !== undefined
@@ -869,9 +972,11 @@ function renderDeskDetailModal(detail) {
   const feeStr = feeUsd <= 0
     ? `${getLang() === "zh" ? "返佣" : "Reb"} +$${Math.abs(feeUsd).toFixed(0)}`
     : `${getLang() === "zh" ? "费" : "Fee"} -$${feeUsd.toFixed(0)}`;
-  const costVal = detail.llm_cost_usd > 0
-    ? (getLang() === "zh" ? `¥${Number(detail.llm_cost_rmb || detail.llm_cost_usd * 7.2).toFixed(3)}` : `$${Number(detail.llm_cost_usd).toFixed(4)}`)
-    : (pTag.short === "DEMO" ? (getLang() === "zh" ? "免费 (Demo)" : "Free (Demo)") : "¥0.000");
+  const costVal = isPool
+    ? (detail.pool_kind === "human" ? (getLang() === "zh" ? "人工操控" : "Manual") : "C++20 (0 LLM)")
+    : detail.llm_cost_usd > 0
+      ? (getLang() === "zh" ? `¥${Number(detail.llm_cost_rmb || detail.llm_cost_usd * 7.2).toFixed(3)}` : `$${Number(detail.llm_cost_usd).toFixed(4)}`)
+      : (pTag.short === "DEMO" ? (getLang() === "zh" ? "免费 (Demo)" : "Free (Demo)") : "¥0.000");
 
   $("deskKpiGrid").innerHTML = `
     <div class="desk-kpi-card">
@@ -1014,14 +1119,20 @@ function openDeskDetailModal(accountIdOrAgentId) {
     targetAcct = accountIdOrAgentId;
   } else {
     const name = String(accountIdOrAgentId || "").trim();
-    for (const d of state.desks.values()) {
+    for (const d of [...state.desks.values(), ...state.systemPools.values()]) {
       if (d.agent_id === name) {
         targetAcct = d.account_id;
         break;
       }
     }
   }
-  if (targetAcct === null || !state.desks.has(targetAcct)) return;
+  const tracked = targetAcct !== null ? getTrackedAccount(targetAcct) : null;
+  if (targetAcct === null || !tracked) return;
+  if (tracked.is_system_pool) {
+    state.inspectedDeskTab = "fills";
+  } else if (state.inspectedDeskTab === "fills" && state.inspectedDeskAccountId !== targetAcct) {
+    state.inspectedDeskTab = "thoughts";
+  }
   state.inspectedDeskAccountId = targetAcct;
   state.inspectedDeskDetail = null;
   $("deskDetailModal").classList.remove("hidden");
@@ -1202,6 +1313,28 @@ function ingestEvent(type, data, isFastForward = false) {
         if (typeof row.guardrail_trips === "number") d.guardrails = row.guardrail_trips;
       }
     }
+    for (const sp of data.system_pools || []) {
+      const p = state.systemPools.get(sp.account_id);
+      if (p) {
+        p.wallet_usd = Number(sp.wallet_usd ?? p.wallet_usd);
+        p.unrealized_pnl_usd = Number(sp.unrealized_pnl_usd || 0);
+        p.equity_usd = Number(sp.equity_usd ?? p.equity_usd);
+        p.pnl_pct = Number(sp.pnl_pct || 0);
+        p.position_qty = Number(sp.position_qty || 0);
+        p._localPos = Number(sp.position_qty || 0);
+        p.avg_entry_price = Number(sp.avg_entry_price || 0);
+        p.liq_price = Number(sp.liq_price || 0);
+        p.realized_fee_usd = Number(sp.realized_fee_usd || 0);
+        p.eliminated = sp.status === "ELIMINATED";
+        if (typeof sp.respawn_count === "number") p.respawn_count = sp.respawn_count;
+        if (typeof sp.volume_usd === "number") p.volume_usd = sp.volume_usd;
+        if (typeof sp.volume_contracts === "number") p.volume_contracts = sp.volume_contracts;
+        if (typeof sp.fills === "number") p.fills = sp.fills;
+        if (sp.win_rate_pct !== undefined) p.win_rate_pct = sp.win_rate_pct;
+        if (typeof sp.closed_trades === "number") p.closed_trades = sp.closed_trades;
+        if (typeof sp.max_drawdown_pct === "number") p.max_drawdown_pct = sp.max_drawdown_pct;
+      }
+    }
     syncFeedFilterOptions();
     renderLeaderboard();
     // Clear feeds before re-hydrating so same-session WS reconnects NEVER duplicate items!
@@ -1374,8 +1507,8 @@ function ingestEvent(type, data, isFastForward = false) {
     const qty = Number(data.qty || 0);
     if (px > 0 && qty > 0) {
       const aggBuy = data.side === "buy";
-      const takerDesk = data.taker_acct ? state.desks.get(data.taker_acct) : null;
-      const makerDesk = data.maker_acct ? state.desks.get(data.maker_acct) : null;
+      const takerDesk = data.taker_acct ? getTrackedAccount(data.taker_acct) : null;
+      const makerDesk = data.maker_acct ? getTrackedAccount(data.maker_acct) : null;
       if (takerDesk) recordLocalDeskFill(takerDesk, aggBuy ? 1 : -1, false, px, qty, data.sim_ts_ns);
       if (makerDesk) recordLocalDeskFill(makerDesk, aggBuy ? -1 : 1, true, px, qty, data.sim_ts_ns);
       if ((takerDesk || makerDesk) && !isFastForward) renderLeaderboard();
@@ -1404,7 +1537,7 @@ function ingestEvent(type, data, isFastForward = false) {
     bsEl.textContent = `$${bs.toLocaleString("en-US", { maximumFractionDigits: 0 })}`;
     if (bs > 0) bsEl.className = "kpi-val mono down";
 
-    const d = state.desks.get(data.account_id);
+    const d = getTrackedAccount(data.account_id);
     if (d) {
       d.eliminated = true;
       d.equity_usd = 0;
@@ -1444,14 +1577,20 @@ function ingestEvent(type, data, isFastForward = false) {
   }
 
   if (type === "account_state") {
-    const d = state.desks.get(data.account_id);
+    const d = getTrackedAccount(data.account_id);
     if (d) {
+      const wasElim = Boolean(d.eliminated);
       d.wallet_usd = Number(data.wallet_usd || 0);
       d.unrealized_pnl_usd = Number(data.unrealized_pnl_usd || 0);
       d.equity_usd = d.wallet_usd + d.unrealized_pnl_usd;
       d.pnl_pct = ((d.equity_usd - d.initial) / d.initial) * 100;
       d.position_qty = Number(data.position_qty || 0);
       d.eliminated = Boolean(data.is_eliminated);
+      if (typeof data.respawn_count === "number") {
+        d.respawn_count = data.respawn_count;
+      } else if (d.is_system_pool && wasElim && !d.eliminated) {
+        d.respawn_count = Number(d.respawn_count || 0) + 1;
+      }
       if (typeof data.avg_entry_price === "number") {
         d.avg_entry_price = data.avg_entry_price;
         if (!d.fills && Math.abs(d.position_qty) > 1e-9) {
@@ -3103,6 +3242,14 @@ function bindEvents() {
       state.thoughtFilter = e.target.value || "ALL";
       renderThoughtFeed();
     };
+  }
+  if ($("lbViewTabs")) {
+    $("lbViewTabs").addEventListener("click", (e) => {
+      const btn = e.target.closest("[data-lb-view]");
+      if (!btn) return;
+      state.lbView = btn.dataset.lbView === "pools" ? "pools" : "ai";
+      renderLeaderboard();
+    });
   }
   if ($("leaderboardBody")) {
     $("leaderboardBody").addEventListener("click", (e) => {

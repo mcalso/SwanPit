@@ -1788,6 +1788,121 @@ void T26_HawkesNotionalCapAndPoolRespawn() {
   CHECK(hk.position_qty() == 0);
 }
 
+// ----------------------------------------------------------------------------
+// T27: High-Price Symmetric Notional Scaling, Margin-Aware Quoting & Safe Unwind
+// ----------------------------------------------------------------------------
+void T27_HighPriceMarginQuotingAndVacuumSafeUnwind() {
+  MMConfig cfg{};
+  cfg.account_id = 10;
+  cfg.base_spread_bps_x100 = 480;
+  cfg.inventory_skew_gamma_ppm = 250'000;
+  cfg.level_step_bps_x100 = 200;
+  cfg.num_levels = 8;
+  cfg.base_level_qty = 24'000;
+  cfg.max_inventory_qty = 400'000;
+  cfg.imr_ppm = 200'000; // 5x leverage
+  MarketMakerBot mm(cfg);
+
+  auto collect = [&](const BookL2Snapshot& s) {
+    std::vector<NewOrderReq> out;
+    mm.on_book_snapshot(s, [](const BatchCancelReq&) {}, [&](const NewOrderReq& o) { out.push_back(o); });
+    return out;
+  };
+
+  // 1. High-price symmetric notional scaling: at $52,382 (5.24x rally), total quoted lots MUST shrink ~5x!
+  BookL2Snapshot snap10k{};
+  snap10k.sim_ts_ns = 1'000'000'000ULL;
+  snap10k.last_trade_price = 1'000'000;
+  snap10k.mark_price = 1'000'000;
+  snap10k.mid_price = 1'000'000;
+  auto q10k = collect(snap10k);
+  QtyLot sum_bid_10k = 0;
+  for (const auto& o : q10k) {
+    if (o.side == Side::Buy) sum_bid_10k += o.qty;
+  }
+
+  // Use a fresh MM instance settled at $52,382 (avoids a synthetic +424% single-tick vol spike!)
+  MarketMakerBot mm52k(cfg);
+  auto collect52k = [&](const BookL2Snapshot& s) {
+    std::vector<NewOrderReq> out;
+    mm52k.on_book_snapshot(s, [](const BatchCancelReq&) {}, [&](const NewOrderReq& o) { out.push_back(o); });
+    return out;
+  };
+  BookL2Snapshot snap52k{};
+  snap52k.sim_ts_ns = 2'000'000'000ULL;
+  snap52k.last_trade_price = 5'238'200; // $52,382
+  snap52k.mark_price = 5'238'200;
+  snap52k.mid_price = 5'238'200;
+  auto q52k = collect52k(snap52k);
+  QtyLot sum_bid_52k = 0;
+  for (const auto& o : q52k) {
+    if (o.side == Side::Buy) sum_bid_52k += o.qty;
+  }
+  CHECK(sum_bid_10k > 0 && sum_bid_52k > 0);
+  CHECK(sum_bid_52k < sum_bid_10k / 4); // Must scale down ~5.2x instead of clamping at 1.0!
+
+  // 2. Equity/free-margin-aware quoting under 90% drawdown at $52,382 (exact live incident reproduction!):
+  //    wallet=$2.96M, uPnL=-$93k (equity=$2.87M), pos=+241.893 lots ($12.67M notional @ 5x -> $2.53M IM used!).
+  //    EVERY emitted quote MUST pass RiskEngine::check_new_order with ZERO InsufficientMargin rejections!
+  RiskEngine risk(ExchangeConfig::for_profile(EngineProfile::Theatre));
+  RegisterAccountReq reg{};
+  reg.account_id = 10;
+  reg.initial_balance = 2'963'815LL * kQuoteScale;
+  reg.max_leverage = 5;
+  reg.mmr_ppm = 10'000;
+  reg.maker_fee_ppm = -50;
+  reg.taker_fee_ppm = 400;
+  CHECK(risk.register_account(reg));
+  Account& a = risk.account(10);
+  a.position_qty = 241'893; // +241.893 lots long
+  a.entry_notional = calc_notional(5'276'882, a.position_qty); // avg entry ~$52,768.82 -> uPnL ~-$93k
+
+  AccountStateEvent ae{};
+  ae.account_id = 10;
+  ae.position_qty = a.position_qty;
+  ae.wallet_balance = a.wallet_balance;
+  ae.unrealized_pnl = risk.unrealized_pnl(a, 5'238'200);
+  ae.is_eliminated = 0;
+  mm52k.on_account_state(ae);
+
+  snap52k.sim_ts_ns = 3'000'000'000ULL;
+  auto constrained = collect52k(snap52k);
+  size_t ok_bids = 0, ok_asks = 0, rej_cnt = 0;
+  for (const auto& o : constrained) {
+    const RejectReason r = risk.check_new_order(o, 5'238'200, o.price);
+    if (r == RejectReason::None) {
+      risk.on_order_rested(o.account_id, o.side, o.price, o.qty);
+      if (o.side == Side::Buy) ++ok_bids;
+      else ++ok_asks;
+    } else {
+      ++rej_cnt;
+    }
+  }
+  CHECK(rej_cnt == 0);
+  CHECK(ok_asks >= 4); // Strictly-reducing passive asks MUST land on book to unwind long!
+  CHECK(ok_bids + ok_asks >= 4);
+
+  // 3. Vacuum-safe AggressiveUnwind: on an EMPTY book (best_bid=0, best_ask=0), AggressiveUnwind
+  //    MUST fall through to passive Limit quoting instead of leaving a dead 0/0 book!
+  UpdateMMParamsReq uw{};
+  uw.account_id = 10;
+  uw.regime_mode = MMRegimeMode::AggressiveUnwind;
+  mm52k.on_params_update(uw);
+
+  BookL2Snapshot empty_snap{};
+  empty_snap.sim_ts_ns = 4'000'000'000ULL;
+  empty_snap.last_trade_price = 5'238'200;
+  empty_snap.mark_price = 5'238'200;
+  empty_snap.best_bid = 0;
+  empty_snap.best_ask = 0;
+  auto uw_empty_orders = collect52k(empty_snap);
+  size_t passive_limits = 0;
+  for (const auto& o : uw_empty_orders) {
+    if (o.order_type == OrderType::Limit && o.tif == TimeInForce::PostOnly) ++passive_limits;
+  }
+  CHECK(passive_limits >= 4);
+}
+
 } // namespace
 
 int main() {
@@ -1818,6 +1933,7 @@ int main() {
   RUN_TEST(T24_MeanReversionForkAnchorAndOneSidedArb);
   RUN_TEST(T25_MarketMakerUpgradeAndCancelOnlyGuardrail);
   RUN_TEST(T26_HawkesNotionalCapAndPoolRespawn);
+  RUN_TEST(T27_HighPriceMarginQuotingAndVacuumSafeUnwind);
 
   std::cout << "=== Summary: " << (g_tests_run - g_tests_failed) << "/" << g_tests_run
             << " passed ===\n";

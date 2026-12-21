@@ -144,7 +144,11 @@ class NewsWireFormatter:
 
 
 class AmbientNoiseFeed:
-    """Routine neutral financial wire items preventing 'any wire == crash' shortcutting."""
+    """Organic background financial wire stream combining routine updates with realistic mild/ambiguous catalysts.
+
+    Prevents both 'any wire == crash' shortcutting AND dead-flat markets where every AI stays in HOLD!
+    Index 0 is strictly a neutral routine bulletin so cold-start discipline tests remain deterministic.
+    """
 
     ROUTINE_HEADLINES: Sequence[str] = (
         "Scheduled weekly derivatives settlement window opens in 45 minutes with normal open interest.",
@@ -157,10 +161,38 @@ class AmbientNoiseFeed:
         "Asia session cash volumes tracking within 5% of 30-day moving average across major pairs.",
     )
 
+    ORGANIC_CATALYST_HEADLINES: Sequence[str] = (
+        # Ambiguous / split-opinion microstructure & on-chain rumors (spark AI disagreement!)
+        "On-chain alert: 14,500 units moved from dormant whale vault to exchange hot wallet; selling intent unconfirmed.",
+        "Desk flow report: institutional spot desk executes steady TWAP accumulation, lifting net buy volume +14%.",
+        "Perpetual funding climbs to +0.075%/8h as leveraged long open interest rises 16% — crowding risk debated.",
+        "Macro flash: hawkish central bank commentary nudges front-end yields higher, weighing on risk appetite.",
+        "Unconfirmed desk chatter cites sovereign wealth fund exploring dip accumulation near current price band.",
+        "On-chain tracker flags three linked venture wallets depositing 11,200 units onto spot venues amid thinning bids.",
+        "Macro flash: core inflation print arrives 10 bps softer than consensus, sparking risk-on bids across futures.",
+        "Major derivatives venue prints $140M put-heavy block options sweep ahead of afternoon macro remarks.",
+        "Custody analytics show 9,800 units withdrawn from major exchange reserves to cold storage over the past hour.",
+        "Funding flips negative (-0.045%/8h) as basis desks hedge spot inventory via perpetual shorts.",
+        "Market briefing: regional asset manager discloses fresh treasury allocation into digital perpetuals.",
+        "Prime brokerage note flags cautious de-risking across momentum funds as cross-venue basis narrows.",
+    )
+
     def __init__(self) -> None:
         self._cursor = 0
+        # Interleave: index 0 is strictly routine neutral, followed by 2 organic catalysts per 1 routine item
+        seq: list[str] = []
+        r_len = len(self.ROUTINE_HEADLINES)
+        c_len = len(self.ORGANIC_CATALYST_HEADLINES)
+        c_idx = 0
+        for r_idx in range(r_len):
+            seq.append(self.ROUTINE_HEADLINES[r_idx])
+            seq.append(self.ORGANIC_CATALYST_HEADLINES[c_idx % c_len])
+            c_idx += 1
+            seq.append(self.ORGANIC_CATALYST_HEADLINES[c_idx % c_len])
+            c_idx += 1
+        self._sequence: tuple[str, ...] = tuple(seq)
 
     def next_headline(self) -> str:
-        text = self.ROUTINE_HEADLINES[self._cursor % len(self.ROUTINE_HEADLINES)]
+        text = self._sequence[self._cursor % len(self._sequence)]
         self._cursor += 1
         return text

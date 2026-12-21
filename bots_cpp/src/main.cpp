@@ -123,8 +123,9 @@ int main(int argc, char** argv) {
   mm1_cfg.inventory_skew_gamma_ppm = 250'000; // gamma = 0.25 active A-S inventory skew
   mm1_cfg.level_step_bps_x100 = 200;          // 2.0 bps ladder step
   mm1_cfg.num_levels = 8;
-  mm1_cfg.base_level_qty = 35'000;            // 35 lots (~$350k) at touch, ~476 lots (~$4.76M) per side
-  mm1_cfg.max_inventory_qty = 400'000;        // 400 lots (~$4M) soft inventory cap (hard cap 1,200 lots)
+  mm1_cfg.base_level_qty = 24'000;            // 24 lots (~$240k) at touch, ~326 lots (~$3.26M) per side
+  mm1_cfg.max_inventory_qty = 400'000;        // 400 lots (~$4M) soft inventory cap (scales symmetrically with price!)
+  mm1_cfg.imr_ppm = 200'000;                  // 5x leverage (20% IMR)
   mm1_cfg.enable_emergency_rebalance = true;  // gentle healthy-book trim only if |pos| > 2x soft_cap
 
   MMConfig mm2_cfg{};
@@ -133,8 +134,9 @@ int main(int argc, char** argv) {
   mm2_cfg.inventory_skew_gamma_ppm = 220'000; // gamma = 0.22
   mm2_cfg.level_step_bps_x100 = 300;
   mm2_cfg.num_levels = 6;
-  mm2_cfg.base_level_qty = 32'000;            // ~288 lots (~$2.88M) deeper passive cushion -> ~$7.5M/side total
-  mm2_cfg.max_inventory_qty = 350'000;        // 350 lots soft inventory cap (hard cap 1,050 lots)
+  mm2_cfg.base_level_qty = 20'000;            // ~180 lots (~$1.80M) deeper passive cushion -> ~$5.0M/side total
+  mm2_cfg.max_inventory_qty = 350'000;        // 350 lots soft inventory cap (scales symmetrically with price!)
+  mm2_cfg.imr_ppm = 200'000;                  // 5x leverage (20% IMR)
   mm2_cfg.toxicity_threshold_ppm = 650'000;
   mm2_cfg.allow_auto_bid_pull = false;        // Widens defensively during shocks rather than leaving 0-bid vacuum
   mm2_cfg.enable_emergency_rebalance = false; // Pure passive cushion (never ping-pongs taker fees with MM1)
@@ -147,15 +149,16 @@ int main(int argc, char** argv) {
   hk_cfg.base_rate_hz = 5.5;
   hk_cfg.excitation_alpha = 1.6;         // Sub-critical branching (1.6 / 4.5 < 0.4) -> organic bursts, no self-blowup
   hk_cfg.decay_beta = 4.5;
-  hk_cfg.min_order_qty = 2'000;          // 2.0 lots calm retail baseline
-  hk_cfg.max_order_qty = 18'000;         // 18.0 lots burst (~half of MM1 touch level -> smooth two-way tape)
+  hk_cfg.min_order_qty = 2'500;          // 2.5 lots calm retail baseline
+  hk_cfg.max_order_qty = 24'000;         // 24.0 lots burst -> organically sweeps touch quotes & prints live swings
   hk_cfg.rng_seed = seed;
   HawkesFlowBot hawkes(hk_cfg);
 
   MeanReversionConfig mr_cfg{};
-  mr_cfg.deviation_trigger_bps = 12.0;   // Gently anchors calm-market noise around fair value
+  mr_cfg.deviation_trigger_bps = 55.0;   // Allow organic +-0.55%+ calm swings instead of pinning price flat!
   mr_cfg.max_toxicity_ofi = 0.65;        // Steps aside immediately during genuine black-swan crashes
-  mr_cfg.order_qty = 12'000;             // 12 lots calm-regime fade
+  mr_cfg.order_qty = 8'000;              // 8 lots gentle calm-regime fade
+  mr_cfg.cooldown_ns = 600'000'000ULL;   // 600ms cooldown so natural trends can breathe
   MeanReversionBot mean_rev(mr_cfg);
 
   MomentumConfig mom_cfg{};
@@ -173,7 +176,10 @@ int main(int argc, char** argv) {
   uint64_t snapshots_seen = 0;
   SimTimeNs last_sim_ts_ns = 0;
   SimTimeNs last_flow_respawn_ns[3] = {0, 0, 0}; // cooldown for acct 20, 21, 22 auto-respawn
+  SimTimeNs mm2_elim_since_ns = 0;               // 5s delayed respawn for off-leaderboard passive cushion MM-2 (acct 11)
+  SimTimeNs last_mm2_respawn_ns = 0;
   uint64_t retail_respawns = 0;
+  uint64_t mm2_respawns = 0;
   bool engine_paused = false;
   bool barrier_active = false;
   uint64_t last_liveness_wall_ns = steady_now_ns();
@@ -189,6 +195,8 @@ int main(int argc, char** argv) {
     last_flow_respawn_ns[0] = 0;
     last_flow_respawn_ns[1] = 0;
     last_flow_respawn_ns[2] = 0;
+    mm2_elim_since_ns = 0;
+    last_mm2_respawn_ns = 0;
   };
 
   while (!g_stop.load(std::memory_order_acquire) && client.is_connected()) {
@@ -207,6 +215,17 @@ int main(int argc, char** argv) {
             ++snapshots_seen;
             // Freeze quoting & flow while paused OR inside ElasticBarrier (prevents BatchCancel book wipe!)
             if (!engine_paused && !barrier_active) {
+              // Check delayed 5s respawn for off-leaderboard passive cushion MM-2 (acct 11)
+              if (mm2_elim_since_ns > 0 &&
+                  snap.sim_ts_ns >= mm2_elim_since_ns + 5'000'000'000ULL &&
+                  (last_mm2_respawn_ns == 0 || snap.sim_ts_ns >= last_mm2_respawn_ns + 5'000'000'000ULL)) {
+                last_mm2_respawn_ns = snap.sim_ts_ns;
+                mm2_elim_since_ns = 0;
+                register_acct(11, 20'000'000, 5, static_cast<uint8_t>(AccountRoleFlags::MarketMaker));
+                ++mm2_respawns;
+                std::cout << "[swanpit-bots] Respawned passive cushion MM-2 acct=11"
+                          << " (total_mm2_respawns=" << mm2_respawns << ")\n";
+              }
               mm1.on_book_snapshot(snap, send_bc, send_ord);
               mm2.on_book_snapshot(snap, send_bc, send_ord);
               hawkes.step(snap.sim_ts_ns, snap, send_ord);
@@ -251,6 +270,19 @@ int main(int argc, char** argv) {
             hawkes.on_account_state(ae);
             mean_rev.on_account_state(ae);
             momentum.on_account_state(ae);
+
+            // Track elimination timestamp for passive cushion MM-2 (acct 11) so a fresh institutional LP
+            // enters after a 5s cooldown (ranked MM-Chief acct 10 NEVER auto-respawns!).
+            if (ae.account_id == 11) {
+              if (ae.is_eliminated != 0) {
+                const SimTimeNs now_sim = ae.sim_ts_ns > 0 ? ae.sim_ts_ns : last_sim_ts_ns;
+                if (mm2_elim_since_ns == 0 || now_sim < mm2_elim_since_ns) {
+                  mm2_elim_since_ns = now_sim > 0 ? now_sim : 1ULL;
+                }
+              } else {
+                mm2_elim_since_ns = 0;
+              }
+            }
 
             // Auto-respawn background BotFlow pools (acct 20/21/22) if an extreme 10x rally/crash
             // ever liquidates them ("new retail cohort enters") — NEVER respawns ranked MM/AI desks!
