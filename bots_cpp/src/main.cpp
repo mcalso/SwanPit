@@ -119,25 +119,26 @@ int main(int argc, char** argv) {
 
   MMConfig mm1_cfg{};
   mm1_cfg.account_id = 10;
-  mm1_cfg.base_spread_bps_x100 = 560;         // 5.6 bps institutional primary MM (covers adverse selection + rebate)
+  mm1_cfg.base_spread_bps_x100 = 190;         // 1.9 bps tight institutional spread (eliminates bid-ask bounce gaps!)
   mm1_cfg.inventory_skew_gamma_ppm = 250'000; // gamma = 0.25 non-crossing A-S inventory skew
-  mm1_cfg.level_step_bps_x100 = 320;          // 3.2 bps ladder step -> sweeps print crisp visible wicks
+  mm1_cfg.level_step_bps_x100 = 130;          // 1.3 bps crisp ladder step -> smooth continuous price discovery
   mm1_cfg.num_levels = 8;
-  mm1_cfg.base_level_qty = 18'000;            // 18 lots (~$180k) at touch, ~245 lots (~$2.45M) per side
+  mm1_cfg.base_level_qty = 10'000;            // 10 lots (~$100k) agile touch, growing to ~$1.65M/side deeper
   mm1_cfg.max_inventory_qty = 400'000;        // 400 lots (~$4M) soft inventory cap (scales symmetrically with price!)
   mm1_cfg.imr_ppm = 200'000;                  // 5x leverage (20% IMR)
+  mm1_cfg.toxicity_threshold_ppm = 780'000;   // Only auto-widen on genuine directional toxicity, not normal ripples
   mm1_cfg.enable_emergency_rebalance = true;  // gentle healthy-book trim only if |pos| > 2x soft_cap
 
   MMConfig mm2_cfg{};
   mm2_cfg.account_id = 11;
-  mm2_cfg.base_spread_bps_x100 = 900;         // 9.0 bps secondary deeper passive liquidity cushion
+  mm2_cfg.base_spread_bps_x100 = 320;         // 3.2 bps secondary deeper passive liquidity cushion
   mm2_cfg.inventory_skew_gamma_ppm = 220'000; // gamma = 0.22
-  mm2_cfg.level_step_bps_x100 = 420;
+  mm2_cfg.level_step_bps_x100 = 200;
   mm2_cfg.num_levels = 6;
-  mm2_cfg.base_level_qty = 16'000;            // ~144 lots (~$1.44M) deeper passive cushion -> ~$3.9M/side total
+  mm2_cfg.base_level_qty = 14'000;            // ~155 lots (~$1.55M) deeper passive cushion -> ~$3.2M/side total
   mm2_cfg.max_inventory_qty = 350'000;        // 350 lots soft inventory cap (scales symmetrically with price!)
   mm2_cfg.imr_ppm = 200'000;                  // 5x leverage (20% IMR)
-  mm2_cfg.toxicity_threshold_ppm = 650'000;
+  mm2_cfg.toxicity_threshold_ppm = 800'000;
   mm2_cfg.allow_auto_bid_pull = false;        // Widens defensively during shocks rather than leaving 0-bid vacuum
   mm2_cfg.enable_emergency_rebalance = false; // Pure passive cushion (never ping-pongs taker fees with MM1)
 
@@ -146,11 +147,14 @@ int main(int argc, char** argv) {
 
   HawkesConfig hk_cfg{};
   hk_cfg.account_id = 20;
-  hk_cfg.base_rate_hz = 5.5;
-  hk_cfg.excitation_alpha = 1.6;         // Sub-critical branching (1.6 / 4.5 < 0.4) -> organic bursts, no self-blowup
-  hk_cfg.decay_beta = 4.5;
-  hk_cfg.min_order_qty = 2'500;          // 2.5 lots calm retail baseline
-  hk_cfg.max_order_qty = 24'000;         // 24.0 lots burst -> organically sweeps touch quotes & prints live swings
+  hk_cfg.base_rate_hz = 16.0;            // High-frequency continuous retail flow (~15-22 fills/sec -> zero barcode!)
+  hk_cfg.excitation_alpha = 2.0;         // Sub-critical branching (2.0 / 4.8 < 0.45) -> authentic bursts, no blowup
+  hk_cfg.decay_beta = 4.8;
+  hk_cfg.min_order_qty = 600;            // 0.6 lots ($6k) calm micro-print
+  hk_cfg.max_order_qty = 11'000;         // 11.0 lots normal sweep (up to ~40 lots on rough-vol / stop-hunt bursts)
+  hk_cfg.max_orders_per_step = 3;
+  hk_cfg.soft_notional_usd = 8'000'000.0;
+  hk_cfg.hard_notional_usd = 16'000'000.0;
   hk_cfg.rng_seed = seed;
   HawkesFlowBot hawkes(hk_cfg);
 
@@ -228,6 +232,7 @@ int main(int argc, char** argv) {
               }
               mm1.on_book_snapshot(snap, send_bc, send_ord);
               mm2.on_book_snapshot(snap, send_bc, send_ord);
+              mean_rev.step_passive_walls(snap.sim_ts_ns, snap, send_bc, send_ord);
               hawkes.step(snap.sim_ts_ns, snap, send_ord);
               mean_rev.step(snap.sim_ts_ns, snap, send_ord);
               momentum.step(snap.sim_ts_ns, snap, send_ord);

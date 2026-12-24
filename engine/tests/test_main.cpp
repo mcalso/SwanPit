@@ -2010,6 +2010,60 @@ void T28_ElasticFairMidWicksAndZeroConveyorBelt() {
   const QtyLot median_q = qtys[qtys.size() / 2];
   const QtyLot max_q = qtys.back();
   CHECK(max_q >= median_q * 2); // Fat-tail burst sweep present for authentic candle wicks!
+
+  // 5. De-biased fair_ema_ invariant: a heavy-short MM with an asymmetrically retreated ask MUST NOT
+  //    drift upward into a 100s self-propelled pendulum when hit by a fair 50/50 buy/sell flow!
+  MMConfig cdb{};
+  cdb.account_id = 13;
+  cdb.base_spread_bps_x100 = 200;
+  cdb.inventory_skew_gamma_ppm = 250'000;
+  cdb.max_inventory_qty = 400'000;
+  cdb.quote_refresh_ns = 100'000'000ULL;
+  MarketMakerBot mmdb(cdb);
+  mmdb.set_position_qty(-400'000); // heavy short -> asks retreat strongly
+  BookL2Snapshot sd{};
+  sd.sim_ts_ns = 1'000'000'000ULL;
+  sd.last_trade_price = 1'000'000;
+  sd.mark_price = 1'000'000;
+  sd.mid_price = 1'000'000;
+  sd.best_bid = 995'000;
+  sd.best_ask = 1'005'000;
+  auto [db0, da0] = best_quotes(mmdb, sd);
+  CHECK(da0 - 1'000'000 > 1'000'000 - db0 + 500); // Strongly asymmetric book
+  for (int i = 1; i <= 20; ++i) {
+    sd.sim_ts_ns = 1'000'000'000ULL + static_cast<uint64_t>(i) * 150'000'000ULL;
+    // Alternate 50/50 sells at MM's own bid and buys at MM's own retreated ask
+    sd.last_trade_price = (i % 2 == 1) ? da0 : db0;
+    sd.mark_price = sd.last_trade_price;
+    auto [bi, ai] = best_quotes(mmdb, sd);
+    db0 = bi;
+    da0 = ai;
+  }
+  // Without de-biasing, 10 alternating pairs drifted +100 bps (+10,000 ticks); de-biased stays < 10 bps!
+  CHECK(db0 > 998'500 && db0 < 1'001'000);
+
+  // 6. MeanReversionBot passive S/R limit walls post PostOnly-safe shelves on both sides
+  MeanReversionBot mrb(MeanReversionConfig{});
+  std::vector<NewOrderReq> wall_orders;
+  size_t wall_cancels = 0;
+  BookL2Snapshot ws{};
+  ws.sim_ts_ns = 5'000'000'000ULL;
+  ws.mid_price = 1'000'000;
+  ws.best_bid = 999'850;
+  ws.best_ask = 1'000'150;
+  ws.ofi_ppm = 100'000;
+  mrb.step_passive_walls(
+      ws.sim_ts_ns,
+      ws,
+      [&](const BatchCancelReq&) { ++wall_cancels; },
+      [&](const NewOrderReq& o) { wall_orders.push_back(o); });
+  CHECK(wall_cancels == 1);
+  CHECK(wall_orders.size() == 4);
+  for (const auto& o : wall_orders) {
+    CHECK(o.tif == TimeInForce::PostOnly);
+    if (o.side == Side::Buy) CHECK(o.price < ws.best_ask);
+    if (o.side == Side::Sell) CHECK(o.price > ws.best_bid);
+  }
 }
 
 } // namespace

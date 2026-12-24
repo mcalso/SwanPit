@@ -101,6 +101,9 @@ public:
     last_quote_ts_ns_ = 0;
     last_rebalance_ts_ns_ = 0;
     last_price_ = 0;
+    last_fair_trade_px_ = 0;
+    last_bid_extra_ticks_ = 0;
+    last_ask_extra_ticks_ = 0;
     fair_ema_ = 0.0;
     ewma_var_bps2_ = 4.0;
     trade_seen_since_snap_ = false;
@@ -184,18 +187,35 @@ public:
         ref_mid = ext_index_price_;
       }
       fair_ema_ = static_cast<double>(ref_mid);
+      last_fair_trade_px_ = raw_local;
     } else if (raw_local > 0) {
       if (fair_ema_ <= 0.0 || (last_quote_ts_ns_ > 0 && snap.sim_ts_ns < last_quote_ts_ns_)) {
         fair_ema_ = static_cast<double>(raw_local);
-      } else {
+        last_fair_trade_px_ = raw_local;
+      } else if (trade_seen_since_snap_ || raw_local != last_fair_trade_px_) {
+        // De-bias executed trade price by subtracting MM's OWN asymmetric inventory-retreat offset
+        // so a fair 50/50 buy/sell flow hitting an asymmetric book NEVER creates a 100s self-propelled
+        // pendulum drift (restores true martingale returns ret_ac1 ~ 0 & VR(k) ~ 1.0)!
+        double implied_fair = static_cast<double>(raw_local);
+        if (implied_fair > fair_ema_ && last_ask_extra_ticks_ > 0) {
+          implied_fair = std::max(fair_ema_, implied_fair - static_cast<double>(last_ask_extra_ticks_));
+        } else if (implied_fair < fair_ema_ && last_bid_extra_ticks_ > 0) {
+          implied_fair = std::min(fair_ema_, implied_fair + static_cast<double>(last_bid_extra_ticks_));
+        }
+        // Trade-driven non-linear elastic fair value (NEVER drifts on idle empty snapshots):
+        // - Small/normal drift (< 16 bps): responsive alpha=0.62 -> true martingale random walk
+        // - Medium single-sweep spike (16-50 bps): elastic alpha=0.30 -> 70% snapback paints real wicks!
+        // - Extreme black-swan shock (>= 50 bps): ramped alpha up to 0.70 -> tracks true crashes cleanly
         const double dev_bps =
-            std::abs(static_cast<double>(raw_local) - fair_ema_) / std::max(1.0, fair_ema_) * 10'000.0;
-        // Elastic blend: calm sweeps pull fair value 28% (leaving authentic wicks!), while genuine
-        // black-swan shocks (>= 40 bps) adapt faster (up to 55%) so MM doesn't quote stale prices.
-        const double alpha = (dev_bps >= 40.0)
-                                 ? std::clamp(0.28 + (dev_bps - 40.0) * 0.004, 0.28, 0.55)
-                                 : 0.28;
-        fair_ema_ = (1.0 - alpha) * fair_ema_ + alpha * static_cast<double>(raw_local);
+            std::abs(implied_fair - fair_ema_) / std::max(1.0, fair_ema_) * 10'000.0;
+        double alpha = 0.62;
+        if (dev_bps >= 50.0) {
+          alpha = std::clamp(0.35 + (dev_bps - 50.0) * 0.006, 0.35, 0.70);
+        } else if (dev_bps >= 16.0) {
+          alpha = 0.30;
+        }
+        fair_ema_ = (1.0 - alpha) * fair_ema_ + alpha * implied_fair;
+        last_fair_trade_px_ = raw_local;
       }
       ref_mid = std::max<PriceTick>(1, static_cast<PriceTick>(std::llround(fair_ema_)));
     }
@@ -375,25 +395,25 @@ public:
     double spread_mult = static_cast<double>(cfg_.spread_mult_ppm) / kRateScale;
     double depth_scale = static_cast<double>(cfg_.depth_scale_ppm) / kRateScale;
     if (effective == MMRegimeMode::DefensiveWiden) {
-      spread_mult *= 2.8;
-      depth_scale *= 0.35;
+      spread_mult *= 2.2;
+      depth_scale *= 0.42;
     } else if (effective == MMRegimeMode::PullAllBids) {
       spread_mult *= 2.0;
       depth_scale *= 0.4;
     }
 
-    // Smooth realized-volatility surcharge so calm/choppy spread + maker rebate covers adverse selection
-    // while keeping normal-regime quotes comfortably within the 35 bps SLA.
+    // Smooth realized-volatility surcharge starting above 7 bps so calm trading preserves
+    // competitive tight 2-4 bps spreads while real vol spikes widen smoothly within SLA.
     const double vol_markup_bps =
-        std::clamp(std::max(0.0, vol_bps - 4.0) * 0.45, 0.0, 14.0);
+        std::clamp(std::max(0.0, vol_bps - 7.0) * 0.35, 0.0, 12.0);
     const double base_spread_bps = std::clamp(
         (static_cast<double>(cfg_.base_spread_bps_x100) / 100.0 + vol_markup_bps) * spread_mult,
-        2.0,
+        1.6,
         300.0);
-    const double half_spread_bps = std::max(1.0, base_spread_bps * 0.5);
+    const double half_spread_bps = std::max(0.8, base_spread_bps * 0.5);
     const double step_bps = std::clamp(
         (static_cast<double>(cfg_.level_step_bps_x100) / 100.0) * std::max(1.0, spread_mult * 0.8),
-        1.0,
+        0.8,
         80.0);
 
     const double gamma = static_cast<double>(cfg_.inventory_skew_gamma_ppm) / kRateScale;
@@ -409,11 +429,11 @@ public:
     // rockets/slides AND prevents MM-1/MM-2 cross-inventory 0.00bps spread collisions!):
     // - In pure endogenous mode (no external anchor), reservation shift is strictly bounded within
     //   half_spread_bps so best_bid_q < ref_mid < best_ask_q ALWAYS holds!
-    // - Inventory control is achieved cleanly via strong asymmetric retreat on the inventory-increasing
-    //   side (+0 -> +26 bps wider, size 1.0x -> 0.15x) + tight touch & +45% boosted size on the
-    //   inventory-reducing side so MM unwinds AT a positive spread + maker rebate instead of marking
-    //   down its own inventory every 100ms!
-    const double min_touch_bps = std::min(half_spread_bps * 0.45, 0.9);
+    // - Inventory control is achieved cleanly via asymmetric retreat on the inventory-increasing
+    //   side (+0 -> +18 bps wider, size 1.0x -> 0.15x) + tight touch & +45% boosted size on the
+    //   inventory-reducing side so MM unwinds AT a positive spread + maker rebate without carving
+    //   synthetic exponential bid caves!
+    const double min_touch_bps = std::min(half_spread_bps * 0.45, 0.8);
     const double max_non_cross_skew_bps = std::max(0.0, half_spread_bps - min_touch_bps);
     const double max_skew_bps =
         (ext_index_price_ > 0)
@@ -427,14 +447,18 @@ public:
                       static_cast<double>(ref_mid) * skew_bps / 10'000.0)));
 
     // Progressive asymmetric quoting starting above 35% of soft_cap:
-    // - Inventory-increasing side widens strongly (+0 -> +26 bps) & shrinks size (1.0x -> 0.15x)
+    // - Inventory-increasing side widens (+0 -> +18 bps) & shrinks size (1.0x -> 0.15x)
     // - Inventory-reducing side tightens toward ref_mid & boosts size (1.0x -> 1.45x) for passive unwind
     const double excess_q = std::max(0.0, abs_q - 0.35);
     const double penalty_frac = std::clamp(excess_q / 1.15, 0.0, 1.0);
     const double long_penalty = (position_qty_ > 0) ? penalty_frac : 0.0;
     const double short_penalty = (position_qty_ < 0) ? penalty_frac : 0.0;
-    const double bid_extra_bps = long_penalty * 26.0;
-    const double ask_extra_bps = short_penalty * 26.0;
+    const double bid_extra_bps = long_penalty * 18.0;
+    const double ask_extra_bps = short_penalty * 18.0;
+    last_bid_extra_ticks_ = static_cast<PriceTick>(
+        std::llround(static_cast<double>(ref_mid) * bid_extra_bps / 10'000.0));
+    last_ask_extra_ticks_ = static_cast<PriceTick>(
+        std::llround(static_cast<double>(ref_mid) * ask_extra_bps / 10'000.0));
     const double bid_size_scale = (position_qty_ > 0)
                                       ? (1.0 - 0.85 * long_penalty)
                                       : (1.0 + 0.45 * short_penalty);
@@ -654,6 +678,9 @@ private:
   bool force_refresh_ = true;
   bool trade_seen_since_snap_ = false;
   PriceTick last_price_ = 0;
+  PriceTick last_fair_trade_px_ = 0;
+  PriceTick last_bid_extra_ticks_ = 0;
+  PriceTick last_ask_extra_ticks_ = 0;
   double fair_ema_ = 0.0;
   PriceTick ext_index_price_ = 0;
   double ext_anchor_weight_ = 0.0;

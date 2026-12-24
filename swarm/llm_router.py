@@ -432,11 +432,11 @@ class DemoCognitiveEngine:
                         "price_offset_bps": 0,
                         "mm_params": {
                             "regime_mode": "NORMAL",
-                            "base_spread_bps": 5.0,
+                            "base_spread_bps": 2.8,
                             "spread_mult": 1.0,
                             "gamma": hi_gamma,
                             "depth_scale": 1.0,
-                            "toxicity_threshold": 0.68,
+                            "toxicity_threshold": 0.78,
                         },
                     },
                 }
@@ -459,11 +459,11 @@ class DemoCognitiveEngine:
                         "price_offset_bps": 0,
                         "mm_params": {
                             "regime_mode": "NORMAL",
-                            "base_spread_bps": 5.8,
+                            "base_spread_bps": 3.4,
                             "spread_mult": 1.1,
                             "gamma": rec_gamma,
                             "depth_scale": 0.85,
-                            "toxicity_threshold": 0.65,
+                            "toxicity_threshold": 0.75,
                         },
                     },
                 }
@@ -510,11 +510,11 @@ class DemoCognitiveEngine:
                         "price_offset_bps": 0,
                         "mm_params": {
                             "regime_mode": "NORMAL",
-                            "base_spread_bps": 6.0,
+                            "base_spread_bps": 3.4,
                             "spread_mult": 1.0,
                             "gamma": hi_gamma,
                             "depth_scale": 0.90,
-                            "toxicity_threshold": 0.62,
+                            "toxicity_threshold": 0.75,
                         },
                     },
                 }
@@ -535,11 +535,11 @@ class DemoCognitiveEngine:
                         "price_offset_bps": 0,
                         "mm_params": {
                             "regime_mode": "DEFENSIVE_WIDEN",
-                            "base_spread_bps": 7.5,
-                            "spread_mult": 1.5,
+                            "base_spread_bps": 5.0,
+                            "spread_mult": 1.4,
                             "gamma": 0.35,
                             "depth_scale": 0.70,
-                            "toxicity_threshold": 0.60,
+                            "toxicity_threshold": 0.72,
                         },
                     },
                 }
@@ -554,11 +554,11 @@ class DemoCognitiveEngine:
                     "price_offset_bps": 0,
                     "mm_params": {
                         "regime_mode": "NORMAL",
-                        "base_spread_bps": 5.6,
+                        "base_spread_bps": 2.0,
                         "spread_mult": 1.0,
                         "gamma": 0.25,
                         "depth_scale": 1.0,
-                        "toxicity_threshold": 0.65,
+                        "toxicity_threshold": 0.78,
                     },
                 },
             }

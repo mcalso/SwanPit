@@ -101,10 +101,10 @@ class TestMarketMakerProAndPauseGuards(unittest.TestCase):
         # Ensure updated MM-Chief system prompt stays 100% epistemically clean
         EpistemicAuditor.assert_clean(mm.system_prompt, context_label="MM-Chief")
 
-        # 1. Calm normal regime uses calibrated 4.8 bps spread & gamma 0.25 (not old 2.2 bps / 0.15!)
+        # 1. Calm normal regime uses tight competitive ~2.0 bps spread & gamma 0.25 (eliminates bid-ask bounce gaps!)
         calm_prompt = (
             "TRIGGER: PERIODIC\n"
-            "BOOK: mark=$10,000.00 spread=5.00bps OFI=+0.05 depth_evap=0.0%\n"
+            "BOOK: mark=$10,000.00 spread=2.40bps OFI=+0.05 depth_evap=0.0%\n"
             "ACCOUNT: pos=+10.00 recent_liquidations=0\n"
             "WIRE_FEED:\n(none)\nTRADING_FLOOR_CHAT:\n(none)\n"
         )
@@ -112,7 +112,8 @@ class TestMarketMakerProAndPauseGuards(unittest.TestCase):
         self.assertEqual(d_calm.action.action_type, "mm_control")
         assert d_calm.action.mm_params is not None
         self.assertEqual(d_calm.action.mm_params.regime_mode, MMRegimeMode.Normal)
-        self.assertGreaterEqual(d_calm.action.mm_params.base_spread_bps_x100, 450)
+        self.assertGreaterEqual(d_calm.action.mm_params.base_spread_bps_x100, 180)
+        self.assertLessEqual(d_calm.action.mm_params.base_spread_bps_x100, 350)
         self.assertGreaterEqual(d_calm.action.mm_params.inventory_skew_gamma_ppm, 220_000)
 
         # 2. Severe shock with DEFENSIVE_WIDEN arms cancel-only guardrail (exit_ratio_ppm == 0!)
