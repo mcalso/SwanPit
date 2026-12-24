@@ -25,7 +25,7 @@ from swarm.client.wire import (
 from swarm.isolation import AmbientNoiseFeed, EpistemicAuditor, NewsWireFormatter
 from swarm.llm_router import DemoCognitiveEngine
 from swarm.personas.catalog import get_default_personas, get_persona_by_id
-from swarm.runtime import SwarmRuntime
+from swarm.runtime import DIRECTOR_SHOCK_PRESETS, EVENT_ARCS, SwarmRuntime
 from swarm.validator import validate_decision
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -36,6 +36,7 @@ class _FakeClient:
         self.is_connected = True
         self.guardrails: list[SetGuardrailReq] = []
         self.orders: list[dict] = []
+        self.batch_cancels: list[tuple[int, object]] = []
         self.shocks: list[tuple[int, str]] = []
         self.clock_cmds: list[tuple[ClockCommand, ClockMode]] = []
 
@@ -45,6 +46,9 @@ class _FakeClient:
     async def submit_order(self, **kwargs) -> int:
         self.orders.append(kwargs)
         return len(self.orders)
+
+    async def batch_cancel(self, account_id: int, side_filter: object = None) -> None:
+        self.batch_cancels.append((account_id, side_filter))
 
     async def inject_shock(self, shock_id: int, headline: str) -> None:
         self.shocks.append((shock_id, headline))
@@ -581,6 +585,164 @@ console.log('EQUITY_CHART_OK', ops.length);
         self.assertIn('id="lbViewTabs"', html)
         self.assertIn('data-lb-view="pools"', html)
         self.assertIn("INITIAL_SYSTEM_POOLS", app_js)
+
+    def test_whale_desk_flatten_cancel_twap_and_bart_combo(self) -> None:
+        from swarm.client.wire import OrderFlags
+
+        rt = SwarmRuntime(provider="demo", enable_ws=False)
+        fake = _FakeClient()
+        rt.client = fake  # type: ignore[assignment]
+        rt.scheduler.client = fake  # type: ignore[assignment]
+        rt._human_registered = True
+
+        async def _run() -> None:
+            # 1. Flatten when already flat -> no order submitted
+            flat0 = await rt.handle_god_command({"cmd": "human_whale_flatten"})
+            assert flat0 is not None
+            self.assertFalse(flat0["flattened"])
+            self.assertEqual(len(fake.orders), 0)
+
+            # 2. Seed +150 lot long on Human Whale (#99) -> flatten submits ReduceOnly Sell for 150 lots
+            a99 = AccountStateEvent(
+                seq_no=1, sim_ts_ns=1_000_000_000, account_id=99, is_eliminated=False, role_flags=0,
+                wallet_balance=25_000_000 * QUOTE_SCALE, position_qty=150 * QTY_SCALE,
+                entry_notional=1_500_000 * QUOTE_SCALE, unrealized_pnl=0,
+                open_order_margin=0, liq_price=0, realized_fee_total=0,
+            )
+            await rt.scheduler.handle_exchange_event(MsgType.AccountStateEvent, a99)
+            flat1 = await rt.handle_god_command({"cmd": "human_whale_flatten"})
+            assert flat1 is not None
+            self.assertTrue(flat1["flattened"])
+            self.assertEqual(flat1["side"], "sell")
+            self.assertAlmostEqual(flat1["qty"], 150.0, places=2)
+            self.assertEqual(len(fake.orders), 1)
+            self.assertEqual(fake.orders[0]["side"], Side.Sell)
+            self.assertEqual(fake.orders[0]["qty"], 150 * QTY_SCALE)
+            self.assertTrue(fake.orders[0]["flags"] & int(OrderFlags.ReduceOnly))
+
+            # 3. Start TWAP Buy program (4 slices over 1.5s) -> executes slices summing to 120 lots
+            fake.orders.clear()
+            ack_twap = await rt.handle_god_command(
+                {"cmd": "human_whale_program", "mode": "twap_buy", "qty": 120, "slices": 4, "duration_s": 1.5}
+            )
+            assert ack_twap is not None
+            self.assertEqual(ack_twap["type"], "cmd_ack")
+            await asyncio.sleep(1.85)
+            self.assertEqual(len(fake.orders), 4)
+            total_lots = sum(o["qty"] for o in fake.orders)
+            self.assertAlmostEqual(total_lots / QTY_SCALE, 120.0, places=1)
+            self.assertTrue(all(o["side"] == Side.Buy for o in fake.orders))
+            self.assertFalse(rt._whale_prog_state["active"])
+
+            # 4. Start Bart combo -> cancel cleanly via human_whale_cancel_all (sends BatchCancelReq!)
+            fake.orders.clear()
+            fake.batch_cancels.clear()
+            ack_combo = await rt.handle_god_command(
+                {"cmd": "human_whale_program", "mode": "combo_pump_dump", "qty": 100}
+            )
+            assert ack_combo is not None
+            self.assertTrue(rt._whale_prog_state["active"])
+            await asyncio.sleep(0.05)
+            cxl = await rt.handle_god_command({"cmd": "human_whale_cancel_all"})
+            assert cxl is not None
+            self.assertTrue(cxl["stopped_program"])
+            self.assertFalse(rt._whale_prog_state["active"])
+            self.assertEqual(len(fake.batch_cancels), 1)
+            self.assertEqual(fake.batch_cancels[0][0], 99)
+
+            # 5. While paused, flatten/program/random are blocked with PAUSED, but cancel & ambient freq still work!
+            rt.scheduler.is_paused = True
+            for blocked in (
+                {"cmd": "human_whale_flatten"},
+                {"cmd": "human_whale_program", "mode": "twap_sell", "qty": 50},
+                {"cmd": "trigger_random_event"},
+            ):
+                err = await rt.handle_god_command(blocked)
+                assert err is not None
+                self.assertEqual(err.get("code"), "PAUSED")
+            ok_cxl = await rt.handle_god_command({"cmd": "human_whale_cancel_all"})
+            assert ok_cxl is not None
+            self.assertEqual(ok_cxl["type"], "cmd_ack")
+            ok_amb = await rt.handle_god_command({"cmd": "set_ambient_interval", "interval_s": 0})
+            assert ok_amb is not None
+            self.assertEqual(ok_amb["ambient_interval_s"], 0.0)
+
+        asyncio.run(_run())
+
+    def test_wire_director_arcs_presets_random_and_ambient_interval(self) -> None:
+        engine = DemoCognitiveEngine()
+        # 1. Every staged arc & single-shot preset MUST be 100% epistemically clean
+        self.assertIn("fake_hack_whipsaw", EVENT_ARCS)
+        self.assertIn("sec_lawsuit", EVENT_ARCS)
+        for arc_id, spec in EVENT_ARCS.items():
+            stages = spec["stages"]
+            self.assertEqual(len(stages), 3)
+            for idx, stg in enumerate(stages):
+                EpistemicAuditor.assert_clean(stg["headline"], context_label=f"arc:{arc_id}:{idx}")
+            # Verify bear -> stabilize -> bull polarity progression!
+            self.assertLessEqual(engine._score_text(stages[0]["headline"]), -0.6)
+            self.assertGreaterEqual(engine._score_text(stages[1]["headline"]), 0.25)
+            self.assertGreaterEqual(engine._score_text(stages[2]["headline"]), 0.6)
+
+        for key, preset in DIRECTOR_SHOCK_PRESETS.items():
+            EpistemicAuditor.assert_clean(preset["headline"], context_label=f"preset:{key}")
+
+        rt = SwarmRuntime(provider="demo", enable_ws=False)
+        fake = _FakeClient()
+        rt.client = fake  # type: ignore[assignment]
+        rt.scheduler.client = fake  # type: ignore[assignment]
+
+        async def _run() -> None:
+            # 2. Manual rhythm arc does not auto-advance and advances cleanly on demand
+            ack = await rt.handle_god_command(
+                {"cmd": "start_event_arc", "arc_id": "fake_hack_whipsaw", "auto_advance": False}
+            )
+            assert ack is not None
+            self.assertFalse(rt._active_arcs["fake_hack_whipsaw"]["auto_advance"])
+            await rt.handle_god_command({"cmd": "advance_event_arc", "arc_id": "fake_hack_whipsaw"})
+            self.assertEqual(rt._active_arcs["fake_hack_whipsaw"]["current_idx"], 1)
+
+            # 3. Single-shot preset_id injection works directly
+            ack_s = await rt.handle_god_command({"cmd": "inject_shock", "preset_id": "fed_cut"})
+            assert ack_s is not None
+            self.assertEqual(ack_s["type"], "cmd_ack")
+            self.assertIn("50bps emergency rate cut", fake.shocks[-1][1])
+
+            # 4. Random event trigger avoids consecutive duplicates
+            r1 = await rt.handle_god_command({"cmd": "trigger_random_event", "auto_advance": False})
+            r2 = await rt.handle_god_command({"cmd": "trigger_random_event", "auto_advance": False})
+            assert r1 is not None and r2 is not None
+            self.assertNotEqual(f"{r1['kind']}:{r1['key']}", f"{r2['kind']}:{r2['key']}")
+
+            # 5. Hot ambient interval update (0 = muted, 12 = fast, 60 = slow) + exposed in get_state
+            a12 = await rt.handle_god_command({"cmd": "set_ambient_interval", "interval_s": 12})
+            assert a12 is not None
+            self.assertEqual(a12["ambient_interval_s"], 12.0)
+            self.assertEqual(rt.scheduler.ambient_noise_interval_s, 12.0)
+            st = await rt.handle_god_command({"cmd": "get_state"})
+            assert st is not None
+            self.assertEqual(st["data"]["ambient_interval_s"], 12.0)
+            self.assertIn("whale_program", st["data"])
+
+        asyncio.run(_run())
+
+        # 6. Verify upgraded Studio DOM markup exists
+        html = (REPO_ROOT / "studio" / "index.html").read_text(encoding="utf-8")
+        for elem_id in (
+            "selDirectorScript",
+            "btnFireScript",
+            "btnRandomEvent",
+            "btnArcRhythm",
+            "selAmbientFreq",
+            "whalePosChip",
+            "whaleQtyInput",
+            "btnWhaleFlatten",
+            "btnWhaleCancel",
+            "btnComboPumpDump",
+            "btnComboDumpPump",
+            "whaleProgBar",
+        ):
+            self.assertIn(f'id="{elem_id}"', html)
 
 
 if __name__ == "__main__":

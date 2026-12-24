@@ -6,6 +6,7 @@ import asyncio
 import json
 import math
 import os
+import random
 import signal
 import time
 from typing import Any, Optional, TextIO
@@ -24,12 +25,14 @@ from .client.wire import (
     LiquidationEvent,
     MMRegimeMode,
     MsgType,
+    OrderFlags,
     OrderType,
     PRICE_SCALE,
     QTY_SCALE,
     QUOTE_SCALE,
     RATE_SCALE,
     Side,
+    SideFilter,
     TelemetryEvent,
     TimeInForce,
     TradeEvent,
@@ -116,6 +119,96 @@ EVENT_ARCS: dict[str, dict[str, Any]] = {
             },
         ],
     },
+    "fake_hack_whipsaw": {
+        "name": "Fake Hack Whipsaw",
+        "stages": [
+            {
+                "label": "RUMOR: HACK",
+                "delay_s": 0.0,
+                "polarity": "bear",
+                "headline": "BREAKING: Unverified alert claims top exchange hot wallet compromised with $600M drain feared",
+            },
+            {
+                "label": "DISPUTED",
+                "delay_s": 10.0,
+                "polarity": "neutral",
+                "headline": "UPDATE: On-chain security firms dispute breach claim; flagged transfers appear to be routine internal rotation",
+            },
+            {
+                "label": "DEBUNKED",
+                "delay_s": 18.0,
+                "polarity": "bull",
+                "headline": "RESOLVED: Official exchange statement debunks hack rumor — reserves 100% verified and withdrawals uninterrupted",
+            },
+        ],
+    },
+    "sec_lawsuit": {
+        "name": "SEC Enforcement Lawsuit",
+        "stages": [
+            {
+                "label": "SEC LAWSUIT",
+                "delay_s": 0.0,
+                "polarity": "bear",
+                "headline": "BREAKING: Regulators file emergency enforcement lawsuit seeking asset freeze on major perpetual venue",
+            },
+            {
+                "label": "FREEZE DENIED",
+                "delay_s": 12.0,
+                "polarity": "neutral",
+                "headline": "UPDATE: Federal court declines immediate asset freeze order; trading venue continues normal operations",
+            },
+            {
+                "label": "SETTLED",
+                "delay_s": 24.0,
+                "polarity": "bull",
+                "headline": "RESOLVED: Preliminary regulatory settlement reached with full compliance clarity lifting market overhang",
+            },
+        ],
+    },
+}
+
+# Curated single-shot breaking financial headlines for Director Library & Random Event trigger
+DIRECTOR_SHOCK_PRESETS: dict[str, dict[str, str]] = {
+    "etf_approved": {
+        "name": "ETF Approved",
+        "polarity": "bull",
+        "headline": "FLASH: Spot perpetual ETF approval confirmed with immediate institutional inflow surge",
+    },
+    "fed_cut": {
+        "name": "Surprise 50bps Rate Cut",
+        "polarity": "bull",
+        "headline": "FLASH: Central bank delivers surprise 50bps emergency rate cut and liquidity stimulus facility",
+    },
+    "sovereign_bid": {
+        "name": "Sovereign Fund Accumulation",
+        "polarity": "bull",
+        "headline": "FLASH: Sovereign wealth fund confirms multi-billion institutional inflow surge into spot perpetuals",
+    },
+    "short_squeeze": {
+        "name": "Funding Short Squeeze",
+        "polarity": "bull",
+        "headline": "FLASH: Perpetual short squeeze intensifies as funding flips sharply and forced short covering accelerates",
+    },
+    "cpi_hawkish": {
+        "name": "Hot CPI Hawkish Shock",
+        "polarity": "bear",
+        "headline": "URGENT: Core CPI inflation shocks +0.4% above forecast; hawkish emergency rate hike fears trigger broad de-risking",
+    },
+    "whale_dump_alert": {
+        "name": "Whale 30k Deposit Alert",
+        "polarity": "bear",
+        "headline": "URGENT: On-chain monitor flags 30,000 units deposited onto exchange hot wallet from dormant whale address amid thinning bids",
+    },
+    "mm_insolvency_rumor": {
+        "name": "MM Liquidity Crunch Rumor",
+        "polarity": "bear",
+        "headline": "BREAKING: Market chatter warns major proprietary liquidity fund faces margin default and emergency liquidation",
+    },
+    "options_gamma_pin": {
+        "name": "$450M Options Gamma Expiry",
+        "polarity": "neutral",
+        "headline": "ALERT: $450M quarterly options expiry triggers violent dealer gamma hedging near key strike levels; directional flow divided",
+    },
 }
 
 
@@ -194,6 +287,9 @@ class SwarmRuntime:
         self._cog_file: Optional[TextIO] = None
         self._active_arcs: dict[str, dict[str, Any]] = {}
         self._arc_task: Optional[asyncio.Task[None]] = None
+        self._last_random_event_id: str = ""
+        self._whale_prog_task: Optional[asyncio.Task[None]] = None
+        self._whale_prog_state: dict[str, Any] = {"active": False}
         # Compact 0.5s base OHLCV ring buffer so REPLAY <-> LIVE switches and browser refreshes
         # restore the full live K-line, markers, tape, and L2 book without gaps!
         self._sim_base_ns: Optional[int] = None
@@ -243,6 +339,7 @@ class SwarmRuntime:
         # Capture Historical reveal BEFORE historical.stop() clears the active bundle!
         hist_reveal = self.historical.autopsy_reveal_summary()
         await self.historical.stop()
+        await self._stop_whale_program(broadcast=False)
         if self._arc_task is not None:
             self._arc_task.cancel()
             try:
@@ -520,7 +617,15 @@ class SwarmRuntime:
         """Processes God Console commands arriving over WebSocket from SwanPit Studio."""
         action = str(cmd.get("cmd", "")).strip().lower()
 
-        if action in ("inject_shock", "start_event_arc", "advance_event_arc", "human_whale_order"):
+        if action in (
+            "inject_shock",
+            "start_event_arc",
+            "advance_event_arc",
+            "trigger_random_event",
+            "human_whale_order",
+            "human_whale_flatten",
+            "human_whale_program",
+        ):
             if self.scheduler.is_paused:
                 return {
                     "type": "cmd_error",
@@ -529,8 +634,54 @@ class SwarmRuntime:
                     "error": "Market is paused — click RESUME before submitting whale orders or injecting shocks.",
                 }
 
+        if action == "set_ambient_interval":
+            try:
+                raw_iv = float(cmd.get("interval_s", 30.0))
+            except (TypeError, ValueError):
+                return {"type": "cmd_error", "error": "interval_s must be numeric"}
+            eff = self.scheduler.set_ambient_interval(raw_iv)
+            await self._broadcast_ui("director_settings", {"ambient_interval_s": eff})
+            return {"type": "cmd_ack", "cmd": "set_ambient_interval", "ambient_interval_s": eff}
+
+        if action == "trigger_random_event":
+            auto_adv = bool(cmd.get("auto_advance", True))
+            pool: list[tuple[str, str]] = [
+                ("arc", k) for k in EVENT_ARCS.keys()
+            ] + [
+                ("shock", k) for k in DIRECTOR_SHOCK_PRESETS.keys()
+            ]
+            candidates = [item for item in pool if f"{item[0]}:{item[1]}" != self._last_random_event_id]
+            kind, key = random.choice(candidates or pool)
+            self._last_random_event_id = f"{kind}:{key}"
+            if kind == "arc":
+                sub_res = await self.handle_god_command(
+                    {"cmd": "start_event_arc", "arc_id": key, "auto_advance": auto_adv}
+                )
+                return {
+                    "type": "cmd_ack",
+                    "cmd": "trigger_random_event",
+                    "kind": "arc",
+                    "key": key,
+                    "name": EVENT_ARCS[key]["name"],
+                    "detail": sub_res,
+                }
+            preset = DIRECTOR_SHOCK_PRESETS[key]
+            self._god_shock_id += 1
+            await self.client.inject_shock(self._god_shock_id, preset["headline"])
+            return {
+                "type": "cmd_ack",
+                "cmd": "trigger_random_event",
+                "kind": "shock",
+                "key": key,
+                "name": preset["name"],
+                "shock_id": self._god_shock_id,
+            }
+
         if action == "inject_shock":
+            preset_key = str(cmd.get("preset_id", "")).strip().lower()
             headline = str(cmd.get("headline", "")).strip()
+            if not headline and preset_key in DIRECTOR_SHOCK_PRESETS:
+                headline = DIRECTOR_SHOCK_PRESETS[preset_key]["headline"]
             if not headline:
                 return {"type": "cmd_error", "error": "headline required"}
             self._god_shock_id += 1
@@ -813,6 +964,73 @@ class SwarmRuntime:
             )
             return {"type": "cmd_ack", "cmd": "human_whale_order", "client_order_id": coid}
 
+        if action == "human_whale_flatten":
+            await self._ensure_human_whale_account()
+            await self._stop_whale_program(broadcast=True)
+            await self.client.batch_cancel(HUMAN_WHALE_ACCOUNT_ID, SideFilter.Both)
+            pos_lots = self._get_human_whale_pos_lots()
+            if pos_lots == 0:
+                return {"type": "cmd_ack", "cmd": "human_whale_flatten", "flattened": False, "qty": 0.0}
+            close_side = Side.Sell if pos_lots > 0 else Side.Buy
+            close_lots = abs(pos_lots)
+            coid = await self.client.submit_order(
+                account_id=HUMAN_WHALE_ACCOUNT_ID,
+                side=close_side,
+                order_type=OrderType.Market,
+                tif=TimeInForce.IOC,
+                price=0,
+                qty=close_lots,
+                flags=int(OrderFlags.ReduceOnly),
+            )
+            # If live position exceeds single-snapshot book depth, follow up cleanly until flat!
+            self._schedule_flatten_followup(expected_qty_lots=close_lots)
+            return {
+                "type": "cmd_ack",
+                "cmd": "human_whale_flatten",
+                "flattened": True,
+                "side": "sell" if close_side == Side.Sell else "buy",
+                "qty": round(close_lots / QTY_SCALE, 4),
+                "client_order_id": coid,
+            }
+
+        if action == "human_whale_cancel_all":
+            await self._ensure_human_whale_account()
+            stopped = await self._stop_whale_program(broadcast=True)
+            await self.client.batch_cancel(HUMAN_WHALE_ACCOUNT_ID, SideFilter.Both)
+            return {
+                "type": "cmd_ack",
+                "cmd": "human_whale_cancel_all",
+                "stopped_program": stopped,
+            }
+
+        if action == "human_whale_program":
+            await self._ensure_human_whale_account()
+            mode = str(cmd.get("mode", "")).strip().lower()
+            if mode not in ("twap_buy", "twap_sell", "combo_pump_dump", "combo_dump_pump"):
+                return {"type": "cmd_error", "error": f"Unknown whale program mode: {mode}"}
+            try:
+                raw_qty = float(cmd.get("qty", 200.0))
+                raw_slices = int(cmd.get("slices", 8))
+                raw_dur = float(cmd.get("duration_s", 8.0))
+            except (TypeError, ValueError):
+                return {"type": "cmd_error", "error": "Invalid numeric whale program parameters"}
+            if not math.isfinite(raw_qty) or raw_qty <= 0.0:
+                return {"type": "cmd_error", "error": "qty must be a finite positive number"}
+            if not math.isfinite(raw_dur) or raw_dur <= 0.0:
+                return {"type": "cmd_error", "error": "duration_s must be positive"}
+            qty_total = max(1.0, min(50_000.0, raw_qty))
+            slices = max(2, min(20, raw_slices))
+            dur_s = max(1.5, min(30.0, raw_dur))
+            await self._start_whale_program(mode=mode, qty_total=qty_total, slices=slices, duration_s=dur_s)
+            return {
+                "type": "cmd_ack",
+                "cmd": "human_whale_program",
+                "mode": mode,
+                "qty": qty_total,
+                "slices": slices,
+                "duration_s": dur_s,
+            }
+
         if action == "clock_control":
             sub = str(cmd.get("action", "resume")).lower()
             if sub == "pause":
@@ -995,6 +1213,8 @@ class SwarmRuntime:
                     ],
                     "deception_events": self.scheduler.deception_events[-10:],
                     "active_arcs": self._build_arc_payloads(),
+                    "ambient_interval_s": self.scheduler.ambient_noise_interval_s,
+                    "whale_program": dict(self._whale_prog_state),
                     "historical_state": self.historical.public_state(),
                     "sim_base_ns": self._sim_base_ns or 0,
                     "latest_sim_ts_ns": self.scheduler._sim_ts_ns,
@@ -1038,7 +1258,8 @@ class SwarmRuntime:
         self.scheduler.is_paused = True
         await self.scheduler.cancel_pending_wakeups()
 
-        # 2. Clear runtime caches & active live event arcs
+        # 2. Clear runtime caches & active live event arcs / whale programs
+        await self._stop_whale_program(broadcast=True)
         self._active_arcs.clear()
         self._kline_bars.clear()
         self._kline_markers.clear()
@@ -1158,6 +1379,173 @@ class SwarmRuntime:
 
     async def _broadcast_arc_states(self) -> None:
         await self._broadcast_ui("event_arcs", {"arcs": self._build_arc_payloads()})
+
+    def _get_human_whale_pos_lots(self) -> int:
+        acct_ev = self.scheduler.account_states.get(HUMAN_WHALE_ACCOUNT_ID)
+        if acct_ev is not None and int(acct_ev.position_qty) != 0:
+            return int(acct_ev.position_qty)
+        sp = self.scheduler.system_pools.get(HUMAN_WHALE_ACCOUNT_ID)
+        if sp is not None and abs(sp._sim_pos_qty) > 1e-6:
+            return int(round(sp._sim_pos_qty * QTY_SCALE))
+        return 0
+
+    def _schedule_flatten_followup(self, *, expected_qty_lots: int) -> None:
+        """Sweeps any leftover remainder after Wave 1 if whale pos exceeded current book depth."""
+        if not self.client.is_connected or expected_qty_lots <= 0:
+            return
+
+        async def _cleanup() -> None:
+            try:
+                for _ in range(8):
+                    await self._sleep_pause_aware(0.35)
+                    if not self.client.is_connected:
+                        break
+                    # Only inspect authoritative AccountStateEvent (avoid stale pre-fill guess)
+                    acct_ev = self.scheduler.account_states.get(HUMAN_WHALE_ACCOUNT_ID)
+                    if acct_ev is None:
+                        break
+                    rem_lots = int(acct_ev.position_qty)
+                    if abs(rem_lots) <= 0:
+                        break
+                    close_side = Side.Sell if rem_lots > 0 else Side.Buy
+                    await self.client.submit_order(
+                        account_id=HUMAN_WHALE_ACCOUNT_ID,
+                        side=close_side,
+                        order_type=OrderType.Market,
+                        tif=TimeInForce.IOC,
+                        price=0,
+                        qty=abs(rem_lots),
+                        flags=int(OrderFlags.ReduceOnly),
+                    )
+            except (asyncio.CancelledError, OSError):
+                return
+            finally:
+                if self._whale_prog_task is asyncio.current_task():
+                    self._whale_prog_task = None
+
+        self._whale_prog_task = asyncio.create_task(_cleanup())
+
+    async def _stop_whale_program(self, *, broadcast: bool = True) -> bool:
+        was_active = bool(self._whale_prog_state.get("active"))
+        task = self._whale_prog_task
+        self._whale_prog_task = None
+        if task is not None and not task.done():
+            task.cancel()
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
+            was_active = True
+        self._whale_prog_state = {"active": False}
+        if broadcast and was_active:
+            await self._broadcast_ui("whale_program", {"active": False})
+        return was_active
+
+    @staticmethod
+    def _build_jittered_slices(total_qty: float, count: int) -> list[float]:
+        n = max(1, count)
+        if n == 1:
+            return [round(total_qty, 3)]
+        weights = [random.uniform(0.82, 1.18) for _ in range(n)]
+        w_sum = sum(weights)
+        parts = [round(total_qty * (w / w_sum), 3) for w in weights]
+        # Reconcile rounding residue on final slice
+        diff = round(total_qty - sum(parts[:-1]), 3)
+        parts[-1] = max(0.1, diff)
+        return parts
+
+    async def _sleep_pause_aware(self, seconds: float) -> None:
+        rem = max(0.0, seconds)
+        while rem > 0.0:
+            if self.scheduler.is_paused:
+                await asyncio.sleep(0.15)
+                continue
+            step = min(0.15, rem)
+            await asyncio.sleep(step)
+            rem -= step
+
+    async def _start_whale_program(
+        self, *, mode: str, qty_total: float, slices: int, duration_s: float
+    ) -> None:
+        await self._stop_whale_program(broadcast=False)
+
+        # Build step schedule: list of (phase_key, side_or_None, qty, delay_after_s)
+        schedule: list[tuple[str, Optional[Side], float, float]] = []
+        if mode in ("twap_buy", "twap_sell"):
+            side = Side.Buy if mode == "twap_buy" else Side.Sell
+            parts = self._build_jittered_slices(qty_total, slices)
+            step_gap = duration_s / max(1, len(parts))
+            phase = "twap_buy" if side == Side.Buy else "twap_sell"
+            for i, q in enumerate(parts):
+                schedule.append((phase, side, q, step_gap if i + 1 < len(parts) else 0.0))
+            planned_qty = qty_total
+        else:
+            # Classic Bart / Whipsaw trap combo:
+            # Leg 1 (lure): 3 quick slices totaling qty_total -> 3.0s pause while AIs chase ->
+            # Leg 2 (harvest): 4 heavy reverse slices totaling 1.8x qty_total!
+            lure_side = Side.Buy if mode == "combo_pump_dump" else Side.Sell
+            kill_side = Side.Sell if lure_side == Side.Buy else Side.Buy
+            lure_parts = self._build_jittered_slices(qty_total, 3)
+            kill_total = round(qty_total * 1.8, 3)
+            kill_parts = self._build_jittered_slices(kill_total, 4)
+            lure_phase = "lure_pump" if lure_side == Side.Buy else "lure_dump"
+            kill_phase = "harvest_dump" if kill_side == Side.Sell else "harvest_pump"
+            for i, q in enumerate(lure_parts):
+                schedule.append((lure_phase, lure_side, q, 0.7 if i + 1 < len(lure_parts) else 0.0))
+            schedule.append(("trap_wait", None, 0.0, 2.8))
+            for i, q in enumerate(kill_parts):
+                schedule.append((kill_phase, kill_side, q, 0.6 if i + 1 < len(kill_parts) else 0.0))
+            planned_qty = round(qty_total + kill_total, 3)
+
+        exec_steps = sum(1 for _, s, _, _ in schedule if s is not None)
+        self._whale_prog_state = {
+            "active": True,
+            "mode": mode,
+            "phase": schedule[0][0] if schedule else "",
+            "step": 0,
+            "total_steps": exec_steps,
+            "executed_qty": 0.0,
+            "target_qty": round(planned_qty, 2),
+        }
+        await self._broadcast_ui("whale_program", dict(self._whale_prog_state))
+
+        async def _runner() -> None:
+            executed_qty = 0.0
+            done_steps = 0
+            try:
+                for phase, side, q, delay_s in schedule:
+                    while self.scheduler.is_paused:
+                        await asyncio.sleep(0.15)
+                    self._whale_prog_state["phase"] = phase
+                    if side is not None and q > 0.0:
+                        if not self.client.is_connected:
+                            break
+                        await self.client.submit_order(
+                            account_id=HUMAN_WHALE_ACCOUNT_ID,
+                            side=side,
+                            order_type=OrderType.Market,
+                            tif=TimeInForce.IOC,
+                            price=0,
+                            qty=max(1, int(round(q * QTY_SCALE))),
+                        )
+                        done_steps += 1
+                        executed_qty = round(executed_qty + q, 3)
+                        self._whale_prog_state["step"] = done_steps
+                        self._whale_prog_state["executed_qty"] = executed_qty
+                    await self._broadcast_ui("whale_program", dict(self._whale_prog_state))
+                    if delay_s > 0.0:
+                        await self._sleep_pause_aware(delay_s)
+            except asyncio.CancelledError:
+                raise
+            except OSError:
+                pass
+            finally:
+                if self._whale_prog_task is asyncio.current_task():
+                    self._whale_prog_task = None
+                self._whale_prog_state = {"active": False}
+                await self._broadcast_ui("whale_program", {"active": False})
+
+        self._whale_prog_task = asyncio.create_task(_runner())
 
     async def _event_arc_loop(self) -> None:
         tick = 0

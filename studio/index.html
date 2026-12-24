@@ -144,39 +144,74 @@
         <!-- Bottom Console: Switches between LIVE GOD CONSOLE and OFFLINE REPLAY PLAYER -->
         <div class="panel panel-console">
           <div id="liveConsoleView" class="console-grid">
-            <div class="console-block">
-              <div class="block-title"><span data-i18n="hdrInjector">BLACK SWAN WIRE INJECTOR</span> <span class="muted" data-i18n="hdrInjectorSub">(TRUMAN ANONYMIZED · STAGED ARCS)</span></div>
-              <div class="preset-row">
-                <button class="chip chip-red" data-arc="custodian_halt" data-i18n="arcCustodianHalt" data-i18n-title="arcCustodianHaltTip" title="Stage 1: Halt → Stage 2: Audit (12s) → Stage 3: Withdrawals Resumed (24s)">Custodian Halt</button>
-                <button class="chip chip-red" data-arc="stablecoin_depeg" data-i18n="arcStablecoinDepeg" data-i18n-title="arcStablecoinDepegTip" title="Stage 1: Depeg $0.91 → Stage 2: Backstop (12s) → Stage 3: Peg Restored (24s)">Stablecoin Depeg</button>
-                <button class="chip chip-red" data-arc="bridge_exploit" data-i18n="arcBridgeExploit" data-i18n-title="arcBridgeExploitTip" title="Stage 1: Exploit → Stage 2: Contained (12s) → Stage 3: Funds Recovered (24s)">Bridge Exploit</button>
-                <button class="chip chip-green" data-shock="FLASH: Spot perpetual ETF approval confirmed with immediate institutional inflow surge" data-i18n="presetEtfApproved">ETF Approved</button>
+            <div class="console-block console-director">
+              <div class="console-hdr-row">
+                <span class="block-title" data-i18n="hdrInjector">WIRE DIRECTOR</span>
+                <div class="console-hdr-tools">
+                  <button id="btnArcRhythm" class="chip chip-amber active" data-i18n="arcRhythmAuto" data-i18n-title="arcRhythmTip" title="Toggle staged arc progression: Auto (12s) vs Manual Step">AUTO 12s</button>
+                  <select id="selAmbientFreq" class="mini-select console-mini-select" data-i18n-title="ambientFreqTip" title="Background organic catalyst wire cadence">
+                    <option value="0" data-i18n="ambFreqOff">Flow: Off</option>
+                    <option value="60" data-i18n="ambFreqSlow">Flow: 60s</option>
+                    <option value="30" selected data-i18n="ambFreqNorm">Flow: 30s</option>
+                    <option value="12" data-i18n="ambFreqFast">Flow: 12s</option>
+                  </select>
+                </div>
+              </div>
+              <div class="preset-row director-row">
+                <select id="selDirectorScript" class="mini-select director-select"></select>
+                <button id="btnFireScript" class="btn btn-red btn-xs" data-i18n="btnFireScript">▶ FIRE</button>
+                <button id="btnRandomEvent" class="btn btn-amber btn-xs" data-i18n="btnRandomEvent" data-i18n-title="btnRandomEventTip" title="Trigger a random crisis arc or surprise market catalyst">🎲 RANDOM</button>
               </div>
               <div id="eventArcList" class="arc-list hidden mono"></div>
               <div class="input-row">
                 <input id="shockInput" type="text" data-i18n-placeholder="shockPlaceholder" placeholder="Type custom breaking financial wire headline..." />
-                <button id="btnInjectShock" class="btn btn-red" data-i18n="btnInjectWire">INJECT WIRE</button>
+                <button id="btnInjectShock" class="btn btn-red btn-xs" data-i18n="btnInjectWire">INJECT</button>
               </div>
             </div>
 
             <div class="console-block console-controls">
-              <div class="block-title" data-i18n="hdrControls">HUMAN WHALE &amp; ENGINE CONTROL</div>
-              <div class="action-row">
-                <button id="btnWhaleDump" class="btn btn-red-outline" data-i18n="btnDump80">DUMP 200</button>
-                <button id="btnWhaleNuke" class="btn btn-red" data-i18n="btnNuke180">NUKE 500</button>
-                <button id="btnWhalePump" class="btn btn-green-outline" data-i18n="btnPump80">PUMP 200</button>
+              <div class="console-hdr-row">
+                <span class="block-title" data-i18n="hdrControls">WHALE DESK</span>
+                <div class="console-hdr-tools">
+                  <button id="whalePosChip" class="whale-pos-chip mono" data-i18n-title="whalePosTip" title="Click to inspect your Human Whale (#99) equity curve & fills">FLAT · $25.0M</button>
+                  <button id="btnWhaleFlatten" class="chip chip-amber" data-i18n="btnWhaleFlatten" data-i18n-title="btnWhaleFlattenTip" title="Close entire Human Whale position via ReduceOnly market order">FLATTEN</button>
+                  <button id="btnWhaleCancel" class="chip" data-i18n="btnWhaleCancel" data-i18n-title="btnWhaleCancelTip" title="Cancel open whale orders & stop active TWAP / Combo">CANCEL</button>
+                </div>
+              </div>
+              <div class="action-row whale-exec-row">
+                <input id="whaleQtyInput" class="whale-qty-input mono" type="number" min="1" max="50000" step="50" value="200" data-i18n-title="whaleQtyTip" title="Order quantity (contracts)" />
+                <div class="btn-group whale-qty-presets" id="whaleQtyPresets">
+                  <button class="chip" data-whale-qty="50">50</button>
+                  <button class="chip active" data-whale-qty="200">200</button>
+                  <button class="chip" data-whale-qty="500">500</button>
+                  <button class="chip" data-whale-qty="1000">1k</button>
+                </div>
+                <div class="btn-group whale-mode-group" id="whaleExecMode">
+                  <button class="chip active" data-whale-mode="market" data-i18n="whaleModeMkt">MKT</button>
+                  <button class="chip" data-whale-mode="twap" data-i18n="whaleModeTwap" data-i18n-title="whaleModeTwapTip" title="Split total qty across 8 organic slices over 8 seconds">TWAP</button>
+                </div>
+                <button id="btnWhaleDump" class="btn btn-red btn-xs" data-i18n="btnWhaleSell">DUMP</button>
+                <button id="btnWhalePump" class="btn btn-green-outline btn-xs" data-i18n="btnWhaleBuy">PUMP</button>
+              </div>
+              <div class="action-row whale-combo-row">
+                <button id="btnComboPumpDump" class="chip chip-red" data-i18n="btnComboPumpDump" data-i18n-title="btnComboPumpDumpTip" title="Bull-trap Bart combo: 3x lure pumps → 3s pause → 1.8x reverse dump">🎭 PUMP→DUMP</button>
+                <button id="btnComboDumpPump" class="chip chip-green" data-i18n="btnComboDumpPump" data-i18n-title="btnComboDumpPumpTip" title="Bear-trap squeeze combo: 3x lure dumps → 3s pause → 1.8x short squeeze">🎭 DUMP→PUMP</button>
                 <span class="divider"></span>
-                <button id="btnClockPause" class="btn btn-ghost" data-i18n="btnPause">PAUSE</button>
-                <button id="btnClockModeToggle" class="btn btn-ghost" data-i18n="btnBarrier" data-i18n-title="btnBarrierTip" title="Toggle Realtime vs Elastic Barrier">BARRIER</button>
-                <select id="selSpeed" class="mini-select">
+                <button id="btnClockPause" class="btn btn-ghost btn-xs" data-i18n="btnPause">PAUSE</button>
+                <button id="btnClockModeToggle" class="btn btn-ghost btn-xs" data-i18n="btnBarrier" data-i18n-title="btnBarrierTip" title="Toggle Realtime vs Elastic Barrier">BARRIER</button>
+                <select id="selSpeed" class="mini-select console-mini-select">
                   <option value="0.5">0.5x</option>
                   <option value="1" selected>1.0x</option>
                   <option value="2">2.0x</option>
                   <option value="5">5.0x</option>
                 </select>
               </div>
+              <div id="whaleProgBar" class="whale-prog-bar hidden mono">
+                <span id="whaleProgText" class="arc-status"></span>
+                <button id="btnStopWhaleProg" class="chip chip-red" data-i18n="btnStopProg">■ STOP</button>
+              </div>
               <div class="action-row mm-row">
-                <span class="muted mini-label" data-i18n="mmOverrideLabel">MM OVERRIDE:</span>
+                <span class="muted mini-label" data-i18n="mmOverrideLabel">MM:</span>
                 <button class="chip chip-mm active" data-mm="NORMAL" data-i18n="mmNormal">NORMAL</button>
                 <button class="chip chip-mm chip-amber" data-mm="DEFENSIVE_WIDEN" data-i18n="mmWiden">WIDEN</button>
                 <button class="chip chip-mm chip-red" data-mm="PULL_ALL_BIDS" data-i18n="mmPullBids">PULL BIDS</button>

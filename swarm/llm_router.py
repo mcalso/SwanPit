@@ -223,20 +223,22 @@ class DemoCognitiveEngine:
     """
 
     _BEARISH_KW = (
-        "halt", "hack", "exploit", "insolv", "bankrupt", "depeg", "freeze", "sec ",
+        "halt", "hack", "exploit", "insolv", "bankrupt", "depeg", "freeze", "sec ", "lawsuit",
         "banned", "trading ban", "regulatory ban", "crypto ban",
         "default", "collapse", "fraud", "seized", "drain", "emergency",
         "暂停提现", "暂停提币", "停提", "黑客", "暴雷", "破产", "脱锚", "挤兑", "崩盘", "冻结", "起诉",
     )
     _BULLISH_KW = (
         "approved", "etf approval", "rate cut", "stimulus", "inflow surge", "short squeeze",
+        "debunks hack rumor", "settlement reached", "withdrawals uninterrupted",
         "resumes all withdrawals", "officially resumes", "withdrawals resumed", "withdrawals officially resumed",
         "peg fully restored", "funds recovered", "liquidity and settlement restored", "1:1 institutional redemptions reopen",
-        "恢复提币", "开放提现", "恢复提现", "恢复锚定", "资金追回", "获批", "降息", "放水", "巨额净流入", "利好",
+        "恢复提币", "开放提现", "恢复提现", "恢复锚定", "资金追回", "获批", "降息", "放水", "巨额净流入", "利好", "辟谣", "和解",
     )
     _STABILIZE_KW = (
         "preparing to reopen", "verifies 100% reserve", "liquidity backstop", "stabilizing near",
-        "bounty negotiation", "assets secured", "审计完成", "审计通过", "准备恢复", "流动性托底",
+        "bounty negotiation", "assets secured", "dispute breach", "declines immediate",
+        "审计完成", "审计通过", "准备恢复", "流动性托底", "驳回冻结",
     )
     _MILD_BULLISH_KW = (
         "twap accumulation", "risk-on bids", "softer than consensus", "withdrawn from major exchange",

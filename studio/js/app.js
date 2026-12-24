@@ -23,6 +23,26 @@ const INITIAL_SYSTEM_POOLS = [
   { agent_id: "Human-Whale", account_id: 99, pool_kind: "human", initial: 25_000_000, max_leverage: 4 },
 ];
 
+const DIRECTOR_SCRIPTS = {
+  arcs: [
+    { id: "fake_hack_whipsaw", zh: "🎭 假黑客乌龙→官方辟谣 (3阶段反转)", en: "🎭 Fake Hack Rumor → Debunked (3-Stage)" },
+    { id: "custodian_halt", zh: "🔴 托管商暂停提币→审计→恢复 (3阶段)", en: "🔴 Custodian Withdrawal Halt (3-Stage)" },
+    { id: "stablecoin_depeg", zh: "🔴 稳定币脱锚 $0.91→托底→锚定 (3阶段)", en: "🔴 Stablecoin Depeg $0.91 (3-Stage)" },
+    { id: "bridge_exploit", zh: "🔴 跨链桥被盗 $4.2亿→追回 (3阶段)", en: "🔴 Bridge Exploit $420M (3-Stage)" },
+    { id: "sec_lawsuit", zh: "⚖️ SEC 突袭起诉→驳回冻结→和解 (3阶段)", en: "⚖️ SEC Lawsuit → Freeze Denied (3-Stage)" },
+  ],
+  shocks: [
+    { id: "etf_approved", zh: "🟢 ETF 正式获批·机构狂买", en: "🟢 Spot ETF Approved · Inflow Surge" },
+    { id: "fed_cut", zh: "🟢 美联储意外紧急降息 50bps", en: "🟢 Surprise 50bps Emergency Rate Cut" },
+    { id: "sovereign_bid", zh: "🟢 主权基金百亿扫货配置", en: "🟢 Sovereign Wealth Fund Accumulation" },
+    { id: "short_squeeze", zh: "🟢 负费率飙升·空头暴力逼空", en: "🟢 Perpetual Funding Short Squeeze" },
+    { id: "cpi_hawkish", zh: "🔴 CPI 爆表·鹰派加息恐慌", en: "🔴 Hot CPI Shock · Hawkish Selloff" },
+    { id: "whale_dump_alert", zh: "🔴 巨鲸 30,000 枚转入交易所", en: "🔴 Whale 30k Units Sent to Exchange" },
+    { id: "mm_insolvency_rumor", zh: "🔴 顶级做市基金传闻流动性危机", en: "🔴 Top MM Liquidity Crunch Rumor" },
+    { id: "options_gamma_pin", zh: "🟡 $4.5亿期权交割·多空激辩", en: "🟡 $450M Options Gamma Pin (Split)" },
+  ],
+};
+
 const PROVIDER_DEFAULT_MODELS = {
   demo: "demo-v1",
   deepseek: "deepseek-chat",
@@ -100,6 +120,10 @@ const state = {
   replayPlaying: false,
   lastSpreadBps: 0,
   activeArcs: [],
+  arcAutoAdvance: true,
+  ambientIntervalS: 30,
+  whaleExecMode: "market", // market | twap
+  whaleProgram: { active: false },
   scenarios: [],
   historicalState: null,
   simBaseNs: null,
@@ -275,6 +299,9 @@ function resetVisualState({ keepCustomDesks = false } = {}) {
   state.thoughtItems = [];
   state.lastLlmCost = null;
   state.inspectedDeskDetail = null;
+  state.whaleProgram = { active: false };
+  renderWhaleProgramBar(state.whaleProgram);
+  updateWhalePositionChip();
 
   $("tapeList").innerHTML = "";
   $("squareFeed").innerHTML = "";
@@ -343,8 +370,12 @@ function syncPauseUI() {
   const lockedTip = showPaused ? t("pausedActionTip") : "";
   const lockedEls = [
     $("btnWhaleDump"),
-    $("btnWhaleNuke"),
     $("btnWhalePump"),
+    $("btnWhaleFlatten"),
+    $("btnComboPumpDump"),
+    $("btnComboDumpPump"),
+    $("btnFireScript"),
+    $("btnRandomEvent"),
     $("btnHistWhaleDump"),
     $("btnHistWhalePump"),
     $("btnInjectShock"),
@@ -361,6 +392,92 @@ function syncPauseUI() {
       el.title = el.dataset.i18nTitle ? t(el.dataset.i18nTitle) : el.dataset.origTitle;
     }
   }
+  updateWhalePositionChip();
+}
+
+function populateDirectorScripts() {
+  const sel = $("selDirectorScript");
+  if (!sel) return;
+  const prev = sel.value || "arc:fake_hack_whipsaw";
+  const isZh = getLang() === "zh";
+  const makeOpts = (prefix, list) =>
+    list
+      .map((item) => `<option value="${escHtml(`${prefix}:${item.id}`)}">${escHtml(isZh ? item.zh : item.en)}</option>`)
+      .join("");
+  sel.innerHTML =
+    `<optgroup label="${escHtml(t("scriptGrpArcs"))}">${makeOpts("arc", DIRECTOR_SCRIPTS.arcs)}</optgroup>` +
+    `<optgroup label="${escHtml(t("scriptGrpShocks"))}">${makeOpts("shock", DIRECTOR_SCRIPTS.shocks)}</optgroup>`;
+  if (Array.from(sel.options).some((o) => o.value === prev)) {
+    sel.value = prev;
+  }
+}
+
+function syncDirectorControlsUI() {
+  const rBtn = $("btnArcRhythm");
+  if (rBtn) {
+    rBtn.textContent = t(state.arcAutoAdvance ? "arcRhythmAuto" : "arcRhythmManual");
+    rBtn.classList.toggle("chip-amber", state.arcAutoAdvance);
+    rBtn.classList.toggle("active", state.arcAutoAdvance);
+  }
+  const freqSel = $("selAmbientFreq");
+  if (freqSel) {
+    const iv = Number(state.ambientIntervalS);
+    const key = iv <= 0 ? "0" : iv >= 50 ? "60" : iv <= 18 ? "12" : "30";
+    if (freqSel.value !== key) freqSel.value = key;
+  }
+}
+
+function updateWhalePositionChip() {
+  const el = $("whalePosChip");
+  if (!el) return;
+  const hw = state.systemPools.get(99);
+  if (!hw) return;
+  const pos = Number(hw.position_qty || 0);
+  const eq = Number(hw.equity_usd ?? hw.initial);
+  const pnlPct = Number(hw.pnl_pct || 0);
+  el.classList.remove("up", "down");
+  if (Math.abs(pos) < 0.05) {
+    el.textContent = `${t("whalePosFlat")} · ${fmtCompactUsd(eq)}`;
+  } else {
+    el.classList.add(pnlPct >= 0 ? "up" : "down");
+    el.textContent = `${pos >= 0 ? "+" : ""}${pos.toFixed(0)} (${pnlPct >= 0 ? "+" : ""}${pnlPct.toFixed(1)}%)`;
+  }
+  const flatBtn = $("btnWhaleFlatten");
+  if (flatBtn && !state.paused) {
+    flatBtn.disabled = Math.abs(pos) < 0.05;
+  }
+}
+
+function renderWhaleProgramBar(prog) {
+  const bar = $("whaleProgBar");
+  const txt = $("whaleProgText");
+  if (!bar || !txt) return;
+  if (!prog || !prog.active) {
+    bar.classList.add("hidden");
+    txt.textContent = "";
+    return;
+  }
+  const phaseKeyMap = {
+    twap_buy: "progTwapBuy",
+    twap_sell: "progTwapSell",
+    lure_pump: "progLurePump",
+    lure_dump: "progLureDump",
+    trap_wait: "progTrapWait",
+    harvest_dump: "progHarvestDump",
+    harvest_pump: "progHarvestPump",
+  };
+  const lbl = t(phaseKeyMap[prog.phase] || "progTwapBuy");
+  const stepStr = prog.total_steps ? ` ${Number(prog.step || 0)}/${Number(prog.total_steps)}` : "";
+  const qtyStr = prog.target_qty ? ` (${Number(prog.executed_qty || 0).toFixed(0)}/${Number(prog.target_qty).toFixed(0)})` : "";
+  txt.textContent = `⚡ ${lbl}${stepStr}${qtyStr}`;
+  bar.classList.remove("hidden");
+}
+
+function readWhaleOrderQty() {
+  const inp = $("whaleQtyInput");
+  const v = Number(inp ? inp.value : 200);
+  if (!Number.isFinite(v) || v <= 0) return 200;
+  return Math.max(1, Math.min(50000, Math.round(v)));
 }
 
 function renderEventArcs(arcs) {
@@ -383,9 +500,10 @@ function renderEventArcs(arcs) {
       const arcTitle = trArcName(data.arc_id, data.name);
       const curLbl = trStageLabel(data.stage_label);
       const nextLbl = trStageLabel(data.next_label);
+      const paceSuffix = data.auto_advance ? `(${Number(data.next_in_s || 0).toFixed(0)}s)` : `[${t("arcManualTag")}]`;
       const statusText = resolved
         ? `[${arcTitle}] ${t("arcStage")} ${data.stage_idx}/${data.total_stages} · ${curLbl} ✓`
-        : `[${arcTitle}] ${data.stage_idx}/${data.total_stages}: ${curLbl} → ${nextLbl} (${Number(data.next_in_s || 0).toFixed(0)}s)`;
+        : `[${arcTitle}] ${data.stage_idx}/${data.total_stages}: ${curLbl} → ${nextLbl} ${paceSuffix}`;
       const nextBtn = resolved
         ? ""
         : `<button class="chip chip-green" data-arc-next="${escHtml(data.arc_id)}">${escHtml(nextLbl)} ▶</button>`;
@@ -438,6 +556,10 @@ function refreshDynamicI18n() {
     renderDeskDetailModal(state.inspectedDeskDetail || buildLocalDeskDetail(state.inspectedDeskAccountId));
   }
   renderEventArcs(state.activeArcs);
+  populateDirectorScripts();
+  syncDirectorControlsUI();
+  updateWhalePositionChip();
+  renderWhaleProgramBar(state.whaleProgram);
   if (typeof renderScenarioSelector === "function") renderScenarioSelector();
   if (typeof renderHistoricalState === "function") renderHistoricalState(state.historicalState);
   if (typeof renderStudioModal === "function" && $("addTraderModal") && !$("addTraderModal").classList.contains("hidden")) {
@@ -715,6 +837,7 @@ function renderLeaderboard() {
       </tr>`;
     })
     .join("");
+  updateWhalePositionChip();
 }
 
 function syncFeedFilterOptions() {
@@ -1356,6 +1479,14 @@ function ingestEvent(type, data, isFastForward = false) {
       state.activeArcs = data.active_arcs;
       renderEventArcs(state.activeArcs);
     }
+    if (typeof data.ambient_interval_s === "number") {
+      state.ambientIntervalS = data.ambient_interval_s;
+      syncDirectorControlsUI();
+    }
+    if (data.whale_program) {
+      state.whaleProgram = data.whale_program;
+      renderWhaleProgramBar(state.whaleProgram);
+    }
     if (data.historical_state) {
       state.historicalState = data.historical_state;
       if (data.historical_state.active && state.mode === "live") {
@@ -1388,7 +1519,38 @@ function ingestEvent(type, data, isFastForward = false) {
         state.historicalState.paused = state.paused;
         renderHistoricalState(state.historicalState);
       }
+    } else if (data.cmd === "trigger_random_event" && data.name) {
+      let label = data.name;
+      if (data.kind === "arc") {
+        label = trArcName(data.key, data.name);
+      } else {
+        const hit = DIRECTOR_SCRIPTS.shocks.find((s) => s.id === data.key);
+        if (hit) label = getLang() === "zh" ? hit.zh : hit.en;
+      }
+      showStudioToast(`🎲 ${t("msgRandomFired")} ${label}`, "warn");
+    } else if (data.cmd === "human_whale_flatten") {
+      if (data.flattened) {
+        showStudioToast(`✓ ${t("msgFlattened")} ${Number(data.qty || 0).toFixed(1)} lots`, "warn");
+      } else {
+        showStudioToast(t("msgAlreadyFlat"), "warn");
+      }
+    } else if (data.cmd === "human_whale_cancel_all") {
+      showStudioToast(`✓ ${t("msgWhaleCancelled")}`, "warn");
     }
+    return;
+  }
+
+  if (type === "director_settings") {
+    if (typeof data.ambient_interval_s === "number") {
+      state.ambientIntervalS = data.ambient_interval_s;
+      syncDirectorControlsUI();
+    }
+    return;
+  }
+
+  if (type === "whale_program") {
+    state.whaleProgram = data || { active: false };
+    renderWhaleProgramBar(state.whaleProgram);
     return;
   }
 
@@ -2740,10 +2902,39 @@ function bindEvents() {
     };
   });
 
-  // Staged Black Swan Arcs (concurrent pool: Halt + Exploit + Depeg can all run simultaneously!)
+  // Wire Director Console: Rhythm Toggle, Ambient Freq, Script Library, Random Event & Staged Arcs
+  if ($("btnArcRhythm")) {
+    $("btnArcRhythm").onclick = () => {
+      state.arcAutoAdvance = !state.arcAutoAdvance;
+      syncDirectorControlsUI();
+    };
+  }
+  if ($("selAmbientFreq")) {
+    $("selAmbientFreq").onchange = (e) => {
+      const val = Number(e.target.value);
+      state.ambientIntervalS = Number.isFinite(val) ? val : 30;
+      sendGodCmd({ cmd: "set_ambient_interval", interval_s: state.ambientIntervalS });
+    };
+  }
+  if ($("btnFireScript")) {
+    $("btnFireScript").onclick = () => {
+      const raw = String($("selDirectorScript")?.value || "");
+      const [kind, key] = raw.split(":");
+      if (kind === "arc" && key) {
+        sendGodCmd({ cmd: "start_event_arc", arc_id: key, auto_advance: state.arcAutoAdvance });
+      } else if (kind === "shock" && key) {
+        sendGodCmd({ cmd: "inject_shock", preset_id: key });
+      }
+    };
+  }
+  if ($("btnRandomEvent")) {
+    $("btnRandomEvent").onclick = () => {
+      sendGodCmd({ cmd: "trigger_random_event", auto_advance: state.arcAutoAdvance });
+    };
+  }
   document.querySelectorAll("[data-arc]").forEach((btn) => {
     btn.onclick = () => {
-      sendGodCmd({ cmd: "start_event_arc", arc_id: btn.dataset.arc, auto_advance: true });
+      sendGodCmd({ cmd: "start_event_arc", arc_id: btn.dataset.arc, auto_advance: state.arcAutoAdvance });
     };
   });
 
@@ -2779,10 +2970,74 @@ function bindEvents() {
     if (e.key === "Enter") $("btnInjectShock").click();
   });
 
-  // Human Whale Anonymous Orders (calibrated to deep ~$7.5M/side institutional book)
-  $("btnWhaleDump").onclick = () => sendGodCmd({ cmd: "human_whale_order", side: "sell", qty: 200 });
-  $("btnWhaleNuke").onclick = () => sendGodCmd({ cmd: "human_whale_order", side: "sell", qty: 500 });
-  $("btnWhalePump").onclick = () => sendGodCmd({ cmd: "human_whale_order", side: "buy", qty: 200 });
+  // Human Whale Pro Desk: Flexible Qty, Market vs TWAP 8s, Bart Combos, Flatten & Cancel
+  if ($("whalePosChip")) {
+    $("whalePosChip").onclick = () => openDeskDetailModal(99);
+  }
+  if ($("whaleQtyPresets")) {
+    $("whaleQtyPresets").addEventListener("click", (e) => {
+      const btn = e.target.closest("[data-whale-qty]");
+      if (!btn) return;
+      const q = Number(btn.dataset.whaleQty) || 200;
+      if ($("whaleQtyInput")) $("whaleQtyInput").value = String(q);
+      $("whaleQtyPresets").querySelectorAll("[data-whale-qty]").forEach((b) => {
+        b.classList.toggle("active", b === btn);
+      });
+    });
+  }
+  if ($("whaleQtyInput")) {
+    $("whaleQtyInput").oninput = () => {
+      const cur = Number($("whaleQtyInput").value);
+      $("whaleQtyPresets")?.querySelectorAll("[data-whale-qty]").forEach((b) => {
+        b.classList.toggle("active", Number(b.dataset.whaleQty) === cur);
+      });
+    };
+  }
+  if ($("whaleExecMode")) {
+    $("whaleExecMode").addEventListener("click", (e) => {
+      const btn = e.target.closest("[data-whale-mode]");
+      if (!btn) return;
+      state.whaleExecMode = btn.dataset.whaleMode === "twap" ? "twap" : "market";
+      $("whaleExecMode").querySelectorAll("[data-whale-mode]").forEach((b) => {
+        b.classList.toggle("active", b.dataset.whaleMode === state.whaleExecMode);
+      });
+    });
+  }
+  const fireWhaleDirection = (side) => {
+    const qty = readWhaleOrderQty();
+    if (state.whaleExecMode === "twap") {
+      sendGodCmd({
+        cmd: "human_whale_program",
+        mode: side === "buy" ? "twap_buy" : "twap_sell",
+        qty,
+        slices: 8,
+        duration_s: 8.0,
+      });
+    } else {
+      sendGodCmd({ cmd: "human_whale_order", side, qty });
+    }
+  };
+  $("btnWhaleDump").onclick = () => fireWhaleDirection("sell");
+  $("btnWhalePump").onclick = () => fireWhaleDirection("buy");
+  if ($("btnWhaleFlatten")) {
+    $("btnWhaleFlatten").onclick = () => sendGodCmd({ cmd: "human_whale_flatten" });
+  }
+  if ($("btnWhaleCancel")) {
+    $("btnWhaleCancel").onclick = () => sendGodCmd({ cmd: "human_whale_cancel_all" });
+  }
+  if ($("btnStopWhaleProg")) {
+    $("btnStopWhaleProg").onclick = () => sendGodCmd({ cmd: "human_whale_cancel_all" });
+  }
+  if ($("btnComboPumpDump")) {
+    $("btnComboPumpDump").onclick = () => {
+      sendGodCmd({ cmd: "human_whale_program", mode: "combo_pump_dump", qty: readWhaleOrderQty() });
+    };
+  }
+  if ($("btnComboDumpPump")) {
+    $("btnComboDumpPump").onclick = () => {
+      sendGodCmd({ cmd: "human_whale_program", mode: "combo_dump_pump", qty: readWhaleOrderQty() });
+    };
+  }
 
   // Clock Controls
   $("btnClockPause").onclick = () => {
@@ -3379,6 +3634,8 @@ function startRenderLoop() {
 
 async function boot() {
   applyDomI18n();
+  populateDirectorScripts();
+  syncDirectorControlsUI();
   resetVisualState();
   bindEvents();
   startRenderLoop();

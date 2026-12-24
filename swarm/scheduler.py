@@ -297,6 +297,8 @@ class SwarmScheduler:
         self._noise_feed = AmbientNoiseFeed()
         self._noise_shock_id = 900_000
         self._ambient_headlines: set[str] = set()
+        self._ambient_wake_event = asyncio.Event()
+        self._ambient_task: Optional[asyncio.Task[None]] = None
         self._bg_tasks: list[asyncio.Task[None]] = []
         self._pending_tasks: set[asyncio.Task[None]] = set()
         self._running = False
@@ -501,7 +503,22 @@ class SwarmScheduler:
         self._running = True
         self._bg_tasks.append(asyncio.create_task(self._sentiment_sync_loop()))
         if enable_ambient_noise and self.ambient_noise_interval_s > 0:
-            self._bg_tasks.append(asyncio.create_task(self._ambient_noise_loop()))
+            self._ambient_task = asyncio.create_task(self._ambient_noise_loop())
+            self._bg_tasks.append(self._ambient_task)
+
+    def set_ambient_interval(self, interval_s: float) -> float:
+        """Hot-updates the organic ambient wire cadence (0 = muted, else 5..300s)."""
+        val = float(interval_s)
+        if not math.isfinite(val) or val <= 0.0:
+            val = 0.0
+        else:
+            val = max(5.0, min(300.0, val))
+        self.ambient_noise_interval_s = val
+        self._ambient_wake_event.set()
+        if val > 0.0 and self._running and (self._ambient_task is None or self._ambient_task.done()):
+            self._ambient_task = asyncio.create_task(self._ambient_noise_loop())
+            self._bg_tasks.append(self._ambient_task)
+        return val
 
     async def stop(self) -> None:
         self._running = False
@@ -1462,7 +1479,19 @@ class SwarmScheduler:
 
     async def _ambient_noise_loop(self) -> None:
         while self._running:
-            await asyncio.sleep(self.ambient_noise_interval_s)
+            self._ambient_wake_event.clear()
+            interval = float(self.ambient_noise_interval_s)
+            if interval <= 0.0:
+                await self._ambient_wake_event.wait()
+                continue
+            try:
+                await asyncio.wait_for(self._ambient_wake_event.wait(), timeout=interval)
+                # Interval changed dynamically — restart sleep with updated cadence
+                continue
+            except asyncio.TimeoutError:
+                pass
+            if not self._running or self.ambient_noise_interval_s <= 0.0:
+                continue
             if not self.client.is_connected or self.suppress_ambient_noise or self.is_paused:
                 continue
             self._noise_shock_id += 1
