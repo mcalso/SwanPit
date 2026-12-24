@@ -1722,7 +1722,9 @@ function ingestEvent(type, data, isFastForward = false) {
   }
 
   if (type === "guardrail") {
-    kline.addMarker(data.sim_ts_ns, "guardrail", data.trigger_price, `GUARD ${data.agent_id}`);
+    if (Number(data.exec_qty || 0) > 0) {
+      kline.addMarker(data.sim_ts_ns, "guardrail", data.trigger_price, `GUARD ${data.agent_id}`);
+    }
     const d = state.desks.get(data.account_id);
     if (d) d.guardrails += 1;
     const row = document.createElement("div");

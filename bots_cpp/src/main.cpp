@@ -119,22 +119,22 @@ int main(int argc, char** argv) {
 
   MMConfig mm1_cfg{};
   mm1_cfg.account_id = 10;
-  mm1_cfg.base_spread_bps_x100 = 480;         // 4.8 bps institutional primary MM (covers adverse selection + rebate)
-  mm1_cfg.inventory_skew_gamma_ppm = 250'000; // gamma = 0.25 active A-S inventory skew
-  mm1_cfg.level_step_bps_x100 = 200;          // 2.0 bps ladder step
+  mm1_cfg.base_spread_bps_x100 = 560;         // 5.6 bps institutional primary MM (covers adverse selection + rebate)
+  mm1_cfg.inventory_skew_gamma_ppm = 250'000; // gamma = 0.25 non-crossing A-S inventory skew
+  mm1_cfg.level_step_bps_x100 = 320;          // 3.2 bps ladder step -> sweeps print crisp visible wicks
   mm1_cfg.num_levels = 8;
-  mm1_cfg.base_level_qty = 24'000;            // 24 lots (~$240k) at touch, ~326 lots (~$3.26M) per side
+  mm1_cfg.base_level_qty = 18'000;            // 18 lots (~$180k) at touch, ~245 lots (~$2.45M) per side
   mm1_cfg.max_inventory_qty = 400'000;        // 400 lots (~$4M) soft inventory cap (scales symmetrically with price!)
   mm1_cfg.imr_ppm = 200'000;                  // 5x leverage (20% IMR)
   mm1_cfg.enable_emergency_rebalance = true;  // gentle healthy-book trim only if |pos| > 2x soft_cap
 
   MMConfig mm2_cfg{};
   mm2_cfg.account_id = 11;
-  mm2_cfg.base_spread_bps_x100 = 800;         // 8.0 bps secondary deeper passive liquidity cushion
+  mm2_cfg.base_spread_bps_x100 = 900;         // 9.0 bps secondary deeper passive liquidity cushion
   mm2_cfg.inventory_skew_gamma_ppm = 220'000; // gamma = 0.22
-  mm2_cfg.level_step_bps_x100 = 300;
+  mm2_cfg.level_step_bps_x100 = 420;
   mm2_cfg.num_levels = 6;
-  mm2_cfg.base_level_qty = 20'000;            // ~180 lots (~$1.80M) deeper passive cushion -> ~$5.0M/side total
+  mm2_cfg.base_level_qty = 16'000;            // ~144 lots (~$1.44M) deeper passive cushion -> ~$3.9M/side total
   mm2_cfg.max_inventory_qty = 350'000;        // 350 lots soft inventory cap (scales symmetrically with price!)
   mm2_cfg.imr_ppm = 200'000;                  // 5x leverage (20% IMR)
   mm2_cfg.toxicity_threshold_ppm = 650'000;

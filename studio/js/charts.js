@@ -692,8 +692,10 @@ export class KlineChart {
     ctx.clip();
 
     const bucketToX = new Map();
+    const bucketToCandle = new Map();
     for (let i = startIdx; i <= endIdx; i++) {
       bucketToX.set(candles[i].bucket, this._indexToX(i, plotW));
+      bucketToCandle.set(candles[i].bucket, candles[i]);
     }
 
     // 1. Subtle WIRE shock/resolution hairlines BEHIND candles (color-coded: crisis / audit / resumed!)
@@ -797,7 +799,7 @@ export class KlineChart {
       }
     }
 
-    // 4. Clustered LIQ / GUARD markers (clean deduplication, toggleable)
+    // 4. Clustered LIQ / GUARD markers (clean deduplication, guardrails pinned outside wicks)
     const pointClusters = new Map();
     for (const m of this.markers) {
       if (m.kind === "liquidation" && !this.overlays.liq) continue;
@@ -805,9 +807,22 @@ export class KlineChart {
       if (m.kind !== "liquidation" && m.kind !== "guardrail") continue;
       const x = bucketToX.get(m.bucket);
       if (x === undefined) continue;
-      const y = Math.min(padT + priceH - 6, Math.max(padT + 8, yOf(m.price)));
-      const yBin = Math.round(y / 11);
-      const key = `${m.kind}:${m.bucket}:${yBin}`;
+      let y = Math.min(padT + priceH - 6, Math.max(padT + 8, yOf(m.price)));
+      let key;
+      if (m.kind === "guardrail") {
+        // Place compact stop-loss pin cleanly OUTSIDE the candle wick so it never covers OHLC bodies
+        const c = bucketToCandle.get(m.bucket);
+        if (c) {
+          const midHL = (c.high + c.low) * 0.5;
+          const above = m.price >= midHL;
+          y = above ? yOf(c.high) - 6 : yOf(c.low) + 6;
+          y = Math.min(padT + priceH - 5, Math.max(padT + 6, y));
+        }
+        key = `guardrail:${m.bucket}`;
+      } else {
+        const yBin = Math.round(y / 11);
+        key = `${m.kind}:${m.bucket}:${yBin}`;
+      }
       const prev = pointClusters.get(key);
       if (prev) prev.count += 1;
       else pointClusters.set(key, { kind: m.kind, x, y, count: 1 });
@@ -823,19 +838,19 @@ export class KlineChart {
         ctx.closePath();
         ctx.fill();
       } else {
-        ctx.fillStyle = "#f59e0b";
+        ctx.fillStyle = "rgba(245, 158, 11, 0.82)";
         ctx.beginPath();
-        ctx.moveTo(cl.x, cl.y - 4.5);
-        ctx.lineTo(cl.x + 4, cl.y);
-        ctx.lineTo(cl.x, cl.y + 4.5);
-        ctx.lineTo(cl.x - 4, cl.y);
+        ctx.moveTo(cl.x, cl.y - 3);
+        ctx.lineTo(cl.x + 2.8, cl.y);
+        ctx.lineTo(cl.x, cl.y + 3);
+        ctx.lineTo(cl.x - 2.8, cl.y);
         ctx.closePath();
         ctx.fill();
       }
       if (cl.count > 1) {
-        ctx.fillStyle = cl.kind === "liquidation" ? "#fecdd3" : "#fde68a";
+        ctx.fillStyle = cl.kind === "liquidation" ? "#fecdd3" : "rgba(253, 230, 138, 0.88)";
         ctx.font = "bold 8px JetBrains Mono, monospace";
-        ctx.fillText(`×${cl.count}`, cl.x + 5, cl.y + 3);
+        ctx.fillText(`×${cl.count}`, cl.x + 4, cl.y + 3);
       }
     }
 

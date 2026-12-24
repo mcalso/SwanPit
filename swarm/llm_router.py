@@ -554,7 +554,7 @@ class DemoCognitiveEngine:
                     "price_offset_bps": 0,
                     "mm_params": {
                         "regime_mode": "NORMAL",
-                        "base_spread_bps": 4.8,
+                        "base_spread_bps": 5.6,
                         "spread_mult": 1.0,
                         "gamma": 0.25,
                         "depth_scale": 1.0,
@@ -784,10 +784,18 @@ class DemoCognitiveEngine:
 
         # 4. Contrarian-Fund: Waits out peak toxicity, steps in symmetrically on overshoot
         if aid == "Contrarian-Fund":
-            if (liqs >= 1 or (evap >= 45.0 and ofi <= -0.35)) and ofi > -0.88 and pos < 250.0:
+            bear_cascade = (liqs >= 1 and (ofi <= -0.20 or wire_bias <= -0.35)) or (
+                evap >= 45.0 and ofi <= -0.35
+            )
+            if bear_cascade and ofi > -0.88 and pos < 250.0:
+                evap_clause = (
+                    f"已导致深度蒸发 {evap:.1f}%，市场出现非理性错杀，"
+                    if evap >= 10.0
+                    else "引发盘面非理性错杀，"
+                )
                 return {
                     "thought": (
-                        f"强平瀑布与情绪踩踏已导致深度蒸发 {evap:.1f}%，市场出现非理性错杀，"
+                        f"下行强平与情绪踩踏{evap_clause}"
                         "开始分批挂低位限价买单承接带血筹码，并设置极端止损哨兵。"
                     ),
                     "social_post": "极端踩踏往往孕育流动性溢价，正在下方分批挂单接流动性。",
@@ -804,13 +812,25 @@ class DemoCognitiveEngine:
                         "exit_ratio": 0.75,
                     },
                 }
-            if evap >= 45.0 and ofi >= 0.45 and ofi < 0.88 and pos > -180.0:
+            bull_squeeze = (liqs >= 1 and (ofi >= 0.20 or wire_bias >= 0.35)) or (
+                evap >= 45.0 and ofi >= 0.45
+            )
+            if bull_squeeze and ofi < 0.88 and pos > -180.0:
+                squeeze_clause = (
+                    f"导致卖盘深度蒸发 {evap:.1f}%、"
+                    if evap >= 10.0
+                    else "触发空头连环止损、"
+                )
                 return {
                     "thought": (
-                        f"多头逼空导致卖盘深度蒸发 {evap:.1f}%、短线情绪过热，"
+                        f"多头逼空{squeeze_clause}短线情绪过热，"
                         "在上方分批挂限价卖单提供逆向流动性。"
                     ),
-                    "social_post": "短线拉升过快导致卖盘失衡，正在上方分批挂限价卖单承接。",
+                    "social_post": (
+                        "空头强平引发短线拉升过热，正在上方分批挂限价卖单提供流动性。"
+                        if liqs >= 1
+                        else "短线拉升过快导致卖盘失衡，正在上方分批挂限价卖单承接。"
+                    ),
                     "sentiment": -0.30,
                     "action": {
                         "type": "limit",
@@ -881,11 +901,24 @@ class DemoCognitiveEngine:
 
         # 5. Panic-KOL: Tier 2 megaphone — reacts symmetrically to real shocks/cascades, NOT calm noise
         if aid == "Panic-KOL":
-            if wire_bias <= -0.5 or liqs >= 1 or (ofi <= -0.82 and evap >= 45.0):
+            bear_panic = (
+                wire_bias <= -0.5
+                or (liqs >= 1 and ofi <= -0.25)
+                or (ofi <= -0.82 and evap >= 45.0)
+            )
+            if bear_panic:
+                metrics_bits: list[str] = []
+                if evap >= 10.0:
+                    metrics_bits.append(f"盘口深度蒸发 {evap:.0f}%")
+                if spread_bps >= 12.0:
+                    metrics_bits.append(f"点差飙到 {spread_bps:.0f}bps")
+                if liqs >= 1 and ofi <= -0.25:
+                    metrics_bits.append("盘面已触发多头强平踩踏")
+                metric_str = "、".join(metrics_bits) if metrics_bits else "突发重磅利空冲击盘面"
                 return {
-                    "thought": "电报确认突发利空或盘口深度剧烈蒸发，立刻市价避险并在广场发出紧急预警！",
+                    "thought": "电报确认突发利空或下行强平踩踏加速，立刻市价避险并在广场发出紧急预警！",
                     "social_post": (
-                        f"紧急预警！！突发暴雷风险，盘口深度蒸发 {evap:.0f}%、点差飙到 {spread_bps:.0f}bps，"
+                        f"紧急预警！！突发暴雷风险，{metric_str}，"
                         "高杠杆立刻减仓避险，强平连环雷要炸了！"
                     ),
                     "sentiment": -0.95,
@@ -901,10 +934,24 @@ class DemoCognitiveEngine:
                         "exit_ratio": 1.0,
                     },
                 }
-            if wire_bias >= 0.5 or (ofi >= 0.82 and evap >= 45.0):
+            bull_fomo = (
+                wire_bias >= 0.5
+                or (liqs >= 1 and ofi >= 0.25)
+                or (ofi >= 0.82 and evap >= 45.0)
+            )
+            if bull_fomo:
+                is_squeeze_liq = liqs >= 1 and ofi >= 0.25
                 return {
-                    "thought": "强势利好突破，广场喊单顺势做多。",
-                    "social_post": "突破信号确认！买盘疯狂扫货，空头马上被连环爆仓！",
+                    "thought": (
+                        "空头强平踩踏引爆逼空主升浪，广场立刻喊多顺势追涨！"
+                        if is_squeeze_liq
+                        else "强势利好突破，广场喊单顺势做多。"
+                    ),
+                    "social_post": (
+                        "空头已被连环爆仓！！轧空行情全面启动，买盘疯狂扫货根本拦不住！"
+                        if is_squeeze_liq
+                        else "突破信号确认！买盘疯狂扫货，空头马上被连环爆仓！"
+                    ),
                     "sentiment": 0.90,
                     "action": {
                         "type": "market",

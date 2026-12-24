@@ -1587,8 +1587,9 @@ void T25_MarketMakerUpgradeAndCancelOnlyGuardrail() {
   }
   CHECK(flat_bid > 0 && flat_ask > flat_bid);
 
-  // 2. Heavy short (-400 lots = -soft_cap): reservation price MUST skew UP > 4 bps,
-  //    ask size MUST shrink, and bid size MUST increase to passively attract offsetting sells!
+  // 2. Heavy short (-400 lots = -soft_cap): non-crossing endogenous skew shifts bid UP toward
+  //    ref_mid WITHOUT crossing ref_mid (eliminating conveyor-belt runaway), strongly retreats
+  //    ask UP (+>10 bps), shrinks ask size, and boosts bid size to passively attract offsetting sells!
   mm.set_position_qty(-400'000);
   snap.sim_ts_ns = 2'000'000'000ULL;
   auto short_orders = collect_quotes(snap);
@@ -1604,8 +1605,9 @@ void T25_MarketMakerUpgradeAndCancelOnlyGuardrail() {
       short_ask_qty = o.qty;
     }
   }
-  CHECK(short_bid >= flat_bid + 400); // Shifted up >= 4.0 bps (old bug capped at 0.85 bps!)
-  CHECK(short_ask > flat_ask + 1'000);
+  CHECK(short_bid >= flat_bid + 100);  // Shifted up >= 1.0 bps toward ref_mid
+  CHECK(short_bid < 1'000'000);        // Strictly non-crossing: NEVER above ref_mid!
+  CHECK(short_ask > flat_ask + 1'000); // Inventory-increasing ask retreats sharply (>10 bps)
   CHECK(short_ask_qty < flat_ask_qty);
   CHECK(short_bid_qty > flat_bid_qty);
   CHECK(mm.sla().passed());
@@ -1903,6 +1905,113 @@ void T27_HighPriceMarginQuotingAndVacuumSafeUnwind() {
   CHECK(passive_limits >= 4);
 }
 
+// ----------------------------------------------------------------------------
+// T28: Elastic Fair-Mid Wicks, Strictly Non-Crossing Skew & Hawkes Burst Sweeps
+// ----------------------------------------------------------------------------
+void T28_ElasticFairMidWicksAndZeroConveyorBelt() {
+  auto best_quotes = [](MarketMakerBot& bot, const BookL2Snapshot& s) {
+    PriceTick bid = 0, ask = 0;
+    bot.on_book_snapshot(
+        s,
+        [](const BatchCancelReq&) {},
+        [&](const NewOrderReq& o) {
+          if (o.order_type != OrderType::Limit) return;
+          if (o.side == Side::Buy && o.price > bid) bid = o.price;
+          if (o.side == Side::Sell && (ask == 0 || o.price < ask)) ask = o.price;
+        });
+    return std::pair<PriceTick, PriceTick>{bid, ask};
+  };
+
+  // 1. Opposite extreme inventories on MM-1 (+400 long) & MM-2 (-400 short) MUST NEVER cross
+  //    ref_mid or collide into a 0.00 bps ($0.01) locked spread!
+  MMConfig c1{};
+  c1.account_id = 10;
+  c1.base_spread_bps_x100 = 560;
+  c1.inventory_skew_gamma_ppm = 350'000;
+  c1.max_inventory_qty = 400'000;
+  MarketMakerBot mm1(c1);
+  mm1.set_position_qty(400'000); // heavy long
+
+  MMConfig c2{};
+  c2.account_id = 11;
+  c2.base_spread_bps_x100 = 900;
+  c2.inventory_skew_gamma_ppm = 300'000;
+  c2.max_inventory_qty = 400'000;
+  MarketMakerBot mm2(c2);
+  mm2.set_position_qty(-400'000); // heavy short
+
+  BookL2Snapshot s{};
+  s.sim_ts_ns = 1'000'000'000ULL;
+  s.last_trade_price = 1'000'000;
+  s.mark_price = 1'000'000;
+  s.mid_price = 1'000'000;
+  s.best_bid = 995'000;
+  s.best_ask = 1'005'000;
+
+  auto [b1, a1] = best_quotes(mm1, s);
+  auto [b2, a2] = best_quotes(mm2, s);
+  CHECK(b1 > 0 && a1 > 1'000'000); // Heavy long MM-1 NEVER crosses ask below ref_mid!
+  CHECK(b2 > 0 && b2 < 1'000'000); // Heavy short MM-2 NEVER crosses bid above ref_mid!
+  const PriceTick combined_bid = std::max(b1, b2);
+  const PriceTick combined_ask = std::min(a1, a2);
+  CHECK(combined_ask > combined_bid);
+  CHECK(combined_ask - combined_bid >= 150); // >= 1.5 bps healthy non-colliding spread!
+
+  // 2. Elastic fair-mid EMA: a +30 bps buyer sweep snaps back partway so ask lands STRICTLY BELOW
+  //    the sweep tip (creating authentic upper shadow wicks instead of marubozu teleporting!)
+  MMConfig ce{};
+  ce.account_id = 12;
+  ce.base_spread_bps_x100 = 560;
+  ce.quote_refresh_ns = 100'000'000ULL;
+  MarketMakerBot mme(ce);
+
+  auto [init_b, init_a] = best_quotes(mme, s);
+  CHECK(init_b < 1'000'000 && init_a > 1'000'000);
+
+  s.sim_ts_ns = 1'200'000'000ULL;
+  s.last_trade_price = 1'003'000; // +30 bps sweep
+  s.mark_price = 1'003'000;
+  s.best_bid = 995'000;
+  s.best_ask = 1'008'000;
+  auto [sw_b, sw_a] = best_quotes(mme, s);
+  const PriceTick sw_mid = (sw_b + sw_a) / 2;
+  CHECK(sw_mid > 1'000'300 && sw_mid < 1'001'500); // Elastic ~28% pull, < 50% of sweep!
+  CHECK(sw_a < 1'003'000);                         // Quotes snap back below sweep tip -> upper wick!
+
+  // 3. Genuine -100 bps shock adapts faster via ramped EMA alpha so quotes don't go dangerously stale
+  s.sim_ts_ns = 1'400'000'000ULL;
+  s.last_trade_price = 990'000;
+  s.mark_price = 990'000;
+  s.best_bid = 985'000;
+  s.best_ask = 998'000;
+  auto [sh_b, sh_a] = best_quotes(mme, s);
+  const PriceTick sh_mid = (sh_b + sh_a) / 2;
+  CHECK(sh_mid < 996'500);
+
+  // 4. Hawkes retail flow emits occasional fat-tail micro-sweep bursts in calm endogenous flow
+  HawkesConfig fc{};
+  fc.account_id = 30;
+  fc.rng_seed = 42;
+  fc.base_rate_hz = 12.0;
+  HawkesFlowBot hawkes(fc);
+  BookL2Snapshot hs{};
+  hs.last_trade_price = 1'000'000;
+  hs.mark_price = 1'000'000;
+  hs.mid_price = 1'000'000;
+  hs.best_bid = 999'700;
+  hs.best_ask = 1'000'300;
+  std::vector<QtyLot> qtys;
+  for (int i = 1; i <= 500; ++i) {
+    hs.sim_ts_ns = static_cast<uint64_t>(i) * 100'000'000ULL;
+    hawkes.step(hs.sim_ts_ns, hs, [&](const NewOrderReq& o) { qtys.push_back(o.qty); });
+  }
+  CHECK(qtys.size() >= 40);
+  std::sort(qtys.begin(), qtys.end());
+  const QtyLot median_q = qtys[qtys.size() / 2];
+  const QtyLot max_q = qtys.back();
+  CHECK(max_q >= median_q * 2); // Fat-tail burst sweep present for authentic candle wicks!
+}
+
 } // namespace
 
 int main() {
@@ -1934,6 +2043,7 @@ int main() {
   RUN_TEST(T25_MarketMakerUpgradeAndCancelOnlyGuardrail);
   RUN_TEST(T26_HawkesNotionalCapAndPoolRespawn);
   RUN_TEST(T27_HighPriceMarginQuotingAndVacuumSafeUnwind);
+  RUN_TEST(T28_ElasticFairMidWicksAndZeroConveyorBelt);
 
   std::cout << "=== Summary: " << (g_tests_run - g_tests_failed) << "/" << g_tests_run
             << " passed ===\n";

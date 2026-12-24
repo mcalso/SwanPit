@@ -101,6 +101,7 @@ public:
     last_quote_ts_ns_ = 0;
     last_rebalance_ts_ns_ = 0;
     last_price_ = 0;
+    fair_ema_ = 0.0;
     ewma_var_bps2_ = 4.0;
     trade_seen_since_snap_ = false;
     force_refresh_ = true;
@@ -165,22 +166,38 @@ public:
                         OnNewOrderFn&& on_new_order) {
     if (is_eliminated_) return;
 
-    // Anchor fair mid to executed trade truth (last_trade_price) in pure endogenous mode,
+    // Anchor fair mid elastically in pure endogenous mode (preventing zero-elasticity sweep teleporting
+    // so aggressive sweeps naturally snap back and paint realistic upper/lower K-line wicks!),
     // or blend with external historical Spot Index Price in Scheme B Historical Arena!
-    const PriceTick local_ref = snap.last_trade_price > 0
+    const PriceTick raw_local = snap.last_trade_price > 0
                                     ? snap.last_trade_price
                                     : (snap.mark_price > 0 ? snap.mark_price : snap.mid_price);
-    PriceTick ref_mid = local_ref;
+    PriceTick ref_mid = raw_local;
     if (ext_index_price_ > 0) {
-      if (local_ref > 0) {
+      if (raw_local > 0) {
         ref_mid = std::max<PriceTick>(
             1,
             static_cast<PriceTick>(std::llround(
                 ext_anchor_weight_ * static_cast<double>(ext_index_price_) +
-                (1.0 - ext_anchor_weight_) * static_cast<double>(local_ref))));
+                (1.0 - ext_anchor_weight_) * static_cast<double>(raw_local))));
       } else {
         ref_mid = ext_index_price_;
       }
+      fair_ema_ = static_cast<double>(ref_mid);
+    } else if (raw_local > 0) {
+      if (fair_ema_ <= 0.0 || (last_quote_ts_ns_ > 0 && snap.sim_ts_ns < last_quote_ts_ns_)) {
+        fair_ema_ = static_cast<double>(raw_local);
+      } else {
+        const double dev_bps =
+            std::abs(static_cast<double>(raw_local) - fair_ema_) / std::max(1.0, fair_ema_) * 10'000.0;
+        // Elastic blend: calm sweeps pull fair value 28% (leaving authentic wicks!), while genuine
+        // black-swan shocks (>= 40 bps) adapt faster (up to 55%) so MM doesn't quote stale prices.
+        const double alpha = (dev_bps >= 40.0)
+                                 ? std::clamp(0.28 + (dev_bps - 40.0) * 0.004, 0.28, 0.55)
+                                 : 0.28;
+        fair_ema_ = (1.0 - alpha) * fair_ema_ + alpha * static_cast<double>(raw_local);
+      }
+      ref_mid = std::max<PriceTick>(1, static_cast<PriceTick>(std::llround(fair_ema_)));
     }
     if (ref_mid <= 0) return;
 
@@ -387,9 +404,22 @@ public:
         2.5);
     const double abs_q = std::abs(q_norm);
     const double sigma_bps = std::clamp(vol_bps, 3.0, 40.0);
-    // True Avellaneda-Stoikov reservation skew: calm linear inventory drift + gamma * q * sigma^2
-    const double max_skew_bps = std::clamp(half_spread_bps * 2.5 + 8.0, 10.0, 45.0);
-    const double raw_skew_bps = gamma * q_norm * (28.0 + (sigma_bps * sigma_bps) * 0.08);
+
+    // Non-crossing Avellaneda-Stoikov skew (eliminates self-propelled endogenous conveyor-belt
+    // rockets/slides AND prevents MM-1/MM-2 cross-inventory 0.00bps spread collisions!):
+    // - In pure endogenous mode (no external anchor), reservation shift is strictly bounded within
+    //   half_spread_bps so best_bid_q < ref_mid < best_ask_q ALWAYS holds!
+    // - Inventory control is achieved cleanly via strong asymmetric retreat on the inventory-increasing
+    //   side (+0 -> +26 bps wider, size 1.0x -> 0.15x) + tight touch & +45% boosted size on the
+    //   inventory-reducing side so MM unwinds AT a positive spread + maker rebate instead of marking
+    //   down its own inventory every 100ms!
+    const double min_touch_bps = std::min(half_spread_bps * 0.45, 0.9);
+    const double max_non_cross_skew_bps = std::max(0.0, half_spread_bps - min_touch_bps);
+    const double max_skew_bps =
+        (ext_index_price_ > 0)
+            ? std::clamp(half_spread_bps * 1.5 + 4.0, 4.0, 24.0)
+            : max_non_cross_skew_bps;
+    const double raw_skew_bps = gamma * q_norm * (14.0 + (sigma_bps * sigma_bps) * 0.04);
     const double skew_bps = std::clamp(raw_skew_bps, -max_skew_bps, max_skew_bps);
     const PriceTick reservation_px = std::max<PriceTick>(
         1,
@@ -397,14 +427,14 @@ public:
                       static_cast<double>(ref_mid) * skew_bps / 10'000.0)));
 
     // Progressive asymmetric quoting starting above 35% of soft_cap:
-    // - Inventory-increasing side widens (+0 -> +20 bps) & shrinks size (1.0x -> 0.15x)
-    // - Inventory-reducing side stays tight & boosts size (1.0x -> 1.45x) to attract passive unwind fills
+    // - Inventory-increasing side widens strongly (+0 -> +26 bps) & shrinks size (1.0x -> 0.15x)
+    // - Inventory-reducing side tightens toward ref_mid & boosts size (1.0x -> 1.45x) for passive unwind
     const double excess_q = std::max(0.0, abs_q - 0.35);
     const double penalty_frac = std::clamp(excess_q / 1.15, 0.0, 1.0);
     const double long_penalty = (position_qty_ > 0) ? penalty_frac : 0.0;
     const double short_penalty = (position_qty_ < 0) ? penalty_frac : 0.0;
-    const double bid_extra_bps = long_penalty * 20.0;
-    const double ask_extra_bps = short_penalty * 20.0;
+    const double bid_extra_bps = long_penalty * 26.0;
+    const double ask_extra_bps = short_penalty * 26.0;
     const double bid_size_scale = (position_qty_ > 0)
                                       ? (1.0 - 0.85 * long_penalty)
                                       : (1.0 + 0.45 * short_penalty);
@@ -412,7 +442,8 @@ public:
                                       ? (1.0 - 0.85 * short_penalty)
                                       : (1.0 + 0.45 * long_penalty);
 
-    // Center quotes directly around reservation_px (PostOnly anti-crossing clamp below guards book safety)
+    // Center quotes directly around reservation_px while enforcing strict non-crossing around ref_mid
+    // in endogenous mode (guarantees best_bid_q <= ref_mid - 1 && best_ask_q >= ref_mid + 1)
     const PriceTick bid_half_ticks = std::max<PriceTick>(
         1,
         static_cast<PriceTick>(std::llround(
@@ -423,6 +454,17 @@ public:
             static_cast<double>(ref_mid) * (half_spread_bps + ask_extra_bps) / 10'000.0)));
     PriceTick best_bid_q = (reservation_px > bid_half_ticks) ? (reservation_px - bid_half_ticks) : 1;
     PriceTick best_ask_q = std::max<PriceTick>(best_bid_q + 1, reservation_px + ask_half_ticks);
+    if (ext_index_price_ == 0 && ref_mid > 2) {
+      const PriceTick min_side_ticks = std::max<PriceTick>(
+          1,
+          static_cast<PriceTick>(std::llround(static_cast<double>(ref_mid) * min_touch_bps / 10'000.0)));
+      if (best_bid_q >= ref_mid - min_side_ticks) {
+        best_bid_q = std::max<PriceTick>(1, ref_mid - min_side_ticks);
+      }
+      if (best_ask_q <= ref_mid + min_side_ticks) {
+        best_ask_q = ref_mid + min_side_ticks;
+      }
+    }
 
     // Book-aware PostOnly anti-crossing clamp: prevents permanent PostOnlyWouldCross deadlock
     // when another MM or resting 3rd-party GTC order sits across ref_mid!
@@ -612,6 +654,7 @@ private:
   bool force_refresh_ = true;
   bool trade_seen_since_snap_ = false;
   PriceTick last_price_ = 0;
+  double fair_ema_ = 0.0;
   PriceTick ext_index_price_ = 0;
   double ext_anchor_weight_ = 0.0;
   double ext_vol_bps_ = 0.0;

@@ -12,6 +12,8 @@ from swarm.client.wire import (
     AccountStateEvent,
     ClockCommand,
     ClockMode,
+    GuardrailReason,
+    GuardrailTriggeredEvent,
     MMRegimeMode,
     MsgType,
     PRICE_SCALE,
@@ -743,6 +745,113 @@ console.log('EQUITY_CHART_OK', ops.length);
             "whaleProgBar",
         ):
             self.assertIn(f'id="{elem_id}"', html)
+
+    def test_kol_contrarian_liquidation_polarity_and_cancel_only_guardrail_markers(self) -> None:
+        engine = DemoCognitiveEngine()
+        personas = get_default_personas("demo")
+        kol = get_persona_by_id("Panic-KOL", personas)
+        ctr = get_persona_by_id("Contrarian-Fund", personas)
+        assert kol is not None and ctr is not None
+
+        # 1. Short-squeeze liquidation (liqs=2, OFI=+0.55, evap=0.0%, spread=5bps):
+        #    Panic-KOL MUST go bullish FOMO buy (never bearish crash warning with "0% / 0bps"!)
+        #    Contrarian-Fund MUST fade upward squeeze with limit SELL (never buy phantom crash!)
+        squeeze_liq_prompt = (
+            "WAKEUP_TRIGGER: PRICE_MOVE_PCT\n"
+            "ACCOUNT: equity=$500,000.00 pos=+0.000\n"
+            "MARKET: mark=$18,400.00 bid=$18,395.00 ask=$18,405.00 spread=5.43bps "
+            "OBI=+0.42 OFI=+0.55 depth_evap=0.0% recent_liquidations=2\n"
+            "WIRE_FEED:\n(none)\nTRADING_FLOOR_CHAT:\n(quiet)\n"
+        )
+        d_kol_sq = validate_decision(engine.infer(kol, squeeze_liq_prompt), kol)
+        self.assertEqual(d_kol_sq.action.action_type, "market")
+        self.assertEqual(d_kol_sq.action.side, "buy")
+        self.assertGreater(d_kol_sq.sentiment, 0.5)
+        self.assertNotIn("深度蒸发 0%", d_kol_sq.social_post)
+        self.assertNotIn("0bps", d_kol_sq.social_post)
+
+        d_ctr_sq = validate_decision(engine.infer(ctr, squeeze_liq_prompt), ctr)
+        self.assertEqual(d_ctr_sq.action.action_type, "limit")
+        self.assertEqual(d_ctr_sq.action.side, "sell")
+        self.assertNotIn("深度蒸发 0.0%", d_ctr_sq.thought)
+
+        # 2. Downward crash liquidation with intact book (evap=0.0%, spread=5bps):
+        #    Panic-KOL sells & warns truthfully WITHOUT printing "深度蒸发 0%、点差飙到 0bps"!
+        crash_liq_prompt = (
+            "WAKEUP_TRIGGER: PRICE_MOVE_PCT\n"
+            "ACCOUNT: equity=$500,000.00 pos=+10.000\n"
+            "MARKET: mark=$9,400.00 bid=$9,397.50 ask=$9,402.50 spread=5.32bps "
+            "OBI=-0.45 OFI=-0.55 depth_evap=0.0% recent_liquidations=2\n"
+            "WIRE_FEED:\n(none)\nTRADING_FLOOR_CHAT:\n(quiet)\n"
+        )
+        d_kol_cr = validate_decision(engine.infer(kol, crash_liq_prompt), kol)
+        self.assertEqual(d_kol_cr.action.action_type, "market")
+        self.assertEqual(d_kol_cr.action.side, "sell")
+        self.assertLess(d_kol_cr.sentiment, -0.5)
+        self.assertNotIn("深度蒸发 0%", d_kol_cr.social_post)
+        self.assertNotIn("点差飙到 0bps", d_kol_cr.social_post)
+
+        # 3. Genuine vacuum crash (evap=48%, spread=32bps): metrics ARE reported accurately
+        vac_crash_prompt = (
+            "WAKEUP_TRIGGER: PRICE_MOVE_PCT\n"
+            "ACCOUNT: equity=$500,000.00 pos=+10.000\n"
+            "MARKET: mark=$9,100.00 bid=$9,085.00 ask=$9,115.00 spread=32.97bps "
+            "OBI=-0.70 OFI=-0.65 depth_evap=48.0% recent_liquidations=1\n"
+            "WIRE_FEED:\n(none)\nTRADING_FLOOR_CHAT:\n(quiet)\n"
+        )
+        d_kol_vac = validate_decision(engine.infer(kol, vac_crash_prompt), kol)
+        self.assertEqual(d_kol_vac.action.side, "sell")
+        self.assertIn("48%", d_kol_vac.social_post)
+        self.assertIn("33bps", d_kol_vac.social_post)
+
+        # 4. Stale liquidation window when OFI already calmed (+0.05) -> Contrarian & KOL HOLD!
+        calm_stale_prompt = (
+            "WAKEUP_TRIGGER: PERIODIC_HEARTBEAT\n"
+            "ACCOUNT: equity=$500,000.00 pos=+0.000\n"
+            "MARKET: mark=$10,000.00 bid=$9,997.00 ask=$10,003.00 spread=6.00bps "
+            "OBI=+0.02 OFI=+0.05 depth_evap=0.0% recent_liquidations=1\n"
+            "WIRE_FEED:\n(none)\nTRADING_FLOOR_CHAT:\n(quiet)\n"
+        )
+        self.assertEqual(validate_decision(engine.infer(kol, calm_stale_prompt), kol).action.action_type, "hold")
+        self.assertEqual(validate_decision(engine.infer(ctr, calm_stale_prompt), ctr).action.action_type, "hold")
+
+        # 5. GuardrailTriggeredEvent K-line declutter: exec_qty==0 (cancel-only SpreadWiden) MUST NOT
+        #    pollute K-line markers, while exec_qty>0 (real stop-loss exit) DOES record a K-line marker!
+        rt = SwarmRuntime(provider="demo", enable_ws=False)
+        fake = _FakeClient()
+        rt.client = fake  # type: ignore[assignment]
+        rt.scheduler.client = fake  # type: ignore[assignment]
+
+        async def _run_guards() -> None:
+            g_cancel_only = GuardrailTriggeredEvent(
+                seq_no=1,
+                sim_ts_ns=10_000_000_000,
+                account_id=10,
+                reason=GuardrailReason.SpreadWiden,
+                trigger_price=10_000 * PRICE_SCALE,
+                exec_qty=0,
+                canceled_orders=8,
+                trigger_latency_ns=5_000,
+            )
+            await rt._on_exchange_event(MsgType.GuardrailTriggeredEvent, g_cancel_only)
+            self.assertEqual(len([m for m in rt._kline_markers if m["kind"] == "guardrail"]), 0)
+            self.assertEqual(len([t for t in rt._recent_tape if t["kind"] == "guardrail"]), 1)
+
+            g_real_stop = GuardrailTriggeredEvent(
+                seq_no=2,
+                sim_ts_ns=11_000_000_000,
+                account_id=101,
+                reason=GuardrailReason.StopLoss,
+                trigger_price=9_950 * PRICE_SCALE,
+                exec_qty=25 * QTY_SCALE,
+                canceled_orders=2,
+                trigger_latency_ns=4_200,
+            )
+            await rt._on_exchange_event(MsgType.GuardrailTriggeredEvent, g_real_stop)
+            self.assertEqual(len([m for m in rt._kline_markers if m["kind"] == "guardrail"]), 1)
+            self.assertEqual(len([t for t in rt._recent_tape if t["kind"] == "guardrail"]), 2)
+
+        asyncio.run(_run_guards())
 
 
 if __name__ == "__main__":

@@ -584,7 +584,8 @@ class SwarmRuntime:
             assert isinstance(ev, GuardrailTriggeredEvent)
             agent_id = self.scheduler.acct_to_agent.get(ev.account_id, f"Acct-{ev.account_id}")
             trig_px = ev.trigger_price / PRICE_SCALE
-            self._record_kline_marker(ev.sim_ts_ns, "guardrail", trig_px, f"GUARD {agent_id}")
+            if ev.exec_qty > 0:
+                self._record_kline_marker(ev.sim_ts_ns, "guardrail", trig_px, f"GUARD {agent_id}")
             guard_payload = {
                 "sim_ts_ns": ev.sim_ts_ns,
                 "account_id": ev.account_id,

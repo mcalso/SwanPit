@@ -191,18 +191,25 @@ public:
       side = (rng_.uniform01() < eff_buy_prob) ? Side::Buy : Side::Sell;
     }
 
-    // Power-law / heavy-tailed order sizing scaled gently to preserve realistic dollar clip
+    // Power-law / heavy-tailed order sizing with occasional organic sweep bursts (~7% chance)
+    // so orders realistically poke 2-4 book levels and snap back against elastic MM fair value,
+    // painting authentic upper/lower K-line wicks instead of solid marubozu bars!
     const double u = rng_.uniform01();
-    const double size_factor = u * u * (1.0 + 0.8 * std::abs(sentiment_) + 1.1 * std::abs(total_wave));
+    double size_factor = u * u * (1.0 + 0.8 * std::abs(sentiment_) + 1.1 * std::abs(total_wave));
+    double burst_mult = 1.0;
+    if (!suppress_micro_wave_ && !force_reduce_only && wave_rng_.uniform01() < 0.075) {
+      burst_mult = 2.0 + wave_rng_.uniform01() * 1.8; // 2.0x -> 3.8x fat-tail sweep burst
+      size_factor = std::max(size_factor, 0.55);
+    }
     const double px_size_mult = std::clamp(10'000.0 / px_usd, 0.25, 25.0);
     const QtyLot span = std::max<QtyLot>(1, cfg_.max_order_qty - cfg_.min_order_qty);
     const double raw_qty =
         (static_cast<double>(cfg_.min_order_qty) + size_factor * static_cast<double>(span)) *
-        px_size_mult;
+        px_size_mult * burst_mult;
     QtyLot qty = std::clamp<QtyLot>(
         static_cast<QtyLot>(std::llround(raw_qty)),
         std::max<QtyLot>(1, static_cast<QtyLot>(std::llround(static_cast<double>(cfg_.min_order_qty) * px_size_mult))),
-        std::max<QtyLot>(kQtyScale, static_cast<QtyLot>(std::llround(static_cast<double>(cfg_.max_order_qty) * 2.0 * px_size_mult))));
+        std::max<QtyLot>(kQtyScale, static_cast<QtyLot>(std::llround(static_cast<double>(cfg_.max_order_qty) * 3.8 * px_size_mult))));
 
     if (force_reduce_only) {
       const QtyLot abs_pos = abs_i64(position_qty_);
