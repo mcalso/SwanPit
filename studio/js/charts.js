@@ -44,9 +44,9 @@ export class KlineChart {
     this.canvas = canvas;
     this.ctx = canvas.getContext("2d");
     this.tfSec = 1;
-    this.maxCandles = 1200;
-    this.maxRawTrades = 30000;
-    this.maxRawMarks = 12000;
+    this.maxCandles = 7200;     // 2h on 1S, 1h on 0.5S, 10h on 5S, 30h on 15S!
+    this.maxBaseBars = 28800;   // 4h of 0.5s base OHLCV bars (O(time), immune to 100k+ fill rates!)
+    this.maxRawMarks = 30000;
 
     // Interactive viewport state (exact continuous TradingView-style zoom & pan)
     this.barSpacing = 12;      // px per candle [3.0 .. 64]
@@ -275,7 +275,7 @@ export class KlineChart {
   reset() {
     this.baseTsNs = null;
     this.latestTsNs = 0;
-    this.rawTrades = [];
+    this.baseBars = [];
     this.rawMarks = [];
     this.rawMarkers = [];
     this.candles = [];
@@ -289,6 +289,124 @@ export class KlineChart {
     this._notifyViewChange();
   }
 
+  _relBucket05(simTsNs) {
+    const ts = Number(simTsNs) || 0;
+    if (this.baseTsNs === null) {
+      if (ts > 0) this.baseTsNs = ts;
+      else return 0;
+    }
+    const rel = Math.max(0, ts - this.baseTsNs);
+    return Math.floor(rel / 500_000_000);
+  }
+
+  _compactBaseBarsIfNeeded() {
+    if (this.baseBars.length <= this.maxBaseBars + 600) return;
+    // Compact oldest 1,200 x 0.5s bars (~10m) into 5s buckets in place so 00:00 curve NEVER disappears!
+    const compactCount = 1200;
+    const oldSlice = this.baseBars.slice(0, compactCount);
+    const compacted = [];
+    for (const bar of oldSlice) {
+      const b5 = Math.floor(bar.b05 / 10) * 10;
+      const last = compacted[compacted.length - 1];
+      if (last && last.b05 === b5) {
+        if (bar.high > last.high) last.high = bar.high;
+        if (bar.low < last.low) last.low = bar.low;
+        last.close = bar.close;
+        last.vol += bar.vol;
+        last.buyVol += bar.buyVol;
+        last.trades += bar.trades;
+      } else {
+        compacted.push({
+          b05: b5,
+          sim_ts_ns: this.baseTsNs !== null ? this.baseTsNs + b5 * 500_000_000 : bar.sim_ts_ns,
+          open: bar.open,
+          high: bar.high,
+          low: bar.low,
+          close: bar.close,
+          vol: bar.vol,
+          buyVol: bar.buyVol,
+          trades: bar.trades,
+        });
+      }
+    }
+    this.baseBars = compacted.concat(this.baseBars.slice(compactCount));
+  }
+
+  _upsertTradeToBaseBars(rec) {
+    const px = Number(rec.price);
+    const qty = Number(rec.qty) || 0;
+    if (!Number.isFinite(px) || px <= 0) return;
+    const b05 = this._relBucket05(rec.sim_ts_ns);
+    const buyQty = rec.side === "buy" ? qty : 0;
+    const last = this.baseBars[this.baseBars.length - 1];
+
+    if (last && last.b05 === b05) {
+      if (px > last.high) last.high = px;
+      if (px < last.low) last.low = px;
+      last.close = px;
+      last.vol += qty;
+      last.buyVol += buyQty;
+      last.trades += 1;
+      return;
+    }
+
+    if (!last || b05 > last.b05) {
+      const openPx = last ? last.close : px;
+      this.baseBars.push({
+        b05,
+        sim_ts_ns: this.baseTsNs !== null ? this.baseTsNs + b05 * 500_000_000 : rec.sim_ts_ns,
+        open: openPx,
+        high: Math.max(openPx, px),
+        low: Math.min(openPx, px),
+        close: px,
+        vol: qty,
+        buyVol: buyQty,
+        trades: 1,
+      });
+      this._compactBaseBarsIfNeeded();
+      return;
+    }
+
+    // Handle out-of-order fill cleanly in sorted baseBars
+    for (let i = this.baseBars.length - 1; i >= 0; i--) {
+      const cur = this.baseBars[i];
+      if (cur.b05 === b05) {
+        if (px > cur.high) cur.high = px;
+        if (px < cur.low) cur.low = px;
+        cur.close = px;
+        cur.vol += qty;
+        cur.buyVol += buyQty;
+        cur.trades += 1;
+        return;
+      }
+      if (cur.b05 < b05) {
+        this.baseBars.splice(i + 1, 0, {
+          b05,
+          sim_ts_ns: this.baseTsNs !== null ? this.baseTsNs + b05 * 500_000_000 : rec.sim_ts_ns,
+          open: px,
+          high: px,
+          low: px,
+          close: px,
+          vol: qty,
+          buyVol: buyQty,
+          trades: 1,
+        });
+        return;
+      }
+    }
+    this.baseBars.unshift({
+      b05,
+      sim_ts_ns: this.baseTsNs !== null ? this.baseTsNs + b05 * 500_000_000 : rec.sim_ts_ns,
+      open: px,
+      high: px,
+      low: px,
+      close: px,
+      vol: qty,
+      buyVol: buyQty,
+      trades: 1,
+    });
+  }
+
   hydrateFromBars(baseTsNs, latestTsNs, bars, markers) {
     this.reset();
     if (baseTsNs > 0) this.baseTsNs = baseTsNs;
@@ -297,23 +415,38 @@ export class KlineChart {
     for (const bar of bars || []) {
       if (!Array.isArray(bar) || bar.length < 7) continue;
       const [ts, o, h, l, c, vol, buyVol, mark] = bar;
+      const oN = Number(o), hN = Number(h), lN = Number(l), cN = Number(c);
+      if (!Number.isFinite(cN) || cN <= 0) continue;
       if (ts > this.latestTsNs) this.latestTsNs = ts;
       if (this.baseTsNs === null && ts > 0) this.baseTsNs = ts;
-      if (c > 0) lastBarClose = c;
-      if (mark > 0) this.rawMarks.push({ sim_ts_ns: ts, price: mark });
+      lastBarClose = cN;
+      if (mark > 0) this.rawMarks.push({ sim_ts_ns: ts, price: Number(mark) });
       const totalV = Math.max(0, Number(vol) || 0);
       const buyV = Math.max(0, Math.min(totalV, Number(buyVol) || 0));
-      const sellV = Math.max(0, totalV - buyV);
-      const seq = c >= o ? [o, l, h, c] : [o, h, l, c];
-      this.rawTrades.push({ sim_ts_ns: ts, price: seq[0], qty: buyV, side: "buy" });
-      if (seq[1] !== seq[0]) this.rawTrades.push({ sim_ts_ns: ts, price: seq[1], qty: 0, side: "buy" });
-      if (seq[2] !== seq[1]) this.rawTrades.push({ sim_ts_ns: ts, price: seq[2], qty: 0, side: "sell" });
-      this.rawTrades.push({ sim_ts_ns: ts, price: seq[3], qty: sellV, side: "sell" });
+      const b05 = this._relBucket05(ts);
+      const prev = this.baseBars[this.baseBars.length - 1];
+      if (prev && prev.b05 === b05) {
+        if (hN > prev.high) prev.high = hN;
+        if (lN < prev.low) prev.low = lN;
+        prev.close = cN;
+        prev.vol += totalV;
+        prev.buyVol += buyV;
+        prev.trades += 1;
+      } else {
+        this.baseBars.push({
+          b05,
+          sim_ts_ns: ts,
+          open: oN > 0 ? oN : cN,
+          high: Math.max(oN > 0 ? oN : cN, hN > 0 ? hN : cN, cN),
+          low: Math.min(oN > 0 ? oN : cN, lN > 0 ? lN : cN, cN),
+          close: cN,
+          vol: totalV,
+          buyVol: buyV,
+          trades: 1,
+        });
+      }
     }
     if (lastBarClose > 0) this.lastPrice = lastBarClose;
-    if (this.rawTrades.length > this.maxRawTrades) {
-      this.rawTrades = this.rawTrades.slice(-this.maxRawTrades);
-    }
     if (this.rawMarks.length > this.maxRawMarks) {
       this.rawMarks = this.rawMarks.slice(-this.maxRawMarks);
     }
@@ -426,6 +559,43 @@ export class KlineChart {
     this._trimCandlesAndMarks(freezeView);
   }
 
+  _applyBaseBarToCandles(bar) {
+    if (!bar || bar.close <= 0) return;
+    this.lastPrice = bar.close;
+    const b = this._relBucket(bar.sim_ts_ns);
+    this._ensureUniformBucketsUpTo(b, bar.open);
+    let target = this.candles[this.candles.length - 1];
+    if (!target) return;
+    if (target.bucket !== b) {
+      target = null;
+      for (let i = this.candles.length - 1; i >= 0; i--) {
+        if (this.candles[i].bucket === b) {
+          target = this.candles[i];
+          break;
+        }
+        if (this.candles[i].bucket < b) break;
+      }
+      if (!target) return;
+    }
+    if (target.trades === 0) {
+      if (this.candles.length === 1) {
+        target.open = bar.open;
+        target.high = bar.high;
+        target.low = bar.low;
+      } else {
+        target.high = Math.max(target.open, bar.high);
+        target.low = Math.min(target.open, bar.low);
+      }
+    } else {
+      if (bar.high > target.high) target.high = bar.high;
+      if (bar.low < target.low) target.low = bar.low;
+    }
+    target.close = bar.close;
+    target.vol += bar.vol;
+    target.buyVol += bar.buyVol;
+    target.trades += Math.max(1, bar.trades || 1);
+  }
+
   _rebuildFromRaw() {
     this.candles = [];
     this.markByBucket.clear();
@@ -436,8 +606,8 @@ export class KlineChart {
       this.markByBucket.set(b, m.price);
     }
 
-    for (const t of this.rawTrades) {
-      this._applyTradeToCandles(t);
+    for (const bar of this.baseBars) {
+      this._applyBaseBarToCandles(bar);
     }
 
     if (this.latestTsNs > 0 && this.baseTsNs !== null) {
@@ -517,11 +687,7 @@ export class KlineChart {
       qty: Number(trade.qty) || 0,
       side: trade.side,
     };
-    this.rawTrades.push(rec);
-    // Batch slice (amortized O(1)) instead of O(N) shift() per trade
-    if (this.rawTrades.length > this.maxRawTrades + 2000) {
-      this.rawTrades = this.rawTrades.slice(-this.maxRawTrades);
-    }
+    this._upsertTradeToBaseBars(rec);
     this._applyTradeToCandles(rec);
     this._dirty = true;
   }
@@ -561,9 +727,9 @@ export class KlineChart {
     const ts = simTsNs || 0;
     const px = price > 0 ? price : this.lastPrice;
     this.rawMarkers.push({ sim_ts_ns: ts, kind, price: px, label });
-    if (this.rawMarkers.length > 140) this.rawMarkers = this.rawMarkers.slice(-100);
+    if (this.rawMarkers.length > 650) this.rawMarkers = this.rawMarkers.slice(-600);
     this.markers.push({ bucket: this._relBucket(ts), kind, price: px, label });
-    if (this.markers.length > 140) this.markers = this.markers.slice(-100);
+    if (this.markers.length > 650) this.markers = this.markers.slice(-600);
     this._dirty = true;
   }
 

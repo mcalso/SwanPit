@@ -854,6 +854,27 @@ console.log('EQUITY_CHART_OK', ops.length);
 
         asyncio.run(_run_guards())
 
+    def test_runtime_two_tier_kline_history_retains_zero_minute_over_45m(self) -> None:
+        rt = SwarmRuntime(provider="demo", enable_ws=False)
+        t0 = 1_000_000_000
+        # Record 45 simulated minutes (5,400 x 0.5s bars) -> exceeds 30m 0.5s tail so archive rolls over!
+        for idx in range(5400):
+            ts = t0 + idx * 500_000_000
+            px = 10_000.0 + (idx % 100) * 0.5
+            rt._record_kline_trade(ts, px, 2.0, "buy" if idx % 2 == 0 else "sell")
+
+        self.assertGreater(len(rt._kline_archive_5s), 150)
+        self.assertLessEqual(len(rt._kline_bars), 3720)
+        resp = asyncio.run(rt.handle_god_command({"cmd": "get_state"}))
+        assert resp is not None
+        bars = resp["data"]["kline_bars"]
+        # 00:00 bar is STILL preserved AND timestamps are strictly increasing with zero overlap!
+        self.assertEqual(bars[0][0], t0)
+        self.assertEqual(bars[-1][0], t0 + 5399 * 500_000_000)
+        for i in range(1, len(bars)):
+            self.assertGreater(bars[i][0], bars[i - 1][0])
+        self.assertLess(len(bars), 4200)
+
 
 if __name__ == "__main__":
     unittest.main()

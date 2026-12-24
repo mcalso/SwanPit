@@ -290,9 +290,10 @@ class SwarmRuntime:
         self._last_random_event_id: str = ""
         self._whale_prog_task: Optional[asyncio.Task[None]] = None
         self._whale_prog_state: dict[str, Any] = {"active": False}
-        # Compact 0.5s base OHLCV ring buffer so REPLAY <-> LIVE switches and browser refreshes
-        # restore the full live K-line, markers, tape, and L2 book without gaps!
+        # 2-tier compact OHLCV history (recent 30m at 0.5s + older up to 6h rolled into 5s archive)
+        # so long multi-hour sessions & REPLAY <-> LIVE / browser refreshes NEVER drop 00:00 history!
         self._sim_base_ns: Optional[int] = None
+        self._kline_archive_5s: list[list[Any]] = []
         self._kline_bars: list[list[Any]] = []
         self._kline_markers: list[dict[str, Any]] = []
         self._recent_tape: list[dict[str, Any]] = []
@@ -428,15 +429,52 @@ class SwarmRuntime:
             self._kline_bars.append(
                 [bucket_ts_ns, open_px, hi_px, lo_px, price, round(qty, 4), round(buy_qty, 4), self._last_mark_usd]
             )
-            if len(self._kline_bars) > 2400:
-                self._kline_bars = self._kline_bars[-2400:]
+            if len(self._kline_bars) > 3720:
+                # Roll oldest bars (aligned on 5s boundary) into 5s archive instead of discarding 00:00 history!
+                evict_idx = len(self._kline_bars) - 3600
+                cutoff_b5 = (
+                    ((self._kline_bars[evict_idx][0] - base) // 5_000_000_000) * 5_000_000_000
+                    + base
+                )
+                roll_n = 0
+                while roll_n < len(self._kline_bars) and self._kline_bars[roll_n][0] < cutoff_b5:
+                    roll_n += 1
+                if roll_n > 0:
+                    for old_bar in self._kline_bars[:roll_n]:
+                        b5_ts = base + ((old_bar[0] - base) // 5_000_000_000) * 5_000_000_000
+                        if self._kline_archive_5s and self._kline_archive_5s[-1][0] == b5_ts:
+                            ab = self._kline_archive_5s[-1]
+                            if old_bar[2] > ab[2]:
+                                ab[2] = old_bar[2]
+                            if old_bar[3] < ab[3]:
+                                ab[3] = old_bar[3]
+                            ab[4] = old_bar[4]
+                            ab[5] = round(float(ab[5]) + float(old_bar[5]), 4)
+                            ab[6] = round(float(ab[6]) + float(old_bar[6]), 4)
+                            ab[7] = old_bar[7]
+                        else:
+                            self._kline_archive_5s.append(
+                                [
+                                    b5_ts,
+                                    old_bar[1],
+                                    old_bar[2],
+                                    old_bar[3],
+                                    old_bar[4],
+                                    old_bar[5],
+                                    old_bar[6],
+                                    old_bar[7],
+                                ]
+                            )
+                    del self._kline_bars[:roll_n]
+                    if len(self._kline_archive_5s) > 4320:
+                        self._kline_archive_5s = self._kline_archive_5s[-4320:]
 
     def _record_kline_marker(self, sim_ts_ns: int, kind: str, price: float, label: str) -> None:
         self._kline_markers.append(
             {"sim_ts_ns": sim_ts_ns, "kind": kind, "price": price, "label": label}
         )
-        if len(self._kline_markers) > 300:
-            self._kline_markers = self._kline_markers[-300:]
+        if len(self._kline_markers) > 600:
+            self._kline_markers = self._kline_markers[-600:]
 
     def _record_tape_entry(self, entry: dict[str, Any]) -> None:
         self._recent_tape.append(entry)
@@ -1219,7 +1257,7 @@ class SwarmRuntime:
                     "historical_state": self.historical.public_state(),
                     "sim_base_ns": self._sim_base_ns or 0,
                     "latest_sim_ts_ns": self.scheduler._sim_ts_ns,
-                    "kline_bars": self._kline_bars,
+                    "kline_bars": self._kline_archive_5s + self._kline_bars,
                     "kline_markers": self._kline_markers,
                     "recent_tape": self._recent_tape,
                     "latest_book": self._latest_book_payload,
@@ -1262,6 +1300,7 @@ class SwarmRuntime:
         # 2. Clear runtime caches & active live event arcs / whale programs
         await self._stop_whale_program(broadcast=True)
         self._active_arcs.clear()
+        self._kline_archive_5s.clear()
         self._kline_bars.clear()
         self._kline_markers.clear()
         self._recent_tape.clear()

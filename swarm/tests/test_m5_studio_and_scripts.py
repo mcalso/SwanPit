@@ -110,13 +110,54 @@ hm.render(true);
 const negHm = hc.drawnTexts.filter((d) => d.txt.includes("$-"));
 if (negHm.length > 0) throw new Error("Negative LUNA heatmap labels: " + JSON.stringify(negHm));
 
-// 4. markByBucket eviction bounds memory on long runs
+// 4. markByBucket eviction bounds memory on long runs (beyond maxCandles)
 const kLong = new KlineChart(makeMockCanvas());
-for (let i = 0; i < 1600; i++) {{
+kLong.maxCandles = 400;
+for (let i = 0; i < 900; i++) {{
   kLong.onMarkPrice((i + 1) * 1_000_000_000, 10000 + (i % 5));
 }}
 if (kLong.markByBucket.size > kLong.maxCandles + 200) {{
   throw new Error("markByBucket leaked unbounded entries: " + kLong.markByBucket.size);
+}}
+
+// 5. High-frequency 40-minute session (60,000 live fills!) MUST retain 00:00 history across 1S <-> 15S switches
+const kHiFreq = new KlineChart(makeMockCanvas());
+const t0 = 1_000_000_000;
+for (let sec = 0; sec < 2400; sec++) {{
+  for (let j = 0; j < 25; j++) {{
+    kHiFreq.onTrade({{
+      sim_ts_ns: t0 + sec * 1_000_000_000 + j * 40_000_000,
+      price: 10000 + Math.sin(sec / 60) * 120 + (j % 3) - 1,
+      qty: 1.5,
+      side: j % 2 === 0 ? "buy" : "sell",
+    }});
+  }}
+}}
+if (kHiFreq.baseBars.length > 5000) {{
+  throw new Error("baseBars should stay O(time) ~4800, got " + kHiFreq.baseBars.length);
+}}
+kHiFreq.setTimeframe(15);
+if (kHiFreq.candles[0].bucket !== 0 || kHiFreq.candles.length < 155) {{
+  throw new Error("15S lost 00:00 history after 60k fills! firstBucket=" + kHiFreq.candles[0]?.bucket + " len=" + kHiFreq.candles.length);
+}}
+kHiFreq.setTimeframe(1);
+if (kHiFreq.candles[0].bucket !== 0 || kHiFreq.candles.length < 2390) {{
+  throw new Error("1S lost 00:00 history after 60k fills! firstBucket=" + kHiFreq.candles[0]?.bucket + " len=" + kHiFreq.candles.length);
+}}
+
+// 6. hydrateFromBars restores 2-tier (5s archive + 0.5s live) 50-minute curve cleanly from 00:00
+const kHyd = new KlineChart(makeMockCanvas());
+const twoTier = [];
+for (let s = 0; s < 1200; s += 5) {{
+  twoTier.push([t0 + s * 1e9, 10000, 10010, 9990, 10005, 50, 25, 10005]);
+}}
+for (let s = 1200; s < 3000; s += 0.5) {{
+  twoTier.push([t0 + Math.round(s * 1e9), 10005, 10015, 9995, 10010, 5, 3, 10010]);
+}}
+kHyd.setTimeframe(15);
+kHyd.hydrateFromBars(t0, t0 + 2999.5e9, twoTier, []);
+if (kHyd.candles[0].bucket !== 0 || kHyd.candles.length < 199) {{
+  throw new Error("hydrateFromBars dropped 2-tier 00:00 history! first=" + kHyd.candles[0]?.bucket + " len=" + kHyd.candles.length);
 }}
 console.log("CHARTS_M5_OK");
 """
