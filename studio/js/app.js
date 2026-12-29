@@ -135,6 +135,10 @@ const state = {
   peakEvapPct: 0,
   crowdSentiment: 0,
   lbView: "ai", // ai | pools
+  _lbHover: false,
+  _lbPointerDown: false,
+  _lbRenderTimerId: null,
+  _lbRenderedView: null,
   desks: new Map(),
   systemPools: new Map(),
   squarePosts: [],
@@ -774,7 +778,16 @@ function recordLocalEquitySample(desk, simTsNs) {
   }
 }
 
-function renderLeaderboard() {
+function scheduleLeaderboardRender() {
+  updateWhalePositionChip();
+  if (state._lbRenderTimerId !== null) return;
+  state._lbRenderTimerId = setTimeout(() => {
+    state._lbRenderTimerId = null;
+    renderLeaderboard();
+  }, 120);
+}
+
+function renderLeaderboard(opts = {}) {
   const isPoolsView = state.lbView === "pools";
   const poolAlert = Array.from(state.systemPools.values()).some((p) => p.eliminated);
   document.querySelectorAll("#lbViewTabs [data-lb-view]").forEach((btn) => {
@@ -786,57 +799,160 @@ function renderLeaderboard() {
     }
   });
 
-  const rows = isPoolsView
-    ? Array.from(state.systemPools.values())
-    : Array.from(state.desks.values()).sort((a, b) => {
-        if (a.eliminated !== b.eliminated) return a.eliminated ? 1 : -1;
-        return b.pnl_pct - a.pnl_pct;
-      });
+  const tbody = $("leaderboardBody");
+  if (!tbody) {
+    updateWhalePositionChip();
+    return;
+  }
 
-  const rowTip = escHtml(t("lbRowTip"));
-  $("leaderboardBody").innerHTML = rows
-    .map((r) => {
-      const pnlCls = r.pnl_pct >= 0 ? "up" : "down";
-      const respawnHtml =
-        isPoolsView && Number(r.respawn_count || 0) > 0
-          ? `<span class="respawn-tag" title="Respawned ${Number(r.respawn_count)}x">↺${Number(r.respawn_count)}</span>`
-          : "";
-      const stHtml = r.eliminated
-        ? `<span class="st-dead">${t("stDead")}</span>`
-        : `<span class="st-alive">${t("stAlive")}</span>${respawnHtml}`;
-      const eqStr = fmtCompactUsd(r.equity_usd);
-      const volStr = fmtCompactUsd(r.volume_usd || 0);
-      if (isPoolsView) {
-        const displayName = getPoolDisplayName(r);
-        const tag = getPoolKindTag(r.pool_kind);
-        return `<tr class="${r.eliminated ? "eliminated" : ""}" data-inspect-acct="${Number(r.account_id)}" title="${rowTip}">
-          <td class="lb-desk-cell">${escHtml(displayName)}</td>
-          <td><span class="tier-tag ${tag.cls}">${escHtml(tag.label)}</span></td>
-          <td class="${r.position_qty >= 0 ? "up" : "down"}">${r.position_qty >= 0 ? "+" : ""}${r.position_qty.toFixed(1)}</td>
-          <td class="muted">${volStr}</td>
-          <td>${eqStr}</td>
-          <td class="${pnlCls}">${r.pnl_pct >= 0 ? "+" : ""}${r.pnl_pct.toFixed(1)}%</td>
-          <td>${stHtml}</td>
-        </tr>`;
+  // Clear only when switching between AI Squad and System Pools views (never destroy live <tr> on ticks!)
+  if (state._lbRenderedView !== state.lbView) {
+    tbody.textContent = "";
+    state._lbRenderedView = state.lbView;
+  }
+
+  const existingByAcct = new Map();
+  const existingOrder = [];
+  for (const child of Array.from(tbody.children)) {
+    const acct = Number(child.dataset?.inspectAcct);
+    if (Number.isFinite(acct)) {
+      existingByAcct.set(acct, child);
+      existingOrder.push(acct);
+    }
+  }
+
+  const sourceMap = isPoolsView ? state.systemPools : state.desks;
+  const freezeOrder =
+    !opts.forceReorder && (state._lbHover || state._lbPointerDown) && existingOrder.length > 0;
+
+  let rows;
+  if (freezeOrder) {
+    const seen = new Set();
+    rows = [];
+    for (const acct of existingOrder) {
+      const item = sourceMap.get(acct);
+      if (item) {
+        rows.push(item);
+        seen.add(acct);
       }
-      const customMark = r.is_custom ? `<span class="custom-dot" title="Custom AI">★</span>` : "";
+    }
+    for (const item of sourceMap.values()) {
+      if (!seen.has(item.account_id)) rows.push(item);
+    }
+  } else if (isPoolsView) {
+    rows = Array.from(sourceMap.values());
+  } else {
+    rows = Array.from(sourceMap.values()).sort((a, b) => {
+      if (a.eliminated !== b.eliminated) return a.eliminated ? 1 : -1;
+      const diff = (b.pnl_pct || 0) - (a.pnl_pct || 0);
+      if (Math.abs(diff) > 1e-6) return diff;
+      return (a.account_id || 0) - (b.account_id || 0);
+    });
+  }
+
+  const activeAccts = new Set(rows.map((r) => Number(r.account_id)));
+  for (const [acct, tr] of existingByAcct.entries()) {
+    if (!activeAccts.has(acct)) {
+      tr.remove();
+      existingByAcct.delete(acct);
+    }
+  }
+
+  const rowTip = t("lbRowTip");
+  const lang = getLang();
+
+  rows.forEach((r, idx) => {
+    const acct = Number(r.account_id);
+    let tr = existingByAcct.get(acct);
+    if (!tr) {
+      tr = document.createElement("tr");
+      tr.dataset.inspectAcct = String(acct);
+      for (let i = 0; i < 7; i++) {
+        const td = document.createElement("td");
+        if (i === 0) td.className = "lb-desk-cell";
+        if (i === 3) td.className = "muted";
+        tr.appendChild(td);
+      }
+      existingByAcct.set(acct, tr);
+    }
+
+    const rowCls = r.eliminated ? "eliminated" : "";
+    if (tr.className !== rowCls) tr.className = rowCls;
+    if (tr.title !== rowTip) tr.title = rowTip;
+
+    const cells = tr.children;
+    const pnlPct = Number(r.pnl_pct || 0);
+    const posQty = Number(r.position_qty || 0);
+    const pnlCls = pnlPct >= 0 ? "up" : "down";
+    const posCls = posQty >= 0 ? "up" : "down";
+    const eqStr = fmtCompactUsd(r.equity_usd);
+    const volStr = fmtCompactUsd(r.volume_usd || 0);
+
+    // Cell 0 & 1: Name + tier/role tag (only touch innerHTML if identity/model/lang changed)
+    if (isPoolsView) {
+      const displayName = getPoolDisplayName(r);
+      const tag = getPoolKindTag(r.pool_kind);
+      const sig0 = `pool:${lang}:${displayName}`;
+      if (cells[0].dataset.sig !== sig0) {
+        cells[0].dataset.sig = sig0;
+        cells[0].textContent = displayName;
+      }
+      const sig1 = `ptag:${tag.cls}:${tag.label}`;
+      if (cells[1].dataset.sig !== sig1) {
+        cells[1].dataset.sig = sig1;
+        cells[1].innerHTML = `<span class="tier-tag ${tag.cls}">${escHtml(tag.label)}</span>`;
+      }
+    } else {
       const effModel = r.last_runtime_model || (r.model_provider ? `${r.model_provider}/${r.model_name || ""}` : "demo");
       const provTag = formatProviderTag(r.model_provider, effModel);
-      const showProvPill = r.is_custom || provTag.short !== "DEMO";
-      const provHtml = showProvPill
-        ? `<span class="prov-pill ${provTag.cls}" title="${escHtml(provTag.tip)}">${escHtml(provTag.short)}</span>`
-        : "";
-      return `<tr class="${r.eliminated ? "eliminated" : ""}" data-inspect-acct="${Number(r.account_id)}" title="${rowTip}">
-        <td class="lb-desk-cell">${customMark}${escHtml(r.agent_id)}${provHtml}</td>
-        <td><span class="tier-tag">T${Number(r.tier) || 0}</span></td>
-        <td class="${r.position_qty >= 0 ? "up" : "down"}">${r.position_qty >= 0 ? "+" : ""}${r.position_qty.toFixed(1)}</td>
-        <td class="muted">${volStr}</td>
-        <td>${eqStr}</td>
-        <td class="${pnlCls}">${r.pnl_pct >= 0 ? "+" : ""}${r.pnl_pct.toFixed(1)}%</td>
-        <td>${stHtml}</td>
-      </tr>`;
-    })
-    .join("");
+      const showProvPill = Boolean(r.is_custom) || provTag.short !== "DEMO";
+      const sig0 = `ai:${r.is_custom ? 1 : 0}:${r.agent_id}:${showProvPill ? provTag.cls + ":" + provTag.short + ":" + provTag.tip : ""}`;
+      if (cells[0].dataset.sig !== sig0) {
+        cells[0].dataset.sig = sig0;
+        const customMark = r.is_custom ? `<span class="custom-dot" title="Custom AI">★</span>` : "";
+        const provHtml = showProvPill
+          ? `<span class="prov-pill ${provTag.cls}" title="${escHtml(provTag.tip)}">${escHtml(provTag.short)}</span>`
+          : "";
+        cells[0].innerHTML = `${customMark}${escHtml(r.agent_id)}${provHtml}`;
+      }
+      const tierNum = Number(r.tier) || 0;
+      const sig1 = `t:${tierNum}`;
+      if (cells[1].dataset.sig !== sig1) {
+        cells[1].dataset.sig = sig1;
+        cells[1].innerHTML = `<span class="tier-tag">T${tierNum}</span>`;
+      }
+    }
+
+    // Cells 2..5: Fast textContent-only live number patches (zero DOM node destruction!)
+    const posStr = `${posQty >= 0 ? "+" : ""}${posQty.toFixed(1)}`;
+    if (cells[2].className !== posCls) cells[2].className = posCls;
+    if (cells[2].textContent !== posStr) cells[2].textContent = posStr;
+    if (cells[3].textContent !== volStr) cells[3].textContent = volStr;
+    if (cells[4].textContent !== eqStr) cells[4].textContent = eqStr;
+    const pnlStr = `${pnlPct >= 0 ? "+" : ""}${pnlPct.toFixed(1)}%`;
+    if (cells[5].className !== pnlCls) cells[5].className = pnlCls;
+    if (cells[5].textContent !== pnlStr) cells[5].textContent = pnlStr;
+
+    // Cell 6: Status + optional respawn badge
+    const respawnCnt = isPoolsView ? Number(r.respawn_count || 0) : 0;
+    const sig6 = `${lang}:${r.eliminated ? 1 : 0}:${respawnCnt}`;
+    if (cells[6].dataset.sig !== sig6) {
+      cells[6].dataset.sig = sig6;
+      const respawnHtml =
+        respawnCnt > 0
+          ? `<span class="respawn-tag" title="Respawned ${respawnCnt}x">↺${respawnCnt}</span>`
+          : "";
+      cells[6].innerHTML = r.eliminated
+        ? `<span class="st-dead">${t("stDead")}</span>`
+        : `<span class="st-alive">${t("stAlive")}</span>${respawnHtml}`;
+    }
+
+    // Only move node if its position actually differs (preserves pointer target & hover state!)
+    const currentAtIdx = tbody.children[idx];
+    if (currentAtIdx !== tr) {
+      tbody.insertBefore(tr, currentAtIdx || null);
+    }
+  });
   updateWhalePositionChip();
 }
 
@@ -1673,7 +1789,7 @@ function ingestEvent(type, data, isFastForward = false) {
       const makerDesk = data.maker_acct ? getTrackedAccount(data.maker_acct) : null;
       if (takerDesk) recordLocalDeskFill(takerDesk, aggBuy ? 1 : -1, false, px, qty, data.sim_ts_ns);
       if (makerDesk) recordLocalDeskFill(makerDesk, aggBuy ? -1 : 1, true, px, qty, data.sim_ts_ns);
-      if ((takerDesk || makerDesk) && !isFastForward) renderLeaderboard();
+      if ((takerDesk || makerDesk) && !isFastForward) scheduleLeaderboardRender();
     }
     const c = kline.latestCandle();
     if (c) {
@@ -1772,7 +1888,7 @@ function ingestEvent(type, data, isFastForward = false) {
       if (typeof data.max_drawdown_pct === "number") d.max_drawdown_pct = data.max_drawdown_pct;
       recordLocalEquitySample(d, data.sim_ts_ns);
       if (!isFastForward) {
-        renderLeaderboard();
+        scheduleLeaderboardRender();
         if (state.mode === "replay" && state.inspectedDeskAccountId === d.account_id) {
           renderDeskDetailModal(buildLocalDeskDetail(d.account_id));
         }
@@ -3505,11 +3621,31 @@ function bindEvents() {
       const btn = e.target.closest("[data-lb-view]");
       if (!btn) return;
       state.lbView = btn.dataset.lbView === "pools" ? "pools" : "ai";
-      renderLeaderboard();
+      renderLeaderboard({ forceReorder: true });
     });
   }
   if ($("leaderboardBody")) {
-    $("leaderboardBody").addEventListener("click", (e) => {
+    const lb = $("leaderboardBody");
+    lb.addEventListener("mouseenter", () => {
+      state._lbHover = true;
+    });
+    lb.addEventListener("mouseleave", () => {
+      state._lbHover = false;
+      if (!state._lbPointerDown) renderLeaderboard();
+    });
+    lb.addEventListener("pointerdown", () => {
+      state._lbPointerDown = true;
+    });
+    window.addEventListener("pointerup", () => {
+      if (state._lbPointerDown) {
+        state._lbPointerDown = false;
+        if (!state._lbHover) renderLeaderboard();
+      }
+    });
+    window.addEventListener("pointercancel", () => {
+      state._lbPointerDown = false;
+    });
+    lb.addEventListener("click", (e) => {
       const tr = e.target.closest("tr[data-inspect-acct]");
       if (tr) openDeskDetailModal(Number(tr.dataset.inspectAcct));
     });
