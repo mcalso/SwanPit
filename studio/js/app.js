@@ -1,4 +1,12 @@
-import { CumulativeDepthChart, DepthHeatmapChart, EquityCurveChart, KlineChart, fmtAdaptivePrice } from "./charts.js";
+import {
+  CumulativeDepthChart,
+  DepthHeatmapChart,
+  EquityCurveChart,
+  EquityRaceChart,
+  KlineChart,
+  fmtAdaptivePrice,
+  getRaceColor,
+} from "./charts.js";
 import { applyDomI18n, getLang, onLangChange, setLang, t, trArcName, trStageLabel } from "./i18n.js";
 import { ReplayController } from "./replay.js";
 
@@ -105,12 +113,25 @@ const $ = (id) => document.getElementById(id);
 const kline = new KlineChart($("klineCanvas"));
 const depthCurve = new CumulativeDepthChart($("depthCanvas"));
 const heatmap = new DepthHeatmapChart($("depthCanvas"));
+const equityRace = $("raceCanvas")
+  ? new EquityRaceChart($("raceCanvas"), { compact: true, onSelectAccount: (acctId) => openDeskDetailModal(acctId) })
+  : null;
+const raceModalChart = $("raceModalCanvas")
+  ? new EquityRaceChart($("raceModalCanvas"), {
+      compact: false,
+      onSelectAccount: (acctId) => {
+        closeRaceModal();
+        openDeskDetailModal(acctId);
+      },
+    })
+  : null;
 const deskEquityChart = $("deskEquityCanvas") ? new EquityCurveChart($("deskEquityCanvas")) : null;
 
 const state = {
   mode: "live", // live | historical | replay
   liveModeAvailable: true,
-  depthView: "curve", // curve | heatmap
+  depthView: "curve", // curve | heatmap | race
+  raceIncludeWhale: false,
   ws: null,
   reconnectTimerId: null,
   connState: "connecting", // connecting | live | reconnecting | replay
@@ -202,6 +223,7 @@ function makeFreshDeskMetrics(initial) {
     liq_price: 0,
     realized_fee_usd: 0,
     eliminated: false,
+    eliminated_ts_ns: 0,
     guardrails: 0,
     wakeups: 0,
     orders_submitted: 0,
@@ -293,6 +315,8 @@ function resetVisualState({ keepCustomDesks = false } = {}) {
   kline.reset();
   depthCurve.reset();
   heatmap.reset();
+  equityRace?.reset();
+  raceModalChart?.reset();
   state.simBaseNs = null;
   state.lastSimTsNs = 0;
   state.tradeCount = 0;
@@ -577,7 +601,11 @@ function refreshDynamicI18n() {
   }
   kline.render(true);
   if (state.depthView === "curve") depthCurve.render(true);
-  else heatmap.render(true);
+  else if (state.depthView === "heatmap") heatmap.render(true);
+  else if (equityRace) equityRace.render(true);
+  if ($("raceModal") && !$("raceModal").classList.contains("hidden")) {
+    syncEquityRaceCharts(true);
+  }
 }
 
 function formatSimTime(ns) {
@@ -1413,6 +1441,109 @@ function closeDeskDetailModal() {
   $("deskDetailModal")?.classList.add("hidden");
 }
 
+// ---------------- Multi-Bot Equity Race (Alpha Arena View) ----------------
+
+function buildRaceSeries() {
+  const out = [];
+  const items = Array.from(state.desks.values());
+  if (state.raceIncludeWhale) {
+    const hw = state.systemPools.get(99);
+    if (hw) items.push(hw);
+  }
+  for (const d of items) {
+    const isHuman = Boolean(d.is_system_pool && Number(d.account_id) === 99);
+    const pTag = isHuman ? { short: "YOU" } : formatProviderTag(d.model_provider, d.last_runtime_model || d.model_name);
+    const shortTag = isHuman ? "" : pTag.short !== "DEMO" ? pTag.short : "";
+    out.push({
+      accountId: Number(d.account_id),
+      label: isHuman ? getPoolDisplayName(d) : d.agent_id,
+      shortTag,
+      color: getRaceColor(d.account_id, Boolean(d.is_custom)),
+      initial: Number(d.initial || 500_000),
+      points: Array.isArray(d.equity_curve) ? d.equity_curve : [],
+      latestPnlPct: Number(d.pnl_pct || 0),
+      eliminated: Boolean(d.eliminated),
+      eliminatedTsNs: Number(d.eliminated_ts_ns || 0),
+      isCustom: Boolean(d.is_custom),
+      isHuman,
+    });
+  }
+  return out;
+}
+
+function renderRaceModalLegend(seriesList) {
+  const box = $("raceModalLegend");
+  const leaderEl = $("raceLeaderBadge");
+  if (!box) return;
+  const sorted = [...seriesList].sort((a, b) => {
+    if (a.eliminated !== b.eliminated) return a.eliminated ? 1 : -1;
+    return b.latestPnlPct - a.latestPnlPct;
+  });
+  if (leaderEl) {
+    const top = sorted.find((s) => !s.eliminated);
+    if (top) {
+      leaderEl.textContent = `${t("raceLeaderPrefix")}: ${top.label} ${top.latestPnlPct >= 0 ? "+" : ""}${top.latestPnlPct.toFixed(2)}%`;
+      leaderEl.classList.remove("hidden");
+    } else {
+      leaderEl.classList.add("hidden");
+    }
+  }
+  box.innerHTML = sorted
+    .map((s) => {
+      const hidden = raceModalChart?.hiddenAccounts.has(s.accountId);
+      const pnlTxt = s.eliminated ? t("stDead") : `${s.latestPnlPct >= 0 ? "+" : ""}${s.latestPnlPct.toFixed(2)}%`;
+      const pnlCls = s.eliminated ? "down" : s.latestPnlPct >= 0 ? "up" : "down";
+      const tagHtml = s.shortTag ? `<span class="prov-pill prov-real">${escHtml(s.shortTag)}</span>` : "";
+      return `<div class="race-legend-chip${hidden ? " is-muted" : ""}${s.eliminated ? " is-dead" : ""}" data-race-toggle="${s.accountId}">
+        <span class="race-swatch" style="background:${escHtml(s.color)}"></span>
+        <span>${escHtml(s.label)}</span>
+        ${tagHtml}
+        <span class="${pnlCls}">${escHtml(pnlTxt)}</span>
+        <button type="button" class="race-inspect-btn" data-race-inspect="${s.accountId}" title="${escHtml(t("lbRowTip"))}">🔍</button>
+      </div>`;
+    })
+    .join("");
+}
+
+function syncEquityRaceCharts(forceRender = false) {
+  const modalOpen = Boolean($("raceModal") && !$("raceModal").classList.contains("hidden"));
+  if (state.depthView !== "race" && !modalOpen && !forceRender) return;
+  const series = buildRaceSeries();
+  const baseNs = state.simBaseNs || 0;
+  const nowNs = state.lastSimTsNs || 0;
+  if (equityRace) {
+    equityRace.setSeries(series, baseNs, nowNs);
+    if (forceRender && state.depthView === "race") equityRace.render(true);
+  }
+  if (raceModalChart && modalOpen) {
+    raceModalChart.setSeries(series, baseNs, nowNs);
+    renderRaceModalLegend(series);
+    if (forceRender) raceModalChart.render(true);
+  }
+}
+
+function setRaceIncludeWhale(enabled) {
+  state.raceIncludeWhale = Boolean(enabled);
+  for (const id of ["btnRaceToggleWhale", "btnModalRaceWhale"]) {
+    const btn = $(id);
+    if (btn) {
+      btn.classList.toggle("active", state.raceIncludeWhale);
+      btn.classList.toggle("chip-amber", state.raceIncludeWhale);
+    }
+  }
+  syncEquityRaceCharts(true);
+}
+
+function openRaceModal() {
+  if (!$("raceModal")) return;
+  $("raceModal").classList.remove("hidden");
+  syncEquityRaceCharts(true);
+}
+
+function closeRaceModal() {
+  $("raceModal")?.classList.add("hidden");
+}
+
 function updateSentimentBar(sent) {
   state.crowdSentiment = Math.max(-1, Math.min(1, sent));
   const el = $("sentimentReadout");
@@ -1587,8 +1718,21 @@ function ingestEvent(type, data, isFastForward = false) {
         if (typeof sp.max_drawdown_pct === "number") p.max_drawdown_pct = sp.max_drawdown_pct;
       }
     }
+    if (data.equity_curves && typeof data.equity_curves === "object") {
+      for (const [acctKey, curveInfo] of Object.entries(data.equity_curves)) {
+        const acctObj = getTrackedAccount(Number(acctKey));
+        if (!acctObj || !curveInfo) continue;
+        if (Array.isArray(curveInfo.points) && curveInfo.points.length > 0) {
+          acctObj.equity_curve = curveInfo.points.map((p) => [Number(p[0] || 0), Number(p[1] || 0), Number(p[2] || 0)]);
+        }
+        if (Number(curveInfo.eliminated_ts_ns || 0) > 0) {
+          acctObj.eliminated_ts_ns = Number(curveInfo.eliminated_ts_ns);
+        }
+      }
+    }
     syncFeedFilterOptions();
     renderLeaderboard();
+    syncEquityRaceCharts(true);
     // Clear feeds before re-hydrating so same-session WS reconnects NEVER duplicate items!
     state.squarePosts = [];
     state.thoughtItems = [];
@@ -1717,6 +1861,7 @@ function ingestEvent(type, data, isFastForward = false) {
   if (type === "desk_added") {
     ensureDeskEntry(data);
     renderLeaderboard();
+    syncEquityRaceCharts(true);
     if (typeof renderVaultSquad === "function" && $("addTraderModal") && !$("addTraderModal").classList.contains("hidden")) {
       renderVaultSquad();
     }
@@ -1731,6 +1876,7 @@ function ingestEvent(type, data, isFastForward = false) {
     }
     if (added.length) {
       renderLeaderboard();
+      syncEquityRaceCharts(true);
       if (typeof renderVaultSquad === "function") renderVaultSquad();
     }
     if (data.ok && added.length) {
@@ -1841,10 +1987,13 @@ function ingestEvent(type, data, isFastForward = false) {
     const d = getTrackedAccount(data.account_id);
     if (d) {
       d.eliminated = true;
+      if (!d.eliminated_ts_ns) d.eliminated_ts_ns = Number(data.sim_ts_ns || state.lastSimTsNs || 0);
       d.equity_usd = 0;
       d.pnl_pct = -100;
       d.position_qty = 0;
+      recordLocalEquitySample(d, data.sim_ts_ns);
       renderLeaderboard();
+      syncEquityRaceCharts(false);
     }
 
     const row = document.createElement("div");
@@ -1915,6 +2064,7 @@ function ingestEvent(type, data, isFastForward = false) {
       recordLocalEquitySample(d, data.sim_ts_ns);
       if (!isFastForward) {
         scheduleLeaderboardRender();
+        syncEquityRaceCharts(false);
         if (state.mode === "replay" && state.inspectedDeskAccountId === d.account_id) {
           renderDeskDetailModal(buildLocalDeskDetail(d.account_id));
         }
@@ -2221,7 +2371,8 @@ const replayCtrl = new ReplayController({
     }
     kline.render(true);
     if (state.depthView === "curve") depthCurve.render(true);
-    else heatmap.render(true);
+    else if (state.depthView === "heatmap") heatmap.render(true);
+    else syncEquityRaceCharts(true);
   },
 });
 
@@ -3302,10 +3453,44 @@ function bindEvents() {
       document.querySelectorAll(".depth-btn").forEach((b) => b.classList.remove("active"));
       btn.classList.add("active");
       state.depthView = btn.dataset.depth;
+      const isRace = state.depthView === "race";
+      $("depthCanvas")?.classList.toggle("hidden", isRace);
+      $("raceCanvas")?.classList.toggle("hidden", !isRace);
+      $("peakEvapBadge")?.classList.toggle("hidden", isRace);
+      $("raceToolsBar")?.classList.toggle("hidden", !isRace);
       if (state.depthView === "curve") depthCurve.render(true);
-      else heatmap.render(true);
+      else if (state.depthView === "heatmap") heatmap.render(true);
+      else syncEquityRaceCharts(true);
     };
   });
+  if ($("btnRaceToggleWhale")) {
+    $("btnRaceToggleWhale").onclick = () => setRaceIncludeWhale(!state.raceIncludeWhale);
+  }
+  if ($("btnModalRaceWhale")) {
+    $("btnModalRaceWhale").onclick = () => setRaceIncludeWhale(!state.raceIncludeWhale);
+  }
+  if ($("btnExpandRace")) {
+    $("btnExpandRace").onclick = () => openRaceModal();
+  }
+  if ($("btnCloseRaceModal")) {
+    $("btnCloseRaceModal").onclick = () => closeRaceModal();
+  }
+  if ($("raceModalLegend")) {
+    $("raceModalLegend").onclick = (e) => {
+      const inspBtn = e.target.closest("[data-race-inspect]");
+      if (inspBtn) {
+        e.stopPropagation();
+        closeRaceModal();
+        openDeskDetailModal(Number(inspBtn.dataset.raceInspect));
+        return;
+      }
+      const chip = e.target.closest("[data-race-toggle]");
+      if (chip && raceModalChart) {
+        raceModalChart.toggleAccount(Number(chip.dataset.raceToggle));
+        syncEquityRaceCharts(true);
+      }
+    };
+  }
 
   document.querySelectorAll(".tab-btn").forEach((btn) => {
     btn.onclick = () => {
@@ -4025,13 +4210,14 @@ function bindEvents() {
   };
 
   // Backdrop click & Escape key dismissal for modals (P2 UX)
-  for (const modalId of ["addTraderModal", "autopsyModal", "deskDetailModal", "histDossierModal"]) {
+  for (const modalId of ["addTraderModal", "autopsyModal", "deskDetailModal", "histDossierModal", "raceModal"]) {
     const modalEl = $(modalId);
     if (modalEl) {
       modalEl.addEventListener("click", (e) => {
         if (e.target === modalEl) {
           if (modalId === "deskDetailModal") closeDeskDetailModal();
           else if (modalId === "histDossierModal") closeHistDossierModal();
+          else if (modalId === "raceModal") closeRaceModal();
           else modalEl.classList.add("hidden");
         }
       });
@@ -4039,6 +4225,10 @@ function bindEvents() {
   }
   window.addEventListener("keydown", (e) => {
     if (e.key !== "Escape") return;
+    if ($("raceModal") && !$("raceModal").classList.contains("hidden")) {
+      closeRaceModal();
+      return;
+    }
     if ($("histDossierModal") && !$("histDossierModal").classList.contains("hidden")) {
       closeHistDossierModal();
       return;
@@ -4067,7 +4257,9 @@ function bindEvents() {
   window.addEventListener("resize", () => {
     kline.render(true);
     if (state.depthView === "curve") depthCurve.render(true);
-    else heatmap.render(true);
+    else if (state.depthView === "heatmap") heatmap.render(true);
+    else equityRace?.render(true);
+    if (raceModalChart && $("raceModal") && !$("raceModal").classList.contains("hidden")) raceModalChart.render(true);
     if (deskEquityChart && state.inspectedDeskAccountId !== null) deskEquityChart.render(true);
   });
 }
@@ -4077,7 +4269,11 @@ function startRenderLoop() {
   function frame() {
     kline.render(false);
     if (state.depthView === "curve") depthCurve.render(false);
-    else heatmap.render(false);
+    else if (state.depthView === "heatmap") heatmap.render(false);
+    else equityRace?.render(false);
+    if (raceModalChart && $("raceModal") && !$("raceModal").classList.contains("hidden")) {
+      raceModalChart.render(false);
+    }
     requestAnimationFrame(frame);
   }
   requestAnimationFrame(frame);

@@ -132,12 +132,20 @@
               <div class="tf-group">
                 <button class="depth-btn active" data-depth="curve" data-i18n="btnDepthCurve">DEPTH CURVE</button>
                 <button class="depth-btn" data-depth="heatmap" data-i18n="btnHeatmap">HEATMAP</button>
+                <button class="depth-btn" data-depth="race" data-i18n="btnEquityRace">🏁 AI RACE</button>
               </div>
             </div>
-            <span id="peakEvapBadge" class="badge mono">PEAK EVAP 0.0%</span>
+            <div class="race-hdr-right">
+              <span id="peakEvapBadge" class="badge mono">PEAK EVAP 0.0%</span>
+              <div id="raceToolsBar" class="race-hdr-tools hidden">
+                <button id="btnRaceToggleWhale" type="button" class="chip" data-i18n="btnRaceWhale">+ Whale</button>
+                <button id="btnExpandRace" type="button" class="chip chip-mm" data-i18n="btnRaceExpand">⛶ EXPAND</button>
+              </div>
+            </div>
           </div>
           <div class="canvas-wrap">
             <canvas id="depthCanvas"></canvas>
+            <canvas id="raceCanvas" class="hidden"></canvas>
           </div>
         </div>
 
@@ -662,6 +670,31 @@
           <span id="dossierTlCount" class="mono muted"></span>
         </div>
         <div id="histDossierTimeline" class="dossier-tl-list scroll-list"></div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Multi-Bot Equity Race Fullscreen Modal -->
+  <div id="raceModal" class="modal-backdrop hidden" role="dialog" aria-modal="true">
+    <div class="modal-card modal-race">
+      <div class="modal-hdr modal-hdr-cyan">
+        <div class="modal-title-group">
+          <span class="mono" data-i18n="modalRaceTitle">🏁 MULTI-BOT EQUITY RACE (NORMALIZED PNL %)</span>
+          <span id="raceLeaderBadge" class="pill pill-live mono hidden"></span>
+        </div>
+        <div class="modal-actions">
+          <button id="btnModalRaceWhale" type="button" class="chip" data-i18n="btnRaceWhale">+ Whale</button>
+          <button id="btnCloseRaceModal" type="button" class="btn btn-red-outline btn-xs" data-i18n="btnClose">CLOSE</button>
+        </div>
+      </div>
+      <div class="race-modal-body">
+        <div class="race-legend-wrap">
+          <div id="raceModalLegend" class="race-legend-bar mono"></div>
+          <span class="muted mono mini-label" data-i18n="raceLegendHint">Click chip to show/hide curve · Click 🔍 or right tag to inspect desk</span>
+        </div>
+        <div class="race-modal-canvas-wrap">
+          <canvas id="raceModalCanvas"></canvas>
+        </div>
       </div>
     </div>
   </div>

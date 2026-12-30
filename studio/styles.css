@@ -2074,3 +2074,97 @@ html, body {
   margin-right: 5px;
   color: #a78bfa;
 }
+
+/* ---------- MULTI-BOT EQUITY RACE ---------- */
+.race-hdr-right {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+.race-hdr-tools {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+.modal-race {
+  width: min(1020px, 95vw);
+  max-height: 90vh;
+}
+.race-modal-body {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 12px 14px;
+  flex: 1;
+  min-height: 0;
+}
+.race-legend-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+.race-legend-bar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.race-legend-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 7px;
+  border-radius: 4px;
+  background: var(--bg-0);
+  border: 1px solid var(--border-hi);
+  font-size: 10px;
+  color: var(--text);
+  cursor: pointer;
+  user-select: none;
+  transition: opacity 0.12s, border-color 0.12s;
+}
+.race-legend-chip:hover {
+  border-color: var(--cyan);
+}
+.race-legend-chip.is-muted {
+  opacity: 0.36;
+  text-decoration: line-through;
+}
+.race-legend-chip.is-dead {
+  border-color: rgba(244, 63, 94, 0.5);
+  background: rgba(244, 63, 94, 0.08);
+}
+.race-swatch {
+  width: 8px;
+  height: 8px;
+  border-radius: 2px;
+  flex-shrink: 0;
+}
+.race-inspect-btn {
+  background: transparent;
+  border: none;
+  color: var(--muted);
+  cursor: pointer;
+  font-size: 10px;
+  padding: 0 2px;
+  line-height: 1;
+}
+.race-inspect-btn:hover {
+  color: var(--cyan);
+}
+.race-modal-canvas-wrap {
+  position: relative;
+  height: 410px;
+  width: 100%;
+  background: #060a11;
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  overflow: hidden;
+}
+.race-modal-canvas-wrap canvas {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  display: block;
+}

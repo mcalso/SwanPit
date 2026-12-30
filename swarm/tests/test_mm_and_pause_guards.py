@@ -1255,6 +1255,110 @@ console.log('EQUITY_CHART_OK', ops.length);
 
         asyncio.run(_run())
 
+    def test_multi_bot_equity_race_snapshot_and_canvas_render(self) -> None:
+        import shutil
+        import subprocess
+
+        rt = SwarmRuntime(provider="demo", enable_ws=False)
+        fake = _FakeClient()
+        rt.client = fake  # type: ignore[assignment]
+        rt.scheduler.client = fake  # type: ignore[assignment]
+
+        async def _run() -> dict:
+            # Record equity samples for Whale-Predator (#30, profitable) and Degen-15x (#34, liquidated)
+            await rt.scheduler.handle_exchange_event(
+                MsgType.AccountStateEvent,
+                AccountStateEvent(
+                    seq_no=1, sim_ts_ns=1_000_000_000, account_id=30, is_eliminated=False, role_flags=0,
+                    wallet_balance=4_000_000 * QUOTE_SCALE, position_qty=10 * QTY_SCALE,
+                    entry_notional=100_000 * QUOTE_SCALE, unrealized_pnl=0,
+                    open_order_margin=0, liq_price=0, realized_fee_total=0,
+                ),
+            )
+            await rt.scheduler.handle_exchange_event(
+                MsgType.AccountStateEvent,
+                AccountStateEvent(
+                    seq_no=2, sim_ts_ns=3_000_000_000, account_id=30, is_eliminated=False, role_flags=0,
+                    wallet_balance=4_000_000 * QUOTE_SCALE, position_qty=10 * QTY_SCALE,
+                    entry_notional=100_000 * QUOTE_SCALE, unrealized_pnl=240_000 * QUOTE_SCALE,
+                    open_order_margin=0, liq_price=0, realized_fee_total=0,
+                ),
+            )
+            await rt.scheduler.handle_exchange_event(
+                MsgType.AccountStateEvent,
+                AccountStateEvent(
+                    seq_no=3, sim_ts_ns=2_500_000_000, account_id=34, is_eliminated=True, role_flags=0,
+                    wallet_balance=0, position_qty=0, entry_notional=0, unrealized_pnl=0,
+                    open_order_margin=0, liq_price=0, realized_fee_total=0,
+                ),
+            )
+            resp = await rt.handle_god_command({"cmd": "get_state"})
+            assert resp is not None
+            return resp["data"]
+
+        init_data = asyncio.run(_run())
+        curves = init_data.get("equity_curves") or {}
+        self.assertIn("30", curves)
+        self.assertIn("34", curves)
+        self.assertIn("99", curves)
+        self.assertGreaterEqual(len(curves["30"]["points"]), 2)
+        self.assertEqual(curves["34"]["eliminated_ts_ns"], 2_500_000_000)
+
+        # Verify DOM markup + headless Node.js EquityRaceChart multi-series rendering + collision-free hitboxes
+        html = (REPO_ROOT / "studio" / "index.html").read_text(encoding="utf-8")
+        self.assertIn('data-depth="race"', html)
+        self.assertIn('id="raceCanvas"', html)
+        self.assertIn('id="raceModal"', html)
+        self.assertIn('id="raceModalCanvas"', html)
+
+        node_bin = shutil.which("node") or "/opt/homebrew/bin/node"
+        charts_url = "file://" + str(REPO_ROOT / "studio" / "js" / "charts.js")
+        node_script = f"""
+globalThis.localStorage = {{ getItem: () => "zh", setItem: () => {{}} }};
+globalThis.window = {{ devicePixelRatio: 1, addEventListener: () => {{}} }};
+globalThis.document = {{ documentElement: {{ lang: "zh" }}, title: "", querySelectorAll: () => [] }};
+const {{ EquityRaceChart, getRaceColor }} = await import({json.dumps(charts_url)});
+const ops = [];
+const mockCtx = {{
+  setTransform() {{}}, scale() {{}}, save() {{}}, restore() {{}}, clearRect() {{}},
+  fillRect() {{ ops.push('fillRect'); }}, strokeRect() {{ ops.push('strokeRect'); }},
+  beginPath() {{}}, moveTo() {{}}, lineTo() {{}}, closePath() {{}},
+  stroke() {{ ops.push('stroke'); }}, fill() {{ ops.push('fill'); }},
+  arc() {{ ops.push('arc'); }}, setLineDash() {{}},
+  fillText(txt) {{ ops.push('text:' + txt); }},
+  measureText(txt) {{ return {{ width: String(txt).length * 6 }}; }},
+}};
+const mockCanvas = {{
+  width: 720, height: 220, style: {{}},
+  getContext() {{ return mockCtx; }},
+  getBoundingClientRect() {{ return {{ left: 0, top: 0, width: 720, height: 220 }}; }},
+  addEventListener() {{}},
+}};
+const race = new EquityRaceChart(mockCanvas, {{ compact: true }});
+race.setSeries([
+  {{ accountId: 30, label: "Whale-Predator", shortTag: "", color: getRaceColor(30), initial: 4000000, points: [[1e9, 4000000, 0], [5e9, 4240000, 10]], latestPnlPct: 6.0, eliminated: false, eliminatedTsNs: 0, isCustom: false }},
+  {{ accountId: 40, label: "DeepSeek-1", shortTag: "DS", color: getRaceColor(40, true), initial: 500000, points: [[1e9, 500000, 0], [5e9, 545000, 5]], latestPnlPct: 9.0, eliminated: false, eliminatedTsNs: 0, isCustom: true }},
+  {{ accountId: 34, label: "Degen-15x", shortTag: "", color: getRaceColor(34), initial: 150000, points: [[1e9, 150000, 0], [3e9, 0, 0]], latestPnlPct: -100.0, eliminated: true, eliminatedTsNs: 3e9, isCustom: false }},
+], 1e9, 5e9);
+race.hoverX = 300;
+race.render(true);
+if (race._labelHitboxes.length !== 3) throw new Error('Expected 3 label hitboxes, got ' + race._labelHitboxes.length);
+if (!ops.some(o => o.includes('LIQ'))) throw new Error('Missing LIQ tag in race chart');
+// Verify toggleAccount hides a series cleanly
+race.toggleAccount(34);
+race.render(true);
+if (race._labelHitboxes.length !== 2) throw new Error('toggleAccount failed');
+console.log('EQUITY_RACE_OK', ops.length);
+"""
+        proc = subprocess.run(
+            [node_bin, "--input-type=module", "-e", node_script],
+            cwd=str(REPO_ROOT),
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        self.assertIn("EQUITY_RACE_OK", proc.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()

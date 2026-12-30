@@ -170,6 +170,7 @@ def _trigger_priority(reason: str) -> int:
 class AgentRuntimeState:
     persona: PersonaSpec
     eliminated: bool = False
+    eliminated_ts_ns: int = 0
     last_wakeup_sim_ns: int = 0
     last_mark_at_wakeup: int = 0
     wakeup_count: int = 0
@@ -227,6 +228,7 @@ class AgentRuntimeState:
         self.equity_curve.clear()
         self.recent_fills.clear()
         self.recent_thoughts.clear()
+        self.eliminated_ts_ns = 0
 
 
 class SwarmScheduler:
@@ -586,6 +588,8 @@ class SwarmScheduler:
             if aid and aid in self.agents:
                 st = self.agents[aid]
                 if ev.is_eliminated:
+                    if not st.eliminated:
+                        st.eliminated_ts_ns = int(ev.sim_ts_ns or self._sim_ts_ns)
                     st.eliminated = True
                     st._sim_pos_qty = 0.0
                     st._sim_avg_entry = 0.0
@@ -634,7 +638,10 @@ class SwarmScheduler:
             self.liquidation_events.append(ev)
             if ev.account_id in self.acct_to_agent:
                 aid = self.acct_to_agent[ev.account_id]
-                self.agents[aid].eliminated = True
+                st_liq = self.agents[aid]
+                if not st_liq.eliminated_ts_ns:
+                    st_liq.eliminated_ts_ns = int(ev.sim_ts_ns or self._sim_ts_ns)
+                st_liq.eliminated = True
             await self._on_liquidation_wave(ev)
 
         elif msg_type == MsgType.GuardrailTriggeredEvent:
@@ -852,6 +859,33 @@ class SwarmScheduler:
                 }
             )
         return rows
+
+    def build_equity_curves_snapshot(self, max_points: int = 160) -> dict[str, dict[str, Any]]:
+        """Compact per-desk equity curves (AI desks + Human Whale) for Multi-Bot Equity Race hydration."""
+        limit = max(20, int(max_points))
+        out: dict[str, dict[str, Any]] = {}
+
+        def _downsample(pts: list[list[float]]) -> list[list[float]]:
+            n = len(pts)
+            if n <= limit:
+                return [list(p) for p in pts]
+            step = (n - 1) / float(limit - 1)
+            picked = [list(pts[int(round(i * step))]) for i in range(limit - 1)]
+            picked.append(list(pts[-1]))
+            return picked
+
+        for st in self.agents.values():
+            out[str(st.persona.account_id)] = {
+                "points": _downsample(st.equity_curve),
+                "eliminated_ts_ns": int(st.eliminated_ts_ns),
+            }
+        hw = self.system_pools.get(99)
+        if hw is not None:
+            out["99"] = {
+                "points": _downsample(hw.equity_curve),
+                "eliminated_ts_ns": 0,
+            }
+        return out
 
     def build_desk_detail(
         self,

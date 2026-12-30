@@ -1776,3 +1776,486 @@ export class EquityCurveChart {
     this._dirty = false;
   }
 }
+
+// =========================================================================
+// 5. MULTI-BOT EQUITY RACE CHART (Alpha Arena Style Normalized PnL% Race)
+// =========================================================================
+
+const BUILTIN_RACE_COLORS = {
+  10: "#38bdf8", // MM-Chief (cyan)
+  30: "#f59e0b", // Whale-Predator (amber)
+  31: "#a78bfa", // News-Arb (violet)
+  32: "#10b981", // Contrarian-Fund (emerald)
+  33: "#fb7185", // Panic-KOL (rose)
+  34: "#f97316", // Degen-15x (orange)
+  99: "#fde047", // Human-Whale (gold)
+};
+
+const CUSTOM_RACE_PALETTE = [
+  "#22d3ee", // electric cyan
+  "#34d399", // mint emerald
+  "#f472b6", // neon pink
+  "#c084fc", // lavender
+  "#facc15", // bright gold
+  "#60a5fa", // sky blue
+  "#fb923c", // tangerine
+  "#a3e635", // lime
+];
+
+export function getRaceColor(accountId, isCustom = false) {
+  const id = Number(accountId) || 0;
+  if (BUILTIN_RACE_COLORS[id]) return BUILTIN_RACE_COLORS[id];
+  const idx = Math.abs(id) % CUSTOM_RACE_PALETTE.length;
+  return isCustom ? CUSTOM_RACE_PALETTE[idx] : CUSTOM_RACE_PALETTE[(idx + 3) % CUSTOM_RACE_PALETTE.length];
+}
+
+export class EquityRaceChart {
+  constructor(canvas, { compact = true, onSelectAccount = null } = {}) {
+    this.canvas = canvas;
+    this.ctx = canvas.getContext("2d");
+    this.compact = Boolean(compact);
+    this.onSelectAccount = onSelectAccount;
+    this.series = [];
+    this.hiddenAccounts = new Set();
+    this.simBaseNs = 0;
+    this.nowTsNs = 0;
+    this.hoverX = null;
+    this.hoverY = null;
+    this.hoverAccountId = null;
+    this._labelHitboxes = [];
+    this._dirty = true;
+
+    this.canvas.addEventListener?.("mousemove", (e) => {
+      const rect = this.canvas.getBoundingClientRect();
+      this.hoverX = e.clientX - rect.left;
+      this.hoverY = e.clientY - rect.top;
+      let hitAcct = null;
+      for (const hb of this._labelHitboxes) {
+        if (this.hoverX >= hb.x && this.hoverX <= hb.x + hb.w && this.hoverY >= hb.y && this.hoverY <= hb.y + hb.h) {
+          hitAcct = hb.accountId;
+          break;
+        }
+      }
+      this.hoverAccountId = hitAcct;
+      if (this.canvas.style) {
+        this.canvas.style.cursor = hitAcct !== null ? "pointer" : "crosshair";
+      }
+      this._dirty = true;
+      this.render(true);
+    });
+
+    this.canvas.addEventListener?.("mouseleave", () => {
+      this.hoverX = null;
+      this.hoverY = null;
+      this.hoverAccountId = null;
+      if (this.canvas.style) this.canvas.style.cursor = "default";
+      this._dirty = true;
+      this.render(true);
+    });
+
+    this.canvas.addEventListener?.("click", (e) => {
+      if (!this.onSelectAccount) return;
+      const rect = this.canvas.getBoundingClientRect();
+      const cx = e.clientX - rect.left;
+      const cy = e.clientY - rect.top;
+      for (const hb of this._labelHitboxes) {
+        if (cx >= hb.x && cx <= hb.x + hb.w && cy >= hb.y && cy <= hb.y + hb.h) {
+          this.onSelectAccount(hb.accountId);
+          return;
+        }
+      }
+    });
+  }
+
+  reset() {
+    this.series = [];
+    this.simBaseNs = 0;
+    this.nowTsNs = 0;
+    this.hoverX = null;
+    this.hoverY = null;
+    this.hoverAccountId = null;
+    this._labelHitboxes = [];
+    this._dirty = true;
+  }
+
+  toggleAccount(accountId) {
+    const id = Number(accountId);
+    if (this.hiddenAccounts.has(id)) this.hiddenAccounts.delete(id);
+    else this.hiddenAccounts.add(id);
+    this._dirty = true;
+  }
+
+  setSeries(seriesList, simBaseNs = 0, nowTsNs = 0) {
+    this.series = Array.isArray(seriesList) ? seriesList : [];
+    this.simBaseNs = Number(simBaseNs) || 0;
+    this.nowTsNs = Number(nowTsNs) || 0;
+    this._dirty = true;
+  }
+
+  _fmtRelTime(tsNs) {
+    const rel = Math.max(0, (Number(tsNs || 0) - this.simBaseNs) / 1e9);
+    const m = Math.floor(rel / 60);
+    const s = Math.floor(rel % 60);
+    return `${String(m).padStart(2, "0")}:${String(s).padStart(2, "0")}`;
+  }
+
+  _interpReturnPct(normPts, tsNs) {
+    if (!normPts.length) return 0;
+    if (tsNs <= normPts[0][0]) return normPts[0][1];
+    const last = normPts[normPts.length - 1];
+    if (tsNs >= last[0]) return last[1];
+    let lo = 0;
+    let hi = normPts.length - 1;
+    while (lo + 1 < hi) {
+      const mid = (lo + hi) >> 1;
+      if (normPts[mid][0] <= tsNs) lo = mid;
+      else hi = mid;
+    }
+    const [t0, y0] = normPts[lo];
+    const [t1, y1] = normPts[hi];
+    const dt = Math.max(1, t1 - t0);
+    return y0 + ((y1 - y0) * (tsNs - t0)) / dt;
+  }
+
+  render(force = false) {
+    if (!force && !this._dirty) return;
+    const rect = this.canvas.getBoundingClientRect();
+    if (rect.width < 60 || rect.height < 40) return;
+
+    const dpr = (typeof window !== "undefined" ? window.devicePixelRatio : 1) || 1;
+    const cw = Math.round(rect.width * dpr);
+    const ch = Math.round(rect.height * dpr);
+    if (this.canvas.width !== cw || this.canvas.height !== ch) {
+      this.canvas.width = cw;
+      this.canvas.height = ch;
+    }
+
+    const ctx = this.ctx;
+    ctx.save();
+    ctx.scale(dpr, dpr);
+    const W = rect.width;
+    const H = rect.height;
+    ctx.clearRect(0, 0, W, H);
+    ctx.fillStyle = "#060a11";
+    ctx.fillRect(0, 0, W, H);
+    this._labelHitboxes = [];
+
+    const visible = this.series.filter((s) => !this.hiddenAccounts.has(Number(s.accountId)));
+    if (!visible.length) {
+      ctx.fillStyle = "#64748b";
+      ctx.font = "11px JetBrains Mono, monospace";
+      ctx.fillText(t("raceEmpty"), 16, H / 2);
+      ctx.restore();
+      this._dirty = false;
+      return;
+    }
+
+    const padL = 48;
+    const padR = this.compact ? Math.min(144, Math.max(108, W * 0.24)) : Math.min(176, Math.max(134, W * 0.22));
+    const padT = this.compact ? 12 : 16;
+    const padB = 20;
+    const plotW = Math.max(40, W - padL - padR);
+    const plotH = Math.max(30, H - padT - padB);
+
+    // Build normalized [tsNs, pnlPct] points for every visible series
+    let tMin = Infinity;
+    let tMax = -Infinity;
+    const prepared = [];
+    for (const s of visible) {
+      const init = Math.max(1, Number(s.initial || 500_000));
+      const raw = Array.isArray(s.points) ? s.points : [];
+      const norm = [];
+      for (const pt of raw) {
+        const ts = Number(pt[0] || 0);
+        const eq = Number(pt[1]);
+        if (!Number.isFinite(ts) || !Number.isFinite(eq)) continue;
+        const pct = ((eq - init) / init) * 100;
+        norm.push([ts, pct]);
+        if (ts < tMin) tMin = ts;
+        if (ts > tMax) tMax = ts;
+      }
+      const curPct = Number.isFinite(Number(s.latestPnlPct))
+        ? Number(s.latestPnlPct)
+        : norm.length
+          ? norm[norm.length - 1][1]
+          : 0;
+      const tailTs = Math.max(this.nowTsNs || 0, norm.length ? norm[norm.length - 1][0] : this.simBaseNs || 0);
+      if (!norm.length) {
+        const baseT = this.simBaseNs || tailTs;
+        norm.push([baseT, 0]);
+        norm.push([Math.max(baseT + 1_000_000_000, tailTs), curPct]);
+      } else if (tailTs > norm[norm.length - 1][0]) {
+        norm.push([tailTs, curPct]);
+      }
+      if (norm[0][0] < tMin) tMin = norm[0][0];
+      if (norm[norm.length - 1][0] > tMax) tMax = norm[norm.length - 1][0];
+      prepared.push({ ...s, norm, curPct });
+    }
+
+    if (!Number.isFinite(tMin) || !Number.isFinite(tMax)) {
+      tMin = this.simBaseNs || 0;
+      tMax = tMin + 10_000_000_000;
+    }
+    if (this.simBaseNs > 0 && this.simBaseNs < tMin) tMin = this.simBaseNs;
+    if (tMax - tMin < 5_000_000_000) tMax = tMin + 5_000_000_000;
+    const tSpan = Math.max(1, tMax - tMin);
+
+    let minPct = 0;
+    let maxPct = 0;
+    for (const s of prepared) {
+      for (const [, p] of s.norm) {
+        if (p < minPct) minPct = p;
+        if (p > maxPct) maxPct = p;
+      }
+    }
+    const rawSpan = Math.max(maxPct - minPct, 1.0);
+    const yMin = Math.min(-0.35, minPct - rawSpan * 0.14);
+    const yMax = Math.max(0.35, maxPct + rawSpan * 0.14);
+    const ySpan = Math.max(0.5, yMax - yMin);
+
+    const xOf = (ts) => padL + ((ts - tMin) / tSpan) * plotW;
+    const yOf = (pct) => padT + ((yMax - pct) / ySpan) * plotH;
+
+    // Horizontal % gridlines & left Y-axis labels
+    const gridSteps = this.compact ? 4 : 5;
+    ctx.strokeStyle = "rgba(30, 42, 59, 0.55)";
+    ctx.lineWidth = 1;
+    ctx.font = "9px JetBrains Mono, monospace";
+    for (let g = 0; g <= gridSteps; g++) {
+      const val = yMin + (ySpan * g) / gridSteps;
+      const y = Math.round(yOf(val)) + 0.5;
+      ctx.beginPath();
+      ctx.moveTo(padL, y);
+      ctx.lineTo(padL + plotW, y);
+      ctx.stroke();
+      ctx.fillStyle = val > 0.05 ? "#6ee7b7" : val < -0.05 ? "#fda4af" : "#7e8fa8";
+      const lbl = `${val >= 0 ? "+" : ""}${Math.abs(val) >= 10 ? val.toFixed(0) : val.toFixed(1)}%`;
+      ctx.fillText(lbl, 4, y + 3);
+    }
+
+    // Emphasized 0.0% starting baseline
+    const zeroY = Math.round(yOf(0)) + 0.5;
+    if (zeroY >= padT && zeroY <= padT + plotH) {
+      ctx.save();
+      ctx.strokeStyle = "rgba(148, 163, 184, 0.55)";
+      ctx.setLineDash([4, 4]);
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      ctx.moveTo(padL, zeroY);
+      ctx.lineTo(padL + plotW, zeroY);
+      ctx.stroke();
+      ctx.restore();
+    }
+
+    // Draw curves (draw non-focused first, hovered/focused last on top!)
+    const focusAcct = this.hoverAccountId;
+    const drawOrder = [...prepared].sort((a, b) => {
+      const aF = Number(a.accountId) === focusAcct ? 1 : 0;
+      const bF = Number(b.accountId) === focusAcct ? 1 : 0;
+      return aF - bF;
+    });
+
+    for (const s of drawOrder) {
+      const isFocused = focusAcct !== null && Number(s.accountId) === focusAcct;
+      const dimmed = focusAcct !== null && !isFocused;
+      ctx.save();
+      ctx.globalAlpha = dimmed ? 0.22 : s.eliminated ? 0.72 : 1.0;
+      ctx.strokeStyle = s.color;
+      ctx.lineWidth = isFocused ? 2.6 : s.isCustom || s.isHuman ? 2.1 : 1.6;
+      if (s.isHuman) ctx.setLineDash([6, 3]);
+      else if (s.eliminated) ctx.setLineDash([3, 3]);
+      ctx.beginPath();
+      for (let i = 0; i < s.norm.length; i++) {
+        const px = xOf(s.norm[i][0]);
+        const py = yOf(s.norm[i][1]);
+        if (i === 0) ctx.moveTo(px, py);
+        else ctx.lineTo(px, py);
+      }
+      ctx.stroke();
+      ctx.setLineDash([]);
+
+      // Terminal live dot OR crimson liquidation ✕ marker
+      const lastPt = s.norm[s.norm.length - 1];
+      const lx = xOf(lastPt[0]);
+      const ly = yOf(lastPt[1]);
+      if (s.eliminated) {
+        const liqTs = s.eliminatedTsNs > 0 ? Math.max(tMin, Math.min(tMax, s.eliminatedTsNs)) : lastPt[0];
+        const liqX = xOf(liqTs);
+        const liqY = yOf(this._interpReturnPct(s.norm, liqTs));
+        ctx.fillStyle = "rgba(244, 63, 94, 0.25)";
+        ctx.beginPath();
+        ctx.arc(liqX, liqY, 6.5, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.strokeStyle = "#f43f5e";
+        ctx.lineWidth = 1.8;
+        ctx.beginPath();
+        ctx.moveTo(liqX - 3.2, liqY - 3.2);
+        ctx.lineTo(liqX + 3.2, liqY + 3.2);
+        ctx.moveTo(liqX + 3.2, liqY - 3.2);
+        ctx.lineTo(liqX - 3.2, liqY + 3.2);
+        ctx.stroke();
+      } else {
+        ctx.fillStyle = s.color;
+        ctx.beginPath();
+        ctx.arc(lx, ly, isFocused ? 4 : 2.8, 0, Math.PI * 2);
+        ctx.fill();
+      }
+      ctx.restore();
+    }
+
+    // Right-edge anti-collision callout pills (sorted highest PnL% -> lowest!)
+    const sortedTags = [...prepared]
+      .map((s) => ({
+        s,
+        rawY: yOf(s.norm[s.norm.length - 1][1]),
+      }))
+      .sort((a, b) => a.rawY - b.rawY);
+
+    const tagH = this.compact ? 13 : 15;
+    const minGap = tagH + 2;
+    const maxTags = Math.max(3, Math.floor(plotH / minGap));
+    const shownTags = sortedTags.slice(0, maxTags);
+    const placedY = shownTags.map((item) => Math.max(padT + tagH / 2, Math.min(padT + plotH - tagH / 2, item.rawY)));
+    for (let i = 1; i < placedY.length; i++) {
+      if (placedY[i] - placedY[i - 1] < minGap) placedY[i] = placedY[i - 1] + minGap;
+    }
+    const maxY = padT + plotH - tagH / 2;
+    if (placedY.length && placedY[placedY.length - 1] > maxY) {
+      placedY[placedY.length - 1] = maxY;
+      for (let i = placedY.length - 2; i >= 0; i--) {
+        if (placedY[i + 1] - placedY[i] < minGap) placedY[i] = placedY[i + 1] - minGap;
+      }
+    }
+
+    ctx.font = this.compact ? "bold 8.8px JetBrains Mono, monospace" : "bold 9.5px JetBrains Mono, monospace";
+    const tagX = padL + plotW + 6;
+    const tagW = Math.max(60, W - tagX - 4);
+    for (let i = 0; i < shownTags.length; i++) {
+      const { s, rawY } = shownTags[i];
+      const cy = placedY[i];
+      const isFocused = focusAcct !== null && Number(s.accountId) === focusAcct;
+      const dimmed = focusAcct !== null && !isFocused;
+
+      ctx.save();
+      ctx.globalAlpha = dimmed ? 0.32 : 1.0;
+      if (Math.abs(cy - rawY) > 1.5) {
+        ctx.strokeStyle = s.color;
+        ctx.globalAlpha = dimmed ? 0.15 : 0.45;
+        ctx.lineWidth = 0.8;
+        ctx.beginPath();
+        ctx.moveTo(padL + plotW, rawY);
+        ctx.lineTo(tagX, cy);
+        ctx.stroke();
+        ctx.globalAlpha = dimmed ? 0.32 : 1.0;
+      }
+
+      const boxY = cy - tagH / 2;
+      ctx.fillStyle = isFocused ? "rgba(30, 41, 59, 0.96)" : s.eliminated ? "rgba(244, 63, 94, 0.16)" : "rgba(15, 23, 42, 0.9)";
+      ctx.strokeStyle = isFocused ? "#e2e8f0" : s.eliminated ? "rgba(244, 63, 94, 0.65)" : s.color;
+      ctx.lineWidth = isFocused ? 1.2 : 0.8;
+      ctx.fillRect(tagX, boxY, tagW, tagH);
+      ctx.strokeRect(tagX, boxY, tagW, tagH);
+
+      ctx.fillStyle = s.eliminated ? "#f43f5e" : s.color;
+      ctx.fillRect(tagX, boxY, 3, tagH);
+
+      const pctStr = s.eliminated ? "LIQ" : `${s.curPct >= 0 ? "+" : ""}${s.curPct.toFixed(1)}%`;
+      const pctW = ctx.measureText(pctStr).width;
+      const nameMaxW = Math.max(24, tagW - pctW - 12);
+      let nameTxt = s.shortTag ? `${s.label}·${s.shortTag}` : s.label;
+      while (nameTxt.length > 3 && ctx.measureText(nameTxt).width > nameMaxW) {
+        nameTxt = `${nameTxt.slice(0, -2)}…`;
+      }
+
+      ctx.fillStyle = s.eliminated ? "#fda4af" : "#e2e8f0";
+      ctx.fillText(nameTxt, tagX + 6, cy + 3);
+      ctx.fillStyle = s.eliminated ? "#fb7185" : s.curPct >= 0 ? "#34d399" : "#fb7185";
+      ctx.fillText(pctStr, tagX + tagW - pctW - 4, cy + 3);
+      ctx.restore();
+
+      this._labelHitboxes.push({ x: tagX, y: boxY, w: tagW, h: tagH, accountId: Number(s.accountId) });
+    }
+
+    // Bottom X-axis time ticks
+    ctx.fillStyle = "#64748b";
+    ctx.font = "9px JetBrains Mono, monospace";
+    const tSlots = this.compact ? 4 : 6;
+    for (let k = 0; k <= tSlots; k++) {
+      const ts = tMin + (tSpan * k) / tSlots;
+      const tx = xOf(ts);
+      const lbl = this._fmtRelTime(ts);
+      const tw = ctx.measureText(lbl).width;
+      ctx.fillText(lbl, Math.max(padL, Math.min(padL + plotW - tw, tx - tw / 2)), H - 5);
+    }
+
+    // Interactive Hover Crosshair + Ranked Snapshot HUD inside plot area
+    if (
+      this.hoverX !== null &&
+      this.hoverX >= padL &&
+      this.hoverX <= padL + plotW &&
+      this.hoverAccountId === null
+    ) {
+      const hoverTs = tMin + ((this.hoverX - padL) / plotW) * tSpan;
+      ctx.save();
+      ctx.strokeStyle = "rgba(56, 189, 248, 0.5)";
+      ctx.setLineDash([2, 3]);
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      ctx.moveTo(this.hoverX, padT);
+      ctx.lineTo(this.hoverX, padT + plotH);
+      ctx.stroke();
+      ctx.setLineDash([]);
+
+      const snapshot = prepared
+        .map((s) => ({
+          s,
+          pct: this._interpReturnPct(s.norm, hoverTs),
+        }))
+        .sort((a, b) => b.pct - a.pct);
+
+      for (const item of snapshot) {
+        ctx.fillStyle = item.s.color;
+        ctx.beginPath();
+        ctx.arc(this.hoverX, yOf(item.pct), 3, 0, Math.PI * 2);
+        ctx.fill();
+      }
+
+      const maxRows = this.compact ? Math.min(6, snapshot.length) : Math.min(10, snapshot.length);
+      const rowH = 13;
+      const boxW = 166;
+      const boxH = 17 + maxRows * rowH + 4;
+      const placeLeft = this.hoverX + 12 + boxW > padL + plotW;
+      const bx = placeLeft ? Math.max(padL + 4, this.hoverX - boxW - 10) : this.hoverX + 10;
+      const by = padT + 4;
+
+      ctx.fillStyle = "rgba(10, 15, 24, 0.94)";
+      ctx.strokeStyle = "rgba(56, 189, 248, 0.55)";
+      ctx.lineWidth = 1;
+      ctx.fillRect(bx, by, boxW, boxH);
+      ctx.strokeRect(bx, by, boxW, boxH);
+
+      ctx.font = "bold 9px JetBrains Mono, monospace";
+      ctx.fillStyle = "#7dd3fc";
+      ctx.fillText(`🏁 ${this._fmtRelTime(hoverTs)}`, bx + 6, by + 12);
+
+      ctx.font = "9px JetBrains Mono, monospace";
+      for (let i = 0; i < maxRows; i++) {
+        const { s, pct } = snapshot[i];
+        const ry = by + 24 + i * rowH;
+        ctx.fillStyle = s.color;
+        ctx.fillRect(bx + 6, ry - 6, 5, 5);
+        ctx.fillStyle = "#e2e8f0";
+        const nm = s.label.length > 13 ? `${s.label.slice(0, 12)}…` : s.label;
+        ctx.fillText(nm, bx + 14, ry);
+        const pStr = `${pct >= 0 ? "+" : ""}${pct.toFixed(2)}%`;
+        const pw = ctx.measureText(pStr).width;
+        ctx.fillStyle = pct >= 0 ? "#34d399" : "#fb7185";
+        ctx.fillText(pStr, bx + boxW - pw - 6, ry);
+      }
+      ctx.restore();
+    }
+
+    ctx.restore();
+    this._dirty = false;
+  }
+}

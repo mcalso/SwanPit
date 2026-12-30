@@ -1396,6 +1396,7 @@ class SwarmRuntime:
             "provider": self.router.default_provider,
             "leaderboard": autopsy["leaderboard"],
             "system_pools": self.scheduler.build_system_pools_summary(),
+            "equity_curves": self.scheduler.build_equity_curves_snapshot(max_points=160),
             "desks": [
                 {
                     "agent_id": p.agent_id,
