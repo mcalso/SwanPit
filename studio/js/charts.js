@@ -1810,13 +1810,13 @@ export function getRaceColor(accountId, isCustom = false) {
 }
 
 export class EquityRaceChart {
-  constructor(canvas, { compact = true, onSelectAccount = null } = {}) {
+  constructor(canvas, { compact = true, hiddenAccounts = null, onSelectAccount = null } = {}) {
     this.canvas = canvas;
     this.ctx = canvas.getContext("2d");
     this.compact = Boolean(compact);
     this.onSelectAccount = onSelectAccount;
     this.series = [];
-    this.hiddenAccounts = new Set();
+    this.hiddenAccounts = hiddenAccounts instanceof Set ? hiddenAccounts : new Set();
     this.simBaseNs = 0;
     this.nowTsNs = 0;
     this.hoverX = null;
@@ -1829,19 +1829,8 @@ export class EquityRaceChart {
       const rect = this.canvas.getBoundingClientRect();
       this.hoverX = e.clientX - rect.left;
       this.hoverY = e.clientY - rect.top;
-      let hitAcct = null;
-      for (const hb of this._labelHitboxes) {
-        if (this.hoverX >= hb.x && this.hoverX <= hb.x + hb.w && this.hoverY >= hb.y && this.hoverY <= hb.y + hb.h) {
-          hitAcct = hb.accountId;
-          break;
-        }
-      }
-      this.hoverAccountId = hitAcct;
-      if (this.canvas.style) {
-        this.canvas.style.cursor = hitAcct !== null ? "pointer" : "crosshair";
-      }
+      this._refreshHoverHitbox();
       this._dirty = true;
-      this.render(true);
     });
 
     this.canvas.addEventListener?.("mouseleave", () => {
@@ -1850,7 +1839,6 @@ export class EquityRaceChart {
       this.hoverAccountId = null;
       if (this.canvas.style) this.canvas.style.cursor = "default";
       this._dirty = true;
-      this.render(true);
     });
 
     this.canvas.addEventListener?.("click", (e) => {
@@ -1867,7 +1855,25 @@ export class EquityRaceChart {
     });
   }
 
-  reset() {
+  _refreshHoverHitbox() {
+    if (this.hoverX === null || this.hoverY === null) {
+      this.hoverAccountId = null;
+      return;
+    }
+    let hitAcct = null;
+    for (const hb of this._labelHitboxes) {
+      if (this.hoverX >= hb.x && this.hoverX <= hb.x + hb.w && this.hoverY >= hb.y && this.hoverY <= hb.y + hb.h) {
+        hitAcct = hb.accountId;
+        break;
+      }
+    }
+    this.hoverAccountId = hitAcct;
+    if (this.canvas.style) {
+      this.canvas.style.cursor = hitAcct !== null ? "pointer" : "crosshair";
+    }
+  }
+
+  reset(clearHidden = false) {
     this.series = [];
     this.simBaseNs = 0;
     this.nowTsNs = 0;
@@ -1875,6 +1881,7 @@ export class EquityRaceChart {
     this.hoverY = null;
     this.hoverAccountId = null;
     this._labelHitboxes = [];
+    if (clearHidden) this.hiddenAccounts.clear();
     this._dirty = true;
   }
 
@@ -1962,19 +1969,32 @@ export class EquityRaceChart {
     let tMax = -Infinity;
     const prepared = [];
     for (const s of visible) {
-      const init = Math.max(1, Number(s.initial || 500_000));
+      const rawInit = Number(s.initial);
+      const init = Number.isFinite(rawInit) && rawInit > 0 ? rawInit : 500_000;
       const raw = Array.isArray(s.points) ? s.points : [];
       const norm = [];
       for (const pt of raw) {
-        const ts = Number(pt[0] || 0);
+        const rawTs = Number(pt[0]);
         const eq = Number(pt[1]);
-        if (!Number.isFinite(ts) || !Number.isFinite(eq)) continue;
+        if (!Number.isFinite(rawTs) || !Number.isFinite(eq)) continue;
+        // Prevent initial sim_ts_ns=0 registration snapshots from collapsing the X-axis when simBaseNs > 0
+        const ts = rawTs <= 0 && this.simBaseNs > 0 ? this.simBaseNs : rawTs;
         const pct = ((eq - init) / init) * 100;
-        norm.push([ts, pct]);
+        if (!Number.isFinite(pct)) continue;
+        if (norm.length && ts <= norm[norm.length - 1][0]) {
+          norm[norm.length - 1][1] = pct;
+        } else {
+          norm.push([ts, pct]);
+        }
         if (ts < tMin) tMin = ts;
         if (ts > tMax) tMax = ts;
       }
-      const curPct = Number.isFinite(Number(s.latestPnlPct))
+      const hasExplicitPct =
+        s.latestPnlPct !== null &&
+        s.latestPnlPct !== undefined &&
+        s.latestPnlPct !== "" &&
+        Number.isFinite(Number(s.latestPnlPct));
+      const curPct = hasExplicitPct
         ? Number(s.latestPnlPct)
         : norm.length
           ? norm[norm.length - 1][1]
@@ -2113,18 +2133,20 @@ export class EquityRaceChart {
 
     const tagH = this.compact ? 13 : 15;
     const minGap = tagH + 2;
-    const maxTags = Math.max(3, Math.floor(plotH / minGap));
+    const maxTags = Math.max(1, Math.min(sortedTags.length, Math.floor(plotH / minGap)));
     const shownTags = sortedTags.slice(0, maxTags);
-    const placedY = shownTags.map((item) => Math.max(padT + tagH / 2, Math.min(padT + plotH - tagH / 2, item.rawY)));
+    const minCenterY = padT + tagH / 2;
+    const maxY = Math.max(minCenterY, padT + plotH - tagH / 2);
+    const placedY = shownTags.map((item) => Math.max(minCenterY, Math.min(maxY, item.rawY)));
     for (let i = 1; i < placedY.length; i++) {
       if (placedY[i] - placedY[i - 1] < minGap) placedY[i] = placedY[i - 1] + minGap;
     }
-    const maxY = padT + plotH - tagH / 2;
     if (placedY.length && placedY[placedY.length - 1] > maxY) {
       placedY[placedY.length - 1] = maxY;
       for (let i = placedY.length - 2; i >= 0; i--) {
         if (placedY[i + 1] - placedY[i] < minGap) placedY[i] = placedY[i + 1] - minGap;
       }
+      if (placedY[0] < minCenterY) placedY[0] = minCenterY;
     }
 
     ctx.font = this.compact ? "bold 8.8px JetBrains Mono, monospace" : "bold 9.5px JetBrains Mono, monospace";
@@ -2159,7 +2181,8 @@ export class EquityRaceChart {
       ctx.fillStyle = s.eliminated ? "#f43f5e" : s.color;
       ctx.fillRect(tagX, boxY, 3, tagH);
 
-      const pctStr = s.eliminated ? "LIQ" : `${s.curPct >= 0 ? "+" : ""}${s.curPct.toFixed(1)}%`;
+      const dispPct = Math.abs(s.curPct) < 0.05 ? 0 : s.curPct;
+      const pctStr = s.eliminated ? "LIQ" : `${dispPct >= 0 ? "+" : ""}${dispPct.toFixed(1)}%`;
       const pctW = ctx.measureText(pctStr).width;
       const nameMaxW = Math.max(24, tagW - pctW - 12);
       let nameTxt = s.shortTag ? `${s.label}·${s.shortTag}` : s.label;
@@ -2256,6 +2279,9 @@ export class EquityRaceChart {
     }
 
     ctx.restore();
+    if (this.hoverX !== null && this.hoverY !== null) {
+      this._refreshHoverHitbox();
+    }
     this._dirty = false;
   }
 }

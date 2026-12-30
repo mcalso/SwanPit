@@ -2098,16 +2098,20 @@ html, body {
   padding: 12px 14px;
   flex: 1;
   min-height: 0;
+  overflow-y: auto;
 }
 .race-legend-wrap {
   display: flex;
   flex-direction: column;
   gap: 5px;
+  flex-shrink: 0;
 }
 .race-legend-bar {
   display: flex;
   flex-wrap: wrap;
   gap: 6px;
+  max-height: 96px;
+  overflow-y: auto;
 }
 .race-legend-chip {
   display: inline-flex;
@@ -2154,7 +2158,8 @@ html, body {
 }
 .race-modal-canvas-wrap {
   position: relative;
-  height: 410px;
+  flex: 1 1 360px;
+  min-height: 240px;
   width: 100%;
   background: #060a11;
   border: 1px solid var(--border);

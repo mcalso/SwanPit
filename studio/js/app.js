@@ -110,15 +110,21 @@ const TRADER_STYLE_PRESETS = {
 
 const $ = (id) => document.getElementById(id);
 
+const sharedRaceHiddenAccounts = new Set();
 const kline = new KlineChart($("klineCanvas"));
 const depthCurve = new CumulativeDepthChart($("depthCanvas"));
 const heatmap = new DepthHeatmapChart($("depthCanvas"));
 const equityRace = $("raceCanvas")
-  ? new EquityRaceChart($("raceCanvas"), { compact: true, onSelectAccount: (acctId) => openDeskDetailModal(acctId) })
+  ? new EquityRaceChart($("raceCanvas"), {
+      compact: true,
+      hiddenAccounts: sharedRaceHiddenAccounts,
+      onSelectAccount: (acctId) => openDeskDetailModal(acctId),
+    })
   : null;
 const raceModalChart = $("raceModalCanvas")
   ? new EquityRaceChart($("raceModalCanvas"), {
       compact: false,
+      hiddenAccounts: sharedRaceHiddenAccounts,
       onSelectAccount: (acctId) => {
         closeRaceModal();
         openDeskDetailModal(acctId);
@@ -132,6 +138,9 @@ const state = {
   liveModeAvailable: true,
   depthView: "curve", // curve | heatmap | race
   raceIncludeWhale: false,
+  _raceSyncTimerId: null,
+  _raceLegendHover: false,
+  _raceLegendPointerDown: false,
   ws: null,
   reconnectTimerId: null,
   connState: "connecting", // connecting | live | reconnecting | replay
@@ -147,8 +156,10 @@ const state = {
   whaleProgram: { active: false },
   scenarios: [],
   historicalState: null,
+  historicalPendingStart: false,
   historicalFacts: [],
   pendingExitReplayResume: false,
+  replayPauseEpoch: 0,
   simBaseNs: null,
   lastSimTsNs: 0,
   tradeCount: 0,
@@ -315,8 +326,8 @@ function resetVisualState({ keepCustomDesks = false } = {}) {
   kline.reset();
   depthCurve.reset();
   heatmap.reset();
-  equityRace?.reset();
-  raceModalChart?.reset();
+  equityRace?.reset(!keepCustomDesks);
+  raceModalChart?.reset(false);
   state.simBaseNs = null;
   state.lastSimTsNs = 0;
   state.tradeCount = 0;
@@ -1471,7 +1482,7 @@ function buildRaceSeries() {
   return out;
 }
 
-function renderRaceModalLegend(seriesList) {
+function renderRaceModalLegend(seriesList, { forceReorder = false } = {}) {
   const box = $("raceModalLegend");
   const leaderEl = $("raceLeaderBadge");
   if (!box) return;
@@ -1482,27 +1493,77 @@ function renderRaceModalLegend(seriesList) {
   if (leaderEl) {
     const top = sorted.find((s) => !s.eliminated);
     if (top) {
-      leaderEl.textContent = `${t("raceLeaderPrefix")}: ${top.label} ${top.latestPnlPct >= 0 ? "+" : ""}${top.latestPnlPct.toFixed(2)}%`;
+      const topPct = Math.abs(top.latestPnlPct) < 0.005 ? 0 : top.latestPnlPct;
+      leaderEl.textContent = `${t("raceLeaderPrefix")}: ${top.label} ${topPct >= 0 ? "+" : ""}${topPct.toFixed(2)}%`;
       leaderEl.classList.remove("hidden");
     } else {
       leaderEl.classList.add("hidden");
     }
   }
-  box.innerHTML = sorted
-    .map((s) => {
-      const hidden = raceModalChart?.hiddenAccounts.has(s.accountId);
-      const pnlTxt = s.eliminated ? t("stDead") : `${s.latestPnlPct >= 0 ? "+" : ""}${s.latestPnlPct.toFixed(2)}%`;
-      const pnlCls = s.eliminated ? "down" : s.latestPnlPct >= 0 ? "up" : "down";
+
+  // Keyed in-place reconciliation prevents mousedown->mouseup click drops on 44-100Hz account_state updates!
+  const existingByAcct = new Map();
+  const existingOrder = [];
+  for (const child of Array.from(box.children)) {
+    const acct = Number(child.dataset?.raceToggle);
+    if (Number.isFinite(acct)) {
+      existingByAcct.set(acct, child);
+      existingOrder.push(acct);
+    }
+  }
+  const byAcct = new Map(sorted.map((s) => [Number(s.accountId), s]));
+  const holdOrder = !forceReorder && (state._raceLegendHover || state._raceLegendPointerDown);
+  const displayList = holdOrder
+    ? [
+        ...existingOrder.map((id) => byAcct.get(id)).filter(Boolean),
+        ...sorted.filter((s) => !existingByAcct.has(Number(s.accountId))),
+      ]
+    : sorted;
+
+  const activeIds = new Set(displayList.map((s) => Number(s.accountId)));
+  for (const [acct, el] of existingByAcct.entries()) {
+    if (!activeIds.has(acct)) el.remove();
+  }
+
+  for (let i = 0; i < displayList.length; i++) {
+    const s = displayList[i];
+    const acct = Number(s.accountId);
+    const hidden = sharedRaceHiddenAccounts.has(acct);
+    const dispPct = Math.abs(s.latestPnlPct) < 0.005 ? 0 : s.latestPnlPct;
+    const pnlTxt = s.eliminated ? t("stDead") : `${dispPct >= 0 ? "+" : ""}${dispPct.toFixed(2)}%`;
+    const pnlCls = s.eliminated ? "down" : dispPct >= 0 ? "up" : "down";
+    let chip = existingByAcct.get(acct);
+    if (!chip) {
+      chip = document.createElement("div");
+      chip.dataset.raceToggle = String(acct);
       const tagHtml = s.shortTag ? `<span class="prov-pill prov-real">${escHtml(s.shortTag)}</span>` : "";
-      return `<div class="race-legend-chip${hidden ? " is-muted" : ""}${s.eliminated ? " is-dead" : ""}" data-race-toggle="${s.accountId}">
-        <span class="race-swatch" style="background:${escHtml(s.color)}"></span>
-        <span>${escHtml(s.label)}</span>
-        ${tagHtml}
-        <span class="${pnlCls}">${escHtml(pnlTxt)}</span>
-        <button type="button" class="race-inspect-btn" data-race-inspect="${s.accountId}" title="${escHtml(t("lbRowTip"))}">🔍</button>
-      </div>`;
-    })
-    .join("");
+      chip.innerHTML = `<span class="race-swatch" style="background:${escHtml(s.color)}"></span><span class="race-chip-name">${escHtml(s.label)}</span>${tagHtml}<span class="race-chip-pnl ${pnlCls}">${escHtml(pnlTxt)}</span><button type="button" class="race-inspect-btn" data-race-inspect="${acct}" title="${escHtml(t("lbRowTip"))}">🔍</button>`;
+      box.appendChild(chip);
+    } else {
+      const nameEl = chip.querySelector(".race-chip-name");
+      if (nameEl && nameEl.textContent !== s.label) nameEl.textContent = s.label;
+      const pnlEl = chip.querySelector(".race-chip-pnl");
+      if (pnlEl) {
+        pnlEl.className = `race-chip-pnl ${pnlCls}`;
+        pnlEl.textContent = pnlTxt;
+      }
+    }
+    chip.className = `race-legend-chip${hidden ? " is-muted" : ""}${s.eliminated ? " is-dead" : ""}`;
+    if (!holdOrder) {
+      const curAtSlot = box.children[i];
+      if (curAtSlot !== chip) box.insertBefore(chip, curAtSlot || null);
+    }
+  }
+}
+
+function scheduleEquityRaceSync() {
+  const modalOpen = Boolean($("raceModal") && !$("raceModal").classList.contains("hidden"));
+  if (state.depthView !== "race" && !modalOpen) return;
+  if (state._raceSyncTimerId !== null) return;
+  state._raceSyncTimerId = setTimeout(() => {
+    state._raceSyncTimerId = null;
+    syncEquityRaceCharts(false);
+  }, 150);
 }
 
 function syncEquityRaceCharts(forceRender = false) {
@@ -1517,7 +1578,7 @@ function syncEquityRaceCharts(forceRender = false) {
   }
   if (raceModalChart && modalOpen) {
     raceModalChart.setSeries(series, baseNs, nowNs);
-    renderRaceModalLegend(series);
+    renderRaceModalLegend(series, { forceReorder: forceRender });
     if (forceRender) raceModalChart.render(true);
   }
 }
@@ -1589,6 +1650,7 @@ function ingestEvent(type, data, isFastForward = false) {
   }
 
   if (type === "session_restored") {
+    state.historicalPendingStart = false;
     resetVisualState();
     ingestEvent("init_state", data, false);
     showStudioToast(`✓ ${t("msgLiveRestored")}`, "warn");
@@ -1778,17 +1840,27 @@ function ingestEvent(type, data, isFastForward = false) {
     }
     state.historicalFacts = Array.isArray(data.historical_facts) ? data.historical_facts.slice(-40) : [];
     const hasServerMarkers = Array.isArray(data.kline_markers);
+    const mergedLog = [];
     for (const w of data.recent_wires || []) {
-      if (hasServerMarkers) {
-        const isAmb = Boolean(w.is_ambient) || (Number(w.wire_id) || 0) >= 900000;
-        pushWireLog(isAmb ? "" : "wire-card", isAmb ? `AMBIENT #${w.wire_id || ""}` : `WIRE #${w.wire_id || ""}`, w.sim_ts_ns, String(w.text || ""));
-      } else {
-        ingestEvent("wire_bulletin", w, true);
-      }
+      mergedLog.push({ kind: "wire", ts: Number(w.sim_ts_ns || 0), ord: 0, item: w });
     }
     if (!$("chkHistBlind")?.checked) {
       for (const fact of state.historicalFacts) {
-        renderHistoricalFactCard(fact);
+        mergedLog.push({ kind: "fact", ts: Number(fact.sim_ts_ns || 0), ord: 1, item: fact });
+      }
+    }
+    mergedLog.sort((a, b) => (a.ts !== b.ts ? a.ts - b.ts : a.ord - b.ord));
+    for (const entry of mergedLog) {
+      if (entry.kind === "wire") {
+        const w = entry.item;
+        if (hasServerMarkers) {
+          const isAmb = Boolean(w.is_ambient) || (Number(w.wire_id) || 0) >= 900000;
+          pushWireLog(isAmb ? "" : "wire-card", isAmb ? `AMBIENT #${w.wire_id || ""}` : `WIRE #${w.wire_id || ""}`, w.sim_ts_ns, String(w.text || ""));
+        } else {
+          ingestEvent("wire_bulletin", w, true);
+        }
+      } else {
+        renderHistoricalFactCard(entry.item);
       }
     }
     return;
@@ -1852,6 +1924,7 @@ function ingestEvent(type, data, isFastForward = false) {
   }
 
   if (type === "cmd_error") {
+    state.historicalPendingStart = false;
     const msg = data.code === "PAUSED" ? t("msgPausedBlocked") : String(data.error || "Command rejected");
     showStudioToast(`⚠ ${msg}`, data.code === "PAUSED" ? "warn" : "err");
     pushWireLog("wire-card", "SYSTEM GUARD", state.lastSimTsNs, msg);
@@ -2038,6 +2111,11 @@ function ingestEvent(type, data, isFastForward = false) {
       d.pnl_pct = ((d.equity_usd - d.initial) / d.initial) * 100;
       d.position_qty = Number(data.position_qty || 0);
       d.eliminated = Boolean(data.is_eliminated);
+      if (d.eliminated && !wasElim && !d.eliminated_ts_ns) {
+        d.eliminated_ts_ns = Number(data.sim_ts_ns || state.lastSimTsNs || 0);
+      } else if (!d.eliminated && wasElim) {
+        d.eliminated_ts_ns = 0;
+      }
       if (typeof data.respawn_count === "number") {
         d.respawn_count = data.respawn_count;
       } else if (d.is_system_pool && wasElim && !d.eliminated) {
@@ -2064,7 +2142,7 @@ function ingestEvent(type, data, isFastForward = false) {
       recordLocalEquitySample(d, data.sim_ts_ns);
       if (!isFastForward) {
         scheduleLeaderboardRender();
-        syncEquityRaceCharts(false);
+        scheduleEquityRaceSync();
         if (state.mode === "replay" && state.inspectedDeskAccountId === d.account_id) {
           renderDeskDetailModal(buildLocalDeskDetail(d.account_id));
         }
@@ -2107,6 +2185,7 @@ function ingestEvent(type, data, isFastForward = false) {
   }
 
   if (type === "historical_reset") {
+    state.historicalPendingStart = false;
     resetVisualState({ keepCustomDesks: true });
     if (data.historical_state) {
       state.historicalState = data.historical_state;
@@ -2123,6 +2202,7 @@ function ingestEvent(type, data, isFastForward = false) {
   }
 
   if (type === "historical_state") {
+    state.historicalPendingStart = false;
     const wasActive = Boolean(state.historicalState?.active);
     state.historicalState = data;
     if (data && (data.active || wasActive) && typeof data.paused === "boolean") {
@@ -2273,7 +2353,8 @@ function connectLiveWS() {
     pill.className = "pill pill-live";
     if (state.pendingExitReplayResume) {
       state.pendingExitReplayResume = false;
-      sendGodCmd({ cmd: "exit_replay_resume" });
+      state.replayPauseEpoch += 1;
+      sendGodCmd({ cmd: "exit_replay_resume", replay_epoch: state.replayPauseEpoch });
     }
   };
 
@@ -2477,7 +2558,7 @@ function renderScenarioSelector() {
       const wCnt = Number(sc.wire_count || (sc.wires || []).length || 0);
       const wTag = wCnt ? (isZh ? ` · ${wCnt}条` : ` · ${wCnt}w`) : "";
       const meta = blind ? `${days}d${wTag}` : `${Number(dd).toFixed(0)}%${wTag}`;
-      return `<option value="${escHtml(sc.id)}">${escHtml(title)} (${meta})</option>`;
+      return `<option value="${escHtml(sc.id)}">${escHtml(title)} (${escHtml(meta)})</option>`;
     })
     .join("");
   if (prevVal && state.scenarios.some((s) => s.id === prevVal)) {
@@ -2517,7 +2598,7 @@ function renderScenarioBriefStrip() {
     : (sc.microstructure_lesson_en || sc.microstructure_lesson_zh || "");
 
   const line = blind
-    ? `${t("dossierLessonLbl")}: ${lesson || arch}`
+    ? `${t("dossierLessonLbl")}: ${lesson || archFull}`
     : summary && lesson
       ? `${summary} · ${t("dossierLessonLbl")}: ${lesson}`
       : summary || lesson;
@@ -2554,6 +2635,7 @@ function jumpOrStartHistoricalBar(scenarioId, barIdx) {
   if (state.historicalState?.active && state.historicalState.scenario_id === scenarioId) {
     sendGodCmd({ cmd: "historical_control", action: "jump", value: barStr });
   } else {
+    state.historicalPendingStart = true;
     sendGodCmd({
       cmd: "start_historical",
       scenario_id: scenarioId,
@@ -2728,15 +2810,25 @@ function switchMode(newMode) {
 
   let flushDelayMs = 0;
   if (newMode === "replay") {
+    state.pendingExitReplayResume = false;
     const wantAutoPause = Boolean($("chkReplayAutoPause")?.checked);
-    // Stop active Historical Arena sandbox OR auto-pause Live Theatre BEFORE closing WS!
-    if (prevMode === "historical" && state.historicalState?.active) {
-      sendGodCmd({ cmd: "historical_control", action: "stop", keep_live_paused: wantAutoPause });
+    const hasActiveHist = prevMode === "historical" && (state.historicalState?.active || state.historicalPendingStart);
+    // Stop active Historical Arena sandbox OR auto-pause Live Theatre (even from idle Historical tab!) BEFORE closing WS
+    if (hasActiveHist) {
+      state.replayPauseEpoch += 1;
+      sendGodCmd({
+        cmd: "historical_control",
+        action: "stop",
+        keep_live_paused: wantAutoPause,
+        replay_epoch: state.replayPauseEpoch,
+      });
       state.historicalState = { active: false };
+      state.historicalPendingStart = false;
       state.pendingExitReplayResume = wantAutoPause;
       flushDelayMs = 80;
-    } else if (prevMode === "live" && wantAutoPause && state.ws?.readyState === WebSocket.OPEN) {
-      sendGodCmd({ cmd: "enter_replay_pause" });
+    } else if (wantAutoPause && state.ws?.readyState === WebSocket.OPEN) {
+      state.replayPauseEpoch += 1;
+      sendGodCmd({ cmd: "enter_replay_pause", replay_epoch: state.replayPauseEpoch });
       state.pendingExitReplayResume = true;
       flushDelayMs = 60;
       showStudioToast(`⏸ ${t("msgReplayPausedLive")}`, "warn");
@@ -2783,7 +2875,8 @@ function switchMode(newMode) {
   // Switching between live <-> historical keeps the live WS alive!
   if (newMode === "historical") {
     fetchScenarios();
-  } else if (prevMode === "historical" && state.historicalState?.active) {
+  } else if (prevMode === "historical" && (state.historicalState?.active || state.historicalPendingStart)) {
+    state.historicalPendingStart = false;
     sendGodCmd({ cmd: "historical_control", action: "stop" });
   }
 
@@ -3333,9 +3426,22 @@ function bindEvents() {
   }
   if ($("chkHistBlind")) {
     $("chkHistBlind").onchange = () => {
+      const isBlind = Boolean($("chkHistBlind").checked);
       renderScenarioSelector();
+      // Synchronize already-rendered human-only historical fact cards in Wire & Risk Log
+      const tabWire = $("tabWire");
+      if (tabWire) {
+        const existingFacts = tabWire.querySelectorAll(".fact-card");
+        if (isBlind) {
+          existingFacts.forEach((el) => el.classList.add("hidden"));
+        } else if (existingFacts.length > 0) {
+          existingFacts.forEach((el) => el.classList.remove("hidden"));
+        } else if (state.historicalFacts.length > 0) {
+          for (const fact of state.historicalFacts) renderHistoricalFactCard(fact);
+        }
+      }
       if (state.historicalState?.active) {
-        sendGodCmd({ cmd: "historical_control", action: "blind_mode", value: $("chkHistBlind").checked });
+        sendGodCmd({ cmd: "historical_control", action: "blind_mode", value: isBlind });
       }
     };
   }
@@ -3343,6 +3449,7 @@ function bindEvents() {
     $("btnHistStart").onclick = () => {
       const sid = $("selScenario")?.value;
       if (!sid) return;
+      state.historicalPendingStart = true;
       sendGodCmd({
         cmd: "start_historical",
         scenario_id: sid,
@@ -3476,7 +3583,24 @@ function bindEvents() {
     $("btnCloseRaceModal").onclick = () => closeRaceModal();
   }
   if ($("raceModalLegend")) {
-    $("raceModalLegend").onclick = (e) => {
+    const leg = $("raceModalLegend");
+    leg.addEventListener("mouseenter", () => {
+      state._raceLegendHover = true;
+    });
+    leg.addEventListener("mouseleave", () => {
+      state._raceLegendHover = false;
+      if (!state._raceLegendPointerDown) syncEquityRaceCharts(false);
+    });
+    leg.addEventListener("pointerdown", () => {
+      state._raceLegendPointerDown = true;
+    });
+    window.addEventListener("pointerup", () => {
+      if (state._raceLegendPointerDown) {
+        state._raceLegendPointerDown = false;
+        if (!state._raceLegendHover) syncEquityRaceCharts(false);
+      }
+    });
+    leg.onclick = (e) => {
       const inspBtn = e.target.closest("[data-race-inspect]");
       if (inspBtn) {
         e.stopPropagation();
@@ -3485,8 +3609,12 @@ function bindEvents() {
         return;
       }
       const chip = e.target.closest("[data-race-toggle]");
-      if (chip && raceModalChart) {
-        raceModalChart.toggleAccount(Number(chip.dataset.raceToggle));
+      if (chip) {
+        const acctId = Number(chip.dataset.raceToggle);
+        if (sharedRaceHiddenAccounts.has(acctId)) sharedRaceHiddenAccounts.delete(acctId);
+        else sharedRaceHiddenAccounts.add(acctId);
+        equityRace && (equityRace._dirty = true);
+        raceModalChart && (raceModalChart._dirty = true);
         syncEquityRaceCharts(true);
       }
     };

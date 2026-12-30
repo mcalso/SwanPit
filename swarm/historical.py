@@ -351,11 +351,24 @@ class HistoricalScenarioRunner:
                 await self._on_state_broadcast(state)
             return state
 
-    async def stop(self) -> dict[str, Any]:
+    async def stop(
+        self,
+        *,
+        skip_exchange_commands: bool = False,
+        suppress_broadcast: bool = False,
+    ) -> dict[str, Any]:
         async with self._lock:
-            return await self._stop_locked()
+            return await self._stop_locked(
+                skip_exchange_commands=skip_exchange_commands,
+                suppress_broadcast=suppress_broadcast,
+            )
 
-    async def _stop_locked(self) -> dict[str, Any]:
+    async def _stop_locked(
+        self,
+        *,
+        skip_exchange_commands: bool = False,
+        suppress_broadcast: bool = False,
+    ) -> dict[str, Any]:
         self._jump_epoch += 1
         await self._cancel_task()
         was_active = self.active
@@ -368,15 +381,16 @@ class HistoricalScenarioRunner:
         self._fired_facts.clear()
         if self._on_mode_change:
             self._on_mode_change(False)
-        if was_paused:
-            await self._set_exchange_paused(False)
-        if was_active and self.client.is_connected:
-            try:
-                await self.client.set_external_index(0, 0, 0, 0)
-            except OSError:
-                pass
+        if not skip_exchange_commands:
+            if was_paused:
+                await self._set_exchange_paused(False)
+            if was_active and self.client.is_connected:
+                try:
+                    await self.client.set_external_index(0, 0, 0, 0)
+                except OSError:
+                    pass
         state = self.public_state()
-        if self._on_state_broadcast:
+        if self._on_state_broadcast and not suppress_broadcast:
             await self._on_state_broadcast(state)
         return state
 
@@ -393,11 +407,21 @@ class HistoricalScenarioRunner:
             except OSError:
                 pass
 
-    async def control(self, action: str, value: Any = None) -> dict[str, Any]:
+    async def control(
+        self,
+        action: str,
+        value: Any = None,
+        *,
+        skip_exchange_commands: bool = False,
+        suppress_broadcast: bool = False,
+    ) -> dict[str, Any]:
         act = str(action or "").strip().lower()
         async with self._lock:
             if act == "stop":
-                return await self._stop_locked()
+                return await self._stop_locked(
+                    skip_exchange_commands=skip_exchange_commands,
+                    suppress_broadcast=suppress_broadcast,
+                )
             if not self.active or self.bundle is None:
                 return self.public_state()
 

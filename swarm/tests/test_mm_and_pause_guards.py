@@ -55,8 +55,10 @@ class _FakeClient:
     async def inject_shock(self, shock_id: int, headline: str) -> None:
         self.shocks.append((shock_id, headline))
 
-    async def clock_control(self, cmd: ClockCommand, mode: ClockMode, **kwargs) -> None:
-        self.clock_cmds.append((cmd, mode))
+    async def clock_control(
+        self, command: ClockCommand = ClockCommand.Resume, clock_mode: ClockMode = ClockMode.RealtimeTheatre, **kwargs
+    ) -> None:
+        self.clock_cmds.append((command, clock_mode))
 
     async def register_account(self, *args, **kwargs) -> None:
         pass
@@ -1113,6 +1115,38 @@ console.log('EQUITY_CHART_OK', ops.length);
             self.assertAlmostEqual(d3["position_qty"], 0.0, places=3)
             self.assertEqual(d3["avg_entry_price"], 0.0)
 
+            # 5. Zero-qty TradeEvent MUST be ignored (never corrupts fills or closed_trades!)
+            fills_before = d3["fills"]
+            closed_before = d3["closed_trades"]
+            await rt.scheduler.handle_exchange_event(
+                MsgType.TradeEvent,
+                TradeEvent(
+                    seq_no=5, sim_ts_ns=1_200_000_000, trade_id=4,
+                    price=10_010 * PRICE_SCALE, qty=0,
+                    maker_order_id=7, taker_order_id=8,
+                    maker_acct=10, taker_acct=20, aggressor_side=Side.Buy, flags=0,
+                ),
+            )
+            d4 = rt.scheduler.build_desk_detail(account_id=10)
+            assert d4 is not None
+            self.assertEqual(d4["fills"], fills_before)
+            self.assertEqual(d4["closed_trades"], closed_before)
+
+            # 6. System pool (_build_system_pool_detail) flat position MUST return avg_entry_price == 0.0
+            hw = rt.scheduler.system_pools[99]
+            hw._sim_avg_entry = 12_345.0
+            await rt.scheduler.handle_exchange_event(
+                MsgType.AccountStateEvent,
+                AccountStateEvent(
+                    seq_no=6, sim_ts_ns=1_250_000_000, account_id=99, is_eliminated=False, role_flags=0,
+                    wallet_balance=25_000_000 * QUOTE_SCALE, position_qty=0, entry_notional=0,
+                    unrealized_pnl=0, open_order_margin=0, liq_price=0, realized_fee_total=0,
+                ),
+            )
+            d_hw = rt.scheduler.build_desk_detail(account_id=99)
+            assert d_hw is not None
+            self.assertEqual(d_hw["avg_entry_price"], 0.0)
+
         asyncio.run(_run())
 
     def test_live_historical_sandbox_lossless_isolation_and_replay_autopause(self) -> None:
@@ -1292,6 +1326,14 @@ console.log('EQUITY_CHART_OK', ops.length);
                     open_order_margin=0, liq_price=0, realized_fee_total=0,
                 ),
             )
+            await rt.scheduler.handle_exchange_event(
+                MsgType.AccountStateEvent,
+                AccountStateEvent(
+                    seq_no=4, sim_ts_ns=2_800_000_000, account_id=99, is_eliminated=True, role_flags=0,
+                    wallet_balance=0, position_qty=0, entry_notional=0, unrealized_pnl=0,
+                    open_order_margin=0, liq_price=0, realized_fee_total=0,
+                ),
+            )
             resp = await rt.handle_god_command({"cmd": "get_state"})
             assert resp is not None
             return resp["data"]
@@ -1303,6 +1345,7 @@ console.log('EQUITY_CHART_OK', ops.length);
         self.assertIn("99", curves)
         self.assertGreaterEqual(len(curves["30"]["points"]), 2)
         self.assertEqual(curves["34"]["eliminated_ts_ns"], 2_500_000_000)
+        self.assertEqual(curves["99"]["eliminated_ts_ns"], 2_800_000_000)
 
         # Verify DOM markup + headless Node.js EquityRaceChart multi-series rendering + collision-free hitboxes
         html = (REPO_ROOT / "studio" / "index.html").read_text(encoding="utf-8")
@@ -1334,20 +1377,26 @@ const mockCanvas = {{
   getBoundingClientRect() {{ return {{ left: 0, top: 0, width: 720, height: 220 }}; }},
   addEventListener() {{}},
 }};
-const race = new EquityRaceChart(mockCanvas, {{ compact: true }});
+const sharedHidden = new Set();
+const race = new EquityRaceChart(mockCanvas, {{ compact: true, hiddenAccounts: sharedHidden }});
+const raceModal = new EquityRaceChart(mockCanvas, {{ compact: false, hiddenAccounts: sharedHidden }});
 race.setSeries([
-  {{ accountId: 30, label: "Whale-Predator", shortTag: "", color: getRaceColor(30), initial: 4000000, points: [[1e9, 4000000, 0], [5e9, 4240000, 10]], latestPnlPct: 6.0, eliminated: false, eliminatedTsNs: 0, isCustom: false }},
-  {{ accountId: 40, label: "DeepSeek-1", shortTag: "DS", color: getRaceColor(40, true), initial: 500000, points: [[1e9, 500000, 0], [5e9, 545000, 5]], latestPnlPct: 9.0, eliminated: false, eliminatedTsNs: 0, isCustom: true }},
+  {{ accountId: 30, label: "Whale-Predator", shortTag: "", color: getRaceColor(30), initial: 4000000, points: [[0, 4000000, 0], [1e9, 4000000, 0], [5e9, 4240000, 10]], latestPnlPct: null, eliminated: false, eliminatedTsNs: 0, isCustom: false }},
+  {{ accountId: 40, label: "DeepSeek-1", shortTag: "DS", color: getRaceColor(40, true), initial: NaN, points: [[1e9, 500000, 0], [5e9, 499900, 0]], latestPnlPct: -0.02, eliminated: false, eliminatedTsNs: 0, isCustom: true }},
   {{ accountId: 34, label: "Degen-15x", shortTag: "", color: getRaceColor(34), initial: 150000, points: [[1e9, 150000, 0], [3e9, 0, 0]], latestPnlPct: -100.0, eliminated: true, eliminatedTsNs: 3e9, isCustom: false }},
 ], 1e9, 5e9);
 race.hoverX = 300;
 race.render(true);
 if (race._labelHitboxes.length !== 3) throw new Error('Expected 3 label hitboxes, got ' + race._labelHitboxes.length);
 if (!ops.some(o => o.includes('LIQ'))) throw new Error('Missing LIQ tag in race chart');
-// Verify toggleAccount hides a series cleanly
-race.toggleAccount(34);
+if (ops.some(o => o.includes('-0.0%'))) throw new Error('Found ugly -0.0% label');
+if (!ops.some(o => o.includes('+6.0%'))) throw new Error('latestPnlPct:null should fall back to +6.0% curve tail');
+// Verify shared hiddenAccounts syncs across inline & modal charts, and reset(true) clears it!
+raceModal.toggleAccount(34);
 race.render(true);
-if (race._labelHitboxes.length !== 2) throw new Error('toggleAccount failed');
+if (race._labelHitboxes.length !== 2) throw new Error('Shared hiddenAccounts toggle failed');
+race.reset(true);
+if (sharedHidden.size !== 0) throw new Error('reset(true) did not clear shared hiddenAccounts');
 console.log('EQUITY_RACE_OK', ops.length);
 """
         proc = subprocess.run(
@@ -1358,6 +1407,114 @@ console.log('EQUITY_RACE_OK', ops.length);
             check=True,
         )
         self.assertIn("EQUITY_RACE_OK", proc.stdout)
+
+    def test_review_hardening_sandbox_rollback_reset_order_and_replay_epoch(self) -> None:
+        from unittest.mock import AsyncMock, patch
+
+        # 1. Verify P0 #3 fix (no undefined `arch` variable) & crisis_05 wire[3] bar alignment
+        app_js = (REPO_ROOT / "studio" / "js" / "app.js").read_text(encoding="utf-8")
+        self.assertNotIn("lesson || arch}", app_js)
+        self.assertIn("lesson || archFull}", app_js)
+        c5 = json.loads((REPO_ROOT / "scenarios" / "crisis_05_2025_1011.json").read_text(encoding="utf-8"))
+        self.assertEqual(c5["wires"][3]["bar_idx"], 755)
+        self.assertEqual(c5["wires"][3]["rel_min"], 3775.0)
+
+        # 2. Verify P1 #4 (historical_reset emitted BEFORE opening-bar wire/fact) & P1 #5 (replay_epoch + non-sandbox pause)
+        rt = SwarmRuntime(provider="demo", enable_ws=False, isolate_historical_sandbox=False)
+        fake = _FakeClient()
+        rt.client = fake  # type: ignore[assignment]
+        rt.scheduler.client = fake  # type: ignore[assignment]
+        rt.historical.client = fake  # type: ignore[assignment]
+        events_order: list[str] = []
+
+        orig_broadcast = rt._broadcast_ui
+
+        async def _capture_ui(ev_type: str, data: dict) -> None:
+            events_order.append(ev_type)
+            await orig_broadcast(ev_type, data)
+
+        rt._broadcast_ui = _capture_ui  # type: ignore[method-assign]
+
+        orig_fact = rt._broadcast_historical_wire_fact
+
+        async def _capture_fact(fact: dict) -> None:
+            events_order.append("historical_wire_fact")
+            await orig_fact(fact)
+
+        rt.historical._on_wire_fact = _capture_fact  # type: ignore[assignment]
+
+        async def _run() -> None:
+            res = await rt.handle_god_command(
+                {
+                    "cmd": "start_historical",
+                    "scenario_id": "crisis_05_2025_1011",
+                    "start_offset": "826",
+                    "speed": 12.0,
+                    "auto_slowmo": False,
+                }
+            )
+            assert res is not None and res["type"] == "historical_state"
+            for _ in range(25):
+                if "historical_wire_fact" in events_order:
+                    break
+                await asyncio.sleep(0.02)
+            self.assertIn("historical_reset", events_order)
+            self.assertIn("historical_wire_fact", events_order)
+            self.assertLess(
+                events_order.index("historical_reset"),
+                events_order.index("historical_wire_fact"),
+                f"historical_reset fired AFTER opening bar fact! order={events_order}",
+            )
+
+            # Non-sandbox enter_replay_pause while historical is active MUST stop historical AND pause Live!
+            ack_p = await rt.handle_god_command({"cmd": "enter_replay_pause", "replay_epoch": 1})
+            assert ack_p is not None
+            self.assertTrue(ack_p["is_paused"])
+            self.assertTrue(ack_p["paused_for_replay"])
+            self.assertFalse(rt.historical.active)
+
+            # Exit replay resume with epoch=2 -> resumes Live!
+            ack_r = await rt.handle_god_command({"cmd": "exit_replay_resume", "replay_epoch": 2})
+            assert ack_r is not None
+            self.assertTrue(ack_r["resumed"])
+            self.assertFalse(ack_r["is_paused"])
+
+            # Stale late enter_replay_pause from old socket (epoch=1 < 2) MUST be ignored!
+            ack_stale = await rt.handle_god_command({"cmd": "enter_replay_pause", "replay_epoch": 1})
+            assert ack_stale is not None
+            self.assertTrue(ack_stale.get("stale"))
+            self.assertFalse(rt.scheduler.is_paused)
+
+            # 3. Verify P0 #1 rollback: if historical.start() fails after sandbox creation, rollback runs!
+            teardown_called = False
+
+            async def _fake_ensure() -> bool:
+                rt._hist_sandbox = object()  # type: ignore[assignment]
+                rt._in_historical_sandbox = True
+                return True
+
+            async def _fake_teardown(**_kw) -> tuple[bool, bool]:
+                nonlocal teardown_called
+                teardown_called = True
+                rt._hist_sandbox = None
+                rt._in_historical_sandbox = False
+                return True, False
+
+            with (
+                patch.object(rt, "_ensure_historical_sandbox_locked", side_effect=_fake_ensure),
+                patch.object(rt, "_teardown_historical_sandbox_locked", side_effect=_fake_teardown),
+                patch.object(rt.historical, "start", new=AsyncMock(side_effect=OSError("sandbox pipe broke"))),
+            ):
+                err_res = await rt.handle_god_command(
+                    {"cmd": "start_historical", "scenario_id": "crisis_05_2025_1011"}
+                )
+            assert err_res is not None
+            self.assertEqual(err_res["type"], "cmd_error")
+            self.assertTrue(teardown_called, "Failed historical.start() did not roll back newly created sandbox!")
+            self.assertFalse(rt._in_historical_sandbox)
+            self.assertIsNone(rt._hist_sandbox)
+
+        asyncio.run(_run())
 
 
 if __name__ == "__main__":

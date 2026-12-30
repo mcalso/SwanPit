@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import atexit
+import ctypes
 from dataclasses import dataclass
 import json
 import math
@@ -58,6 +59,31 @@ _BOTS_BIN = os.path.join(_REPO_ROOT, "build", "swanpit-bots")
 
 _SANDBOX_PROCS: set[subprocess.Popen[Any]] = set()
 _SANDBOX_TMPDIRS: set[str] = set()
+_SANDBOX_SHMS: set[str] = set()
+_GLOBAL_SANDBOX_SEQ: int = 0
+
+
+def _unlink_shm_sync(shm_name: str) -> None:
+    """Defensively unlinks POSIX shared memory and fallback /tmp/*.mmap file if exchange was SIGKILLed."""
+    if not shm_name:
+        return
+    try:
+        libc = ctypes.CDLL(None)
+        if hasattr(libc, "shm_unlink"):
+            libc.shm_unlink.argtypes = [ctypes.c_char_p]
+            libc.shm_unlink.restype = ctypes.c_int
+            libc.shm_unlink(shm_name.encode("utf-8"))
+    except Exception:
+        pass
+    try:
+        sanitized = shm_name.replace("/", "_")
+        fallback_path = f"/tmp/swanpit_shm{sanitized}.mmap"
+        if os.path.exists(fallback_path):
+            os.unlink(fallback_path)
+    except OSError:
+        pass
+    finally:
+        _SANDBOX_SHMS.discard(shm_name)
 
 
 def _terminate_proc_sync(proc: Optional[subprocess.Popen[Any]], timeout_s: float = 1.5) -> None:
@@ -83,6 +109,8 @@ def _terminate_proc_sync(proc: Optional[subprocess.Popen[Any]], timeout_s: float
 def _atexit_cleanup_sandboxes() -> None:
     for proc in list(_SANDBOX_PROCS):
         _terminate_proc_sync(proc, timeout_s=0.8)
+    for shm in list(_SANDBOX_SHMS):
+        _unlink_shm_sync(shm)
     for td in list(_SANDBOX_TMPDIRS):
         shutil.rmtree(td, ignore_errors=True)
         _SANDBOX_TMPDIRS.discard(td)
@@ -381,11 +409,13 @@ class SwarmRuntime:
         self._last_mark_usd: float = 10_000.0
         # Isolated ephemeral Historical Arena sandbox state (preserves Live Theatre 100% losslessly!)
         self._sandbox_lock = asyncio.Lock()
-        self._sandbox_seq: int = 0
+        self._stopping: bool = False
         self._in_historical_sandbox: bool = False
         self._live_backup: Optional[_LiveSessionBackup] = None
         self._hist_sandbox: Optional[_HistoricalSandbox] = None
         self._paused_for_replay: bool = False
+        self._replay_pause_epoch: int = 0
+        self._suppress_exchange_broadcasts: bool = False
 
     async def start(self, enable_ambient_noise: bool = True) -> bool:
         self.client.on_event(self._on_exchange_event)
@@ -422,43 +452,46 @@ class SwarmRuntime:
         return True
 
     async def stop(self) -> None:
-        # Capture Historical reveal & write autopsy BEFORE tearing down sandbox / stopping historical!
-        hist_reveal = self.historical.autopsy_reveal_summary()
-        if self._cog_file is not None:
+        async with self._sandbox_lock:
+            self._stopping = True
+            # Capture Historical reveal & write autopsy BEFORE tearing down sandbox / stopping historical!
+            hist_reveal = self.historical.autopsy_reveal_summary()
+            if self._cog_file is not None:
+                try:
+                    autopsy = generate_crash_autopsy(
+                        self.scheduler, historical_reveal=hist_reveal
+                    )
+                    self._cog_file.write(
+                        json.dumps({"type": "autopsy", "sim_ts_ns": self.scheduler._sim_ts_ns, "data": autopsy}, ensure_ascii=False)
+                        + "\n"
+                    )
+                    self._cog_file.flush()
+                except Exception:
+                    pass
+                self._cog_file.close()
+                self._cog_file = None
+            has_sb = self._hist_sandbox is not None
+            await self.historical.stop(skip_exchange_commands=has_sb, suppress_broadcast=True)
+            await self._stop_whale_program(broadcast=False)
+            if self._arc_task is not None:
+                self._arc_task.cancel()
+                try:
+                    await self._arc_task
+                except asyncio.CancelledError:
+                    pass
+                self._arc_task = None
+            if self._hist_sandbox is not None:
+                await self._teardown_historical_sandbox_locked(keep_live_paused=True, defer_live_resume=True)
+            await self.scheduler.stop()
+            if self.enable_ws:
+                try:
+                    await asyncio.wait_for(self.ws_server.stop(), timeout=1.5)
+                except asyncio.TimeoutError:
+                    pass
             try:
-                autopsy = generate_crash_autopsy(
-                    self.scheduler, historical_reveal=hist_reveal
-                )
-                self._cog_file.write(
-                    json.dumps({"type": "autopsy", "sim_ts_ns": self.scheduler._sim_ts_ns, "data": autopsy}, ensure_ascii=False)
-                    + "\n"
-                )
-                self._cog_file.flush()
-            except Exception:
-                pass
-            self._cog_file.close()
-            self._cog_file = None
-        await self.historical.stop()
-        await self._stop_whale_program(broadcast=False)
-        if self._arc_task is not None:
-            self._arc_task.cancel()
-            try:
-                await self._arc_task
-            except asyncio.CancelledError:
-                pass
-            self._arc_task = None
-        if self._hist_sandbox is not None:
-            await self._teardown_historical_sandbox(keep_live_paused=True)
-        await self.scheduler.stop()
-        if self.enable_ws:
-            try:
-                await asyncio.wait_for(self.ws_server.stop(), timeout=1.5)
+                await asyncio.wait_for(self.client.close(), timeout=1.0)
             except asyncio.TimeoutError:
                 pass
-        try:
-            await asyncio.wait_for(self.client.close(), timeout=1.0)
-        except asyncio.TimeoutError:
-            pass
 
     async def _ensure_human_whale_account(self) -> None:
         if self._human_registered:
@@ -591,8 +624,10 @@ class SwarmRuntime:
             return
         await self._dispatch_active_exchange_event(msg_type, ev)
 
-    async def _on_historical_exchange_event(self, msg_type: MsgType, ev: Any) -> None:
-        if not self._in_historical_sandbox:
+    async def _on_historical_exchange_event(
+        self, source_client: AsyncExchangeClient, msg_type: MsgType, ev: Any
+    ) -> None:
+        if not self._in_historical_sandbox or source_client is not self.client:
             return
         await self._dispatch_active_exchange_event(msg_type, ev)
 
@@ -639,11 +674,13 @@ class SwarmRuntime:
                     acct_payload["is_system_pool"] = True
                     acct_payload["respawn_count"] = sp_obj.respawn_count
             self._record_cog_event("account_state", acct_payload)
-            if self.enable_ws and self.ws_server.client_count > 0:
+            if self.enable_ws and not self._suppress_exchange_broadcasts and self.ws_server.client_count > 0:
                 await self.ws_server.broadcast("account_state", acct_payload)
             return
 
-        has_ws_clients = self.enable_ws and self.ws_server.client_count > 0
+        has_ws_clients = (
+            self.enable_ws and not self._suppress_exchange_broadcasts and self.ws_server.client_count > 0
+        )
 
         if msg_type == MsgType.BookL2Snapshot:
             assert isinstance(ev, BookL2Snapshot)
@@ -1244,15 +1281,39 @@ class SwarmRuntime:
             return {"type": "cmd_ack", "cmd": "update_mm_params", "regime_mode": req.regime_mode.name}
 
         if action == "enter_replay_pause":
-            if self._in_historical_sandbox or self.historical.active:
-                await self.historical.stop()
-                if self._hist_sandbox is not None:
-                    await self._teardown_historical_sandbox(keep_live_paused=True)
-            elif not self.scheduler.is_paused:
-                self.scheduler.is_paused = True
-                self._paused_for_replay = True
-                if self.client.is_connected:
-                    await self.client.clock_control(ClockCommand.Pause, self.scheduler.clock_mode)
+            async with self._sandbox_lock:
+                req_epoch = int(cmd.get("replay_epoch", 0) or 0)
+                if req_epoch > 0 and req_epoch < self._replay_pause_epoch:
+                    return {
+                        "type": "cmd_ack",
+                        "cmd": "enter_replay_pause",
+                        "stale": True,
+                        "is_paused": self.scheduler.is_paused,
+                        "paused_for_replay": self._paused_for_replay,
+                    }
+                if req_epoch > self._replay_pause_epoch:
+                    self._replay_pause_epoch = req_epoch
+                if self._in_historical_sandbox or self.historical.active:
+                    has_sb = self._hist_sandbox is not None
+                    await self.historical.stop(skip_exchange_commands=has_sb, suppress_broadcast=has_sb)
+                    if has_sb:
+                        try:
+                            await self._teardown_historical_sandbox_locked(
+                                keep_live_paused=True, defer_live_resume=True
+                            )
+                        finally:
+                            self._suppress_exchange_broadcasts = False
+                    else:
+                        if not self.scheduler.is_paused:
+                            self.scheduler.is_paused = True
+                            self._paused_for_replay = True
+                            if self.client.is_connected:
+                                await self.client.clock_control(ClockCommand.Pause, self.scheduler.clock_mode)
+                elif not self.scheduler.is_paused:
+                    self.scheduler.is_paused = True
+                    self._paused_for_replay = True
+                    if self.client.is_connected:
+                        await self.client.clock_control(ClockCommand.Pause, self.scheduler.clock_mode)
                 await self._broadcast_ui(
                     "clock_state",
                     {
@@ -1260,86 +1321,25 @@ class SwarmRuntime:
                         "clock_mode": self.scheduler.clock_mode.name,
                     },
                 )
-            return {
-                "type": "cmd_ack",
-                "cmd": "enter_replay_pause",
-                "is_paused": self.scheduler.is_paused,
-                "paused_for_replay": self._paused_for_replay,
-            }
+                return {
+                    "type": "cmd_ack",
+                    "cmd": "enter_replay_pause",
+                    "is_paused": self.scheduler.is_paused,
+                    "paused_for_replay": self._paused_for_replay,
+                }
 
         if action == "exit_replay_resume":
-            resumed = False
-            if self._paused_for_replay and not self._in_historical_sandbox:
-                self._paused_for_replay = False
-                self.scheduler.is_paused = False
-                if self.client.is_connected:
-                    await self.client.clock_control(ClockCommand.Resume, self.scheduler.clock_mode)
-                resumed = True
-                await self._broadcast_ui(
-                    "clock_state",
-                    {
-                        "is_paused": self.scheduler.is_paused,
-                        "clock_mode": self.scheduler.clock_mode.name,
-                    },
-                )
-            return {
-                "type": "cmd_ack",
-                "cmd": "exit_replay_resume",
-                "resumed": resumed,
-                "is_paused": self.scheduler.is_paused,
-            }
-
-        if action == "start_historical":
-            try:
-                sid = str(cmd.get("scenario_id", ""))
-                start_offset_key = str(cmd.get("start_offset", "pre_shock"))
-                speed = float(cmd.get("speed", 2.5))
-                anchor_weight = float(cmd.get("anchor_weight", 0.85))
-                blind_mode = bool(cmd.get("blind_mode", False))
-                auto_slowmo = bool(cmd.get("auto_slowmo", True))
-                if load_scenario_bundle(sid, self.historical.scenarios_dir) is None:
-                    raise ValueError(f"Unknown historical scenario: {sid}")
-                await self._ensure_historical_sandbox()
-                st = await self.historical.start(
-                    scenario_id=sid,
-                    start_offset_key=start_offset_key,
-                    speed=speed,
-                    anchor_weight=anchor_weight,
-                    blind_mode=blind_mode,
-                    auto_slowmo=auto_slowmo,
-                )
-                st["live_preserved"] = bool(self._in_historical_sandbox)
-                await self._broadcast_ui("historical_reset", {"historical_state": st})
-                await self._broadcast_ui(
-                    "clock_state",
-                    {
-                        "is_paused": self.scheduler.is_paused,
-                        "clock_mode": self.scheduler.clock_mode.name,
-                    },
-                )
-                return {"type": "historical_state", "data": st}
-            except (ValueError, TypeError, RuntimeError) as exc:
-                return {"type": "cmd_error", "error": str(exc)}
-
-        if action == "historical_control":
-            try:
-                sub_act = str(cmd.get("action", "")).strip().lower()
-                keep_live_paused = bool(cmd.get("keep_live_paused", False))
-                st = await self.historical.control(
-                    action=sub_act,
-                    value=cmd.get("value"),
-                )
-                restored_live = False
-                if sub_act == "stop" and self._hist_sandbox is not None:
-                    restored_live = await self._teardown_historical_sandbox(
-                        keep_live_paused=keep_live_paused
-                    )
-                st["live_preserved"] = bool(self._in_historical_sandbox)
-                if sub_act in ("jump", "restart") and st.get("active"):
-                    await self._broadcast_ui("historical_reset", {"historical_state": st})
-                if restored_live:
-                    await self._broadcast_ui("session_restored", self._build_init_state_payload())
-                if sub_act in ("pause", "resume", "stop", "jump", "restart"):
+            async with self._sandbox_lock:
+                req_epoch = int(cmd.get("replay_epoch", 0) or 0)
+                if req_epoch > self._replay_pause_epoch:
+                    self._replay_pause_epoch = req_epoch
+                resumed = False
+                if self._paused_for_replay and not self._in_historical_sandbox:
+                    self._paused_for_replay = False
+                    self.scheduler.is_paused = False
+                    if self.client.is_connected:
+                        await self.client.clock_control(ClockCommand.Resume, self.scheduler.clock_mode)
+                    resumed = True
                     await self._broadcast_ui(
                         "clock_state",
                         {
@@ -1347,9 +1347,113 @@ class SwarmRuntime:
                             "clock_mode": self.scheduler.clock_mode.name,
                         },
                     )
-                return {"type": "historical_state", "data": st}
-            except (ValueError, TypeError) as exc:
-                return {"type": "cmd_error", "error": str(exc)}
+                return {
+                    "type": "cmd_ack",
+                    "cmd": "exit_replay_resume",
+                    "resumed": resumed,
+                    "is_paused": self.scheduler.is_paused,
+                }
+
+        if action == "start_historical":
+            async with self._sandbox_lock:
+                if self._stopping:
+                    return {"type": "cmd_error", "error": "Runtime is shutting down"}
+                created_sandbox = False
+                try:
+                    sid = str(cmd.get("scenario_id", ""))
+                    start_offset_key = str(cmd.get("start_offset", "pre_shock"))
+                    speed = float(cmd.get("speed", 2.5))
+                    anchor_weight = float(cmd.get("anchor_weight", 0.85))
+                    blind_mode = bool(cmd.get("blind_mode", False))
+                    auto_slowmo = bool(cmd.get("auto_slowmo", True))
+                    if load_scenario_bundle(sid, self.historical.scenarios_dir) is None:
+                        raise ValueError(f"Unknown historical scenario: {sid}")
+                    had_sandbox = self._hist_sandbox is not None
+                    created_sandbox = (await self._ensure_historical_sandbox_locked()) and (not had_sandbox)
+                    st = await self.historical.start(
+                        scenario_id=sid,
+                        start_offset_key=start_offset_key,
+                        speed=speed,
+                        anchor_weight=anchor_weight,
+                        blind_mode=blind_mode,
+                        auto_slowmo=auto_slowmo,
+                    )
+                    st["live_preserved"] = bool(self._in_historical_sandbox)
+                    await self._broadcast_ui(
+                        "clock_state",
+                        {
+                            "is_paused": self.scheduler.is_paused,
+                            "clock_mode": self.scheduler.clock_mode.name,
+                        },
+                    )
+                    return {"type": "historical_state", "data": st}
+                except (ValueError, TypeError, RuntimeError, OSError) as exc:
+                    if created_sandbox and self._hist_sandbox is not None:
+                        await self.historical.stop(skip_exchange_commands=True, suppress_broadcast=True)
+                        restored, should_resume = await self._teardown_historical_sandbox_locked(
+                            keep_live_paused=False, defer_live_resume=True
+                        )
+                        try:
+                            if restored:
+                                await self._broadcast_ui("session_restored", self._build_init_state_payload())
+                                if should_resume:
+                                    await self._resume_live_exchange()
+                        finally:
+                            self._suppress_exchange_broadcasts = False
+                    return {"type": "cmd_error", "error": str(exc)}
+
+        if action == "historical_control":
+            async with self._sandbox_lock:
+                try:
+                    sub_act = str(cmd.get("action", "")).strip().lower()
+                    keep_live_paused = bool(cmd.get("keep_live_paused", False))
+                    req_epoch = int(cmd.get("replay_epoch", 0) or 0)
+                    if sub_act == "stop" and keep_live_paused and req_epoch > 0 and req_epoch < self._replay_pause_epoch:
+                        keep_live_paused = False
+                    elif sub_act == "stop" and req_epoch > self._replay_pause_epoch:
+                        self._replay_pause_epoch = req_epoch
+
+                    has_sb = self._hist_sandbox is not None
+                    st = await self.historical.control(
+                        action=sub_act,
+                        value=cmd.get("value"),
+                        skip_exchange_commands=(sub_act == "stop" and has_sb),
+                        suppress_broadcast=(sub_act == "stop" and has_sb),
+                    )
+                    restored_live = False
+                    should_resume_live = False
+                    if sub_act == "stop":
+                        if has_sb:
+                            restored_live, should_resume_live = await self._teardown_historical_sandbox_locked(
+                                keep_live_paused=keep_live_paused, defer_live_resume=True
+                            )
+                        elif keep_live_paused and not self.scheduler.is_paused:
+                            self.scheduler.is_paused = True
+                            self._paused_for_replay = True
+                            if self.client.is_connected:
+                                await self.client.clock_control(ClockCommand.Pause, self.scheduler.clock_mode)
+                    st["live_preserved"] = bool(self._in_historical_sandbox)
+                    if restored_live:
+                        try:
+                            # Broadcast session_restored BEFORE resuming Live exchange so zero Live ticks race ahead!
+                            payload = self._build_init_state_payload()
+                            payload["is_paused"] = not should_resume_live
+                            await self._broadcast_ui("session_restored", payload)
+                            if should_resume_live:
+                                await self._resume_live_exchange()
+                        finally:
+                            self._suppress_exchange_broadcasts = False
+                    if sub_act in ("pause", "resume", "stop", "jump", "restart"):
+                        await self._broadcast_ui(
+                            "clock_state",
+                            {
+                                "is_paused": self.scheduler.is_paused,
+                                "clock_mode": self.scheduler.clock_mode.name,
+                            },
+                        )
+                    return {"type": "historical_state", "data": st}
+                except (ValueError, TypeError, OSError) as exc:
+                    return {"type": "cmd_error", "error": str(exc)}
 
         if action == "get_desk_detail":
             acct_raw = cmd.get("account_id")
@@ -1440,31 +1544,111 @@ class SwarmRuntime:
             "peak_evap_pct": round(self.scheduler.peak_liq_evap_pct, 2),
         }
 
-    async def _ensure_historical_sandbox(self) -> bool:
-        """Freezes Live Theatre losslessly and boots an isolated C++20 sandbox for Historical Arena."""
-        async with self._sandbox_lock:
-            if self._hist_sandbox is not None:
-                return True
-            if (
-                not self.isolate_historical_sandbox
-                or not isinstance(self.client, AsyncExchangeClient)
-                or not self.client.is_connected
-                or not os.path.isfile(_EXCHANGE_BIN)
-                or not os.path.isfile(_BOTS_BIN)
-            ):
-                return False
-
-            # 1. Freeze Live Theatre cleanly WITHOUT wiping its K-line, metrics, or positions!
-            await self._stop_whale_program(broadcast=True)
-            live_was_paused = bool(self.scheduler.is_paused)
-            self.scheduler.is_paused = True
-            await self.scheduler.cancel_pending_wakeups(reset_metrics=False)
+    async def _resume_live_exchange(self) -> None:
+        self.scheduler.is_paused = False
+        if self.client.is_connected:
             try:
-                await self.client.clock_control(ClockCommand.Pause, self.scheduler.clock_mode)
+                await self.client.clock_control(ClockCommand.Resume, self.scheduler.clock_mode)
             except OSError:
                 pass
-            await asyncio.sleep(0.03)
 
+    async def _ensure_historical_sandbox_locked(self) -> bool:
+        """Freezes Live Theatre losslessly and boots an isolated C++20 sandbox (caller holds _sandbox_lock)."""
+        global _GLOBAL_SANDBOX_SEQ
+        if self._hist_sandbox is not None:
+            return True
+        if (
+            self._stopping
+            or not self.isolate_historical_sandbox
+            or not isinstance(self.client, AsyncExchangeClient)
+            or not self.client.is_connected
+            or not os.path.isfile(_EXCHANGE_BIN)
+            or not os.path.isfile(_BOTS_BIN)
+        ):
+            return False
+
+        # 1. Freeze Live Theatre cleanly WITHOUT wiping its K-line, metrics, or positions!
+        await self._stop_whale_program(broadcast=True)
+        live_was_paused = bool(self.scheduler.is_paused)
+        self.scheduler.is_paused = True
+        await self.scheduler.cancel_pending_wakeups(reset_metrics=False)
+        try:
+            await self.client.clock_control(ClockCommand.Pause, self.scheduler.clock_mode)
+        except OSError:
+            pass
+        await asyncio.sleep(0.03)
+
+        # 2. Boot dedicated ephemeral C++20 swanpit-exchange + swanpit-bots sandbox
+        _GLOBAL_SANDBOX_SEQ += 1
+        tmp_dir = tempfile.mkdtemp(prefix="sp_hist_")
+        _SANDBOX_TMPDIRS.add(tmp_dir)
+        hist_uds = os.path.join(tmp_dir, "ex.sock")
+        # Globally collision-free short POSIX SHM name <= 22 chars (macOS PSHMNAMLEN limit is 31!)
+        port_tag = int(self.ws_server.bound_port or self.ws_server.port) % 10000
+        hist_shm = f"/sp_h_{port_tag}_{os.getpid() % 1000}_{_GLOBAL_SANDBOX_SEQ % 1000}"
+        _SANDBOX_SHMS.add(hist_shm)
+        ex_proc: Optional[subprocess.Popen[Any]] = None
+        bots_proc: Optional[subprocess.Popen[Any]] = None
+        hist_client: Optional[AsyncExchangeClient] = None
+        hist_sched: Optional[SwarmScheduler] = None
+        try:
+            ex_proc = subprocess.Popen(
+                [
+                    _EXCHANGE_BIN,
+                    "--eco",
+                    "--profile",
+                    "theatre",
+                    "--uds",
+                    hist_uds,
+                    "--shm",
+                    hist_shm,
+                ],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            _SANDBOX_PROCS.add(ex_proc)
+
+            deadline = time.monotonic() + 3.0
+            while not os.path.exists(hist_uds):
+                if ex_proc.poll() is not None:
+                    raise RuntimeError("Historical sandbox exchange exited unexpectedly")
+                if time.monotonic() >= deadline:
+                    raise RuntimeError("Timed out waiting for historical sandbox UDS")
+                await asyncio.sleep(0.025)
+
+            bots_proc = subprocess.Popen(
+                [_BOTS_BIN, "--eco", "--uds", hist_uds, "--shm", hist_shm],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            _SANDBOX_PROCS.add(bots_proc)
+            await asyncio.sleep(0.12)
+            if bots_proc.poll() is not None:
+                raise RuntimeError("Historical sandbox algorithmic bots exited unexpectedly")
+
+            hist_client = AsyncExchangeClient(uds_path=hist_uds, shm_name=hist_shm)
+            hist_client.on_event(
+                lambda mtype, ev, _c=hist_client: self._on_historical_exchange_event(_c, mtype, ev)
+            )
+            if not await hist_client.connect(timeout_s=4.0):
+                raise RuntimeError("Failed to connect to isolated historical sandbox exchange")
+
+            hist_social = MarketSquareBus()
+            hist_sched = SwarmScheduler(
+                client=hist_client,
+                personas=list(self.scheduler.personas),
+                router=self.router,
+                social_bus=hist_social,
+                clock_mode=self.scheduler.clock_mode,
+                fair_play_delay_ms=self.scheduler.fair_play_delay_ms,
+                delay_scale=self.scheduler.delay_scale,
+                ambient_noise_interval_s=0.0,
+                on_broadcast=self._broadcast_ui,
+            )
+            hist_sched.ongoing_crises_provider = self._get_ongoing_crisis_bulletins
+            hist_sched._next_custom_acct_id = self.scheduler._next_custom_acct_id
+
+            # 3. Capture Live snapshot RIGHT BEFORE atomic swap (zero awaits between capture and swap!)
             backup = _LiveSessionBackup(
                 client=self.client,
                 social_bus=self.social_bus,
@@ -1484,184 +1668,141 @@ class SwarmRuntime:
                 was_paused=live_was_paused,
             )
 
-            # 2. Boot dedicated ephemeral C++20 swanpit-exchange + swanpit-bots sandbox
-            self._sandbox_seq += 1
-            tmp_dir = tempfile.mkdtemp(prefix="sp_hist_")
-            _SANDBOX_TMPDIRS.add(tmp_dir)
-            hist_uds = os.path.join(tmp_dir, "ex.sock")
-            # Keep POSIX SHM name <= 22 chars (macOS PSHMNAMLEN limit is 31!)
-            hist_shm = f"/sp_h_{self.ws_server.port}_{os.getpid() % 1000}_{self._sandbox_seq % 100}"
-            ex_proc: Optional[subprocess.Popen[Any]] = None
-            bots_proc: Optional[subprocess.Popen[Any]] = None
-            hist_client: Optional[AsyncExchangeClient] = None
-            try:
-                ex_proc = subprocess.Popen(
-                    [
-                        _EXCHANGE_BIN,
-                        "--eco",
-                        "--profile",
-                        "theatre",
-                        "--uds",
-                        hist_uds,
-                        "--shm",
-                        hist_shm,
-                    ],
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
-                )
-                _SANDBOX_PROCS.add(ex_proc)
+            self._live_backup = backup
+            self._hist_sandbox = _HistoricalSandbox(
+                tmp_dir=tmp_dir,
+                uds_path=hist_uds,
+                shm_name=hist_shm,
+                ex_proc=ex_proc,
+                bots_proc=bots_proc,
+                client=hist_client,
+                social_bus=hist_social,
+                scheduler=hist_sched,
+            )
+            self._in_historical_sandbox = True
+            self.client = hist_client
+            self.social_bus = hist_social
+            self.scheduler = hist_sched
+            self.ws_server.broker = hist_sched.broker
+            self.historical.client = hist_client
 
-                deadline = time.monotonic() + 3.0
-                while not os.path.exists(hist_uds):
-                    if ex_proc.poll() is not None:
-                        raise RuntimeError("Historical sandbox exchange exited unexpectedly")
-                    if time.monotonic() >= deadline:
-                        raise RuntimeError("Timed out waiting for historical sandbox UDS")
-                    await asyncio.sleep(0.025)
-
-                bots_proc = subprocess.Popen(
-                    [_BOTS_BIN, "--eco", "--uds", hist_uds, "--shm", hist_shm],
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
-                )
-                _SANDBOX_PROCS.add(bots_proc)
-                await asyncio.sleep(0.12)
-
-                hist_client = AsyncExchangeClient(uds_path=hist_uds, shm_name=hist_shm)
-                hist_client.on_event(self._on_historical_exchange_event)
-                if not await hist_client.connect(timeout_s=4.0):
-                    raise RuntimeError("Failed to connect to isolated historical sandbox exchange")
-
-                hist_social = MarketSquareBus()
-                hist_sched = SwarmScheduler(
-                    client=hist_client,
-                    personas=list(backup.scheduler.personas),
-                    router=self.router,
-                    social_bus=hist_social,
-                    clock_mode=backup.scheduler.clock_mode,
-                    fair_play_delay_ms=backup.scheduler.fair_play_delay_ms,
-                    delay_scale=backup.scheduler.delay_scale,
-                    ambient_noise_interval_s=0.0,
-                    on_broadcast=self._broadcast_ui,
-                )
-                hist_sched.ongoing_crises_provider = self._get_ongoing_crisis_bulletins
-                hist_sched._next_custom_acct_id = backup.scheduler._next_custom_acct_id
-                hist_sched.start_background_tasks(enable_ambient_noise=False)
-
-                # 3. Atomically swap runtime context to isolated Historical sandbox
-                self._live_backup = backup
-                self._hist_sandbox = _HistoricalSandbox(
-                    tmp_dir=tmp_dir,
-                    uds_path=hist_uds,
-                    shm_name=hist_shm,
-                    ex_proc=ex_proc,
-                    bots_proc=bots_proc,
-                    client=hist_client,
-                    social_bus=hist_social,
-                    scheduler=hist_sched,
-                )
-                self._in_historical_sandbox = True
-                self.client = hist_client
-                self.social_bus = hist_social
-                self.scheduler = hist_sched
-                self.ws_server.broker = hist_sched.broker
-                self.historical.client = hist_client
-
-                self._human_registered = False
-                self._active_arcs = {}
-                self._sim_base_ns = None
-                self._kline_archive_5s = []
-                self._kline_bars = []
-                self._kline_markers = []
-                self._historical_facts = []
-                self._recent_tape = []
-                self._latest_book_payload = None
-                self._total_trades = 0
-                self._total_liqs = 0
-                self._last_mark_usd = 10_000.0
-                self._god_shock_id = 1
-                return True
-            except Exception:
-                # Roll back cleanly & unfreeze Live Theatre if sandbox failed to start
-                if hist_client is not None:
-                    try:
-                        await asyncio.wait_for(hist_client.close(), timeout=0.8)
-                    except Exception:
-                        pass
-                await asyncio.to_thread(_terminate_proc_sync, bots_proc, 1.0)
-                await asyncio.to_thread(_terminate_proc_sync, ex_proc, 1.0)
-                shutil.rmtree(tmp_dir, ignore_errors=True)
-                _SANDBOX_TMPDIRS.discard(tmp_dir)
-                if not live_was_paused:
-                    self.scheduler.is_paused = False
-                    try:
-                        await self.client.clock_control(ClockCommand.Resume, self.scheduler.clock_mode)
-                    except OSError:
-                        pass
-                raise
-
-    async def _teardown_historical_sandbox(self, *, keep_live_paused: bool = False) -> bool:
-        """Destroys the ephemeral Historical sandbox and restores Live Theatre 100% losslessly."""
-        async with self._sandbox_lock:
-            sb = self._hist_sandbox
-            backup = self._live_backup
-            if sb is None or backup is None:
-                return False
-
-            await self._stop_whale_program(broadcast=False)
-            self._in_historical_sandbox = False
-            self._hist_sandbox = None
-            self._live_backup = None
-
-            try:
-                sb.scheduler.is_paused = True
-                await sb.scheduler.cancel_pending_wakeups(reset_metrics=False)
-                await sb.scheduler.stop()
-            except Exception:
-                pass
-            try:
-                await asyncio.wait_for(sb.client.close(), timeout=1.0)
-            except Exception:
-                pass
-            await asyncio.to_thread(_terminate_proc_sync, sb.bots_proc, 1.2)
-            await asyncio.to_thread(_terminate_proc_sync, sb.ex_proc, 1.5)
-            shutil.rmtree(sb.tmp_dir, ignore_errors=True)
-            _SANDBOX_TMPDIRS.discard(sb.tmp_dir)
-
-            # Restore 100% untouched Live Theatre context
-            self.client = backup.client
-            self.social_bus = backup.social_bus
-            self.scheduler = backup.scheduler
-            self.ws_server.broker = backup.scheduler.broker
-            self.historical.client = backup.client
-            self._human_registered = backup.human_registered
-            self._active_arcs = backup.active_arcs
-            self._sim_base_ns = backup.sim_base_ns
-            self._kline_archive_5s = backup.kline_archive_5s
-            self._kline_bars = backup.kline_bars
-            self._kline_markers = backup.kline_markers
+            self._human_registered = False
+            self._active_arcs = {}
+            self._sim_base_ns = None
+            self._kline_archive_5s = []
+            self._kline_bars = []
+            self._kline_markers = []
             self._historical_facts = []
-            self._recent_tape = backup.recent_tape
-            self._latest_book_payload = backup.latest_book_payload
-            self._total_trades = backup.total_trades
-            self._total_liqs = backup.total_liqs
-            self._last_mark_usd = backup.last_mark_usd
-            self._god_shock_id = backup.god_shock_id
-
-            if keep_live_paused:
-                self.scheduler.is_paused = True
-                if not backup.was_paused:
-                    self._paused_for_replay = True
-            elif not backup.was_paused:
-                self.scheduler.is_paused = False
-                if self.client.is_connected:
-                    try:
-                        await self.client.clock_control(ClockCommand.Resume, self.scheduler.clock_mode)
-                    except OSError:
-                        pass
-            else:
-                self.scheduler.is_paused = True
+            self._recent_tape = []
+            self._latest_book_payload = None
+            self._total_trades = 0
+            self._total_liqs = 0
+            self._last_mark_usd = 10_000.0
+            self._god_shock_id = 1
+            hist_sched.start_background_tasks(enable_ambient_noise=False)
             return True
+        except BaseException:
+            # Roll back synchronously on BaseException (including CancelledError!) so zero resources leak
+            if hist_sched is not None:
+                try:
+                    hist_sched._running = False
+                except Exception:
+                    pass
+            if hist_client is not None:
+                try:
+                    if hist_client._writer is not None:
+                        hist_client._writer.close()
+                except Exception:
+                    pass
+            _terminate_proc_sync(bots_proc, 0.8)
+            _terminate_proc_sync(ex_proc, 0.8)
+            _unlink_shm_sync(hist_shm)
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+            _SANDBOX_TMPDIRS.discard(tmp_dir)
+            if not live_was_paused and not self._stopping:
+                self.scheduler.is_paused = False
+                try:
+                    await self.client.clock_control(ClockCommand.Resume, self.scheduler.clock_mode)
+                except BaseException:
+                    pass
+            raise
+
+    async def _teardown_historical_sandbox_locked(
+        self,
+        *,
+        keep_live_paused: bool = False,
+        defer_live_resume: bool = False,
+    ) -> tuple[bool, bool]:
+        """Atomically restores Live context FIRST (while paused), then destroys detached sandbox."""
+        sb = self._hist_sandbox
+        backup = self._live_backup
+        if sb is None or backup is None:
+            return False, False
+
+        await self._stop_whale_program(broadcast=False)
+        self._suppress_exchange_broadcasts = True
+        sb.scheduler.is_paused = True
+        try:
+            await sb.scheduler.cancel_pending_wakeups(reset_metrics=False)
+        except Exception:
+            pass
+
+        # 1. Atomically swap runtime context BACK to Live (still paused!) BEFORE closing detached sandbox
+        #    so 30Hz/4Hz Live snapshots NEVER route into the dying sandbox scheduler!
+        self._hist_sandbox = None
+        self._live_backup = None
+        self.client = backup.client
+        self.social_bus = backup.social_bus
+        self.scheduler = backup.scheduler
+        self.ws_server.broker = backup.scheduler.broker
+        self.historical.client = backup.client
+        self._human_registered = backup.human_registered
+        self._active_arcs = backup.active_arcs
+        self._sim_base_ns = backup.sim_base_ns
+        self._kline_archive_5s = backup.kline_archive_5s
+        self._kline_bars = backup.kline_bars
+        self._kline_markers = backup.kline_markers
+        self._historical_facts = []
+        self._recent_tape = backup.recent_tape
+        self._latest_book_payload = backup.latest_book_payload
+        self._total_trades = backup.total_trades
+        self._total_liqs = backup.total_liqs
+        self._last_mark_usd = backup.last_mark_usd
+        self._god_shock_id = backup.god_shock_id
+        self.scheduler.is_paused = True
+        self._in_historical_sandbox = False
+
+        # 2. Tear down detached sandbox cleanly (procs, client, SHM, temp dir)
+        try:
+            await sb.scheduler.stop()
+        except Exception:
+            pass
+        try:
+            await asyncio.wait_for(sb.client.close(), timeout=1.0)
+        except Exception:
+            pass
+        await asyncio.to_thread(_terminate_proc_sync, sb.bots_proc, 1.2)
+        await asyncio.to_thread(_terminate_proc_sync, sb.ex_proc, 1.5)
+        await asyncio.to_thread(_unlink_shm_sync, sb.shm_name)
+        shutil.rmtree(sb.tmp_dir, ignore_errors=True)
+        _SANDBOX_TMPDIRS.discard(sb.tmp_dir)
+
+        # 3. Determine whether Live Theatre should resume
+        should_resume = False
+        if keep_live_paused:
+            self.scheduler.is_paused = True
+            if not backup.was_paused:
+                self._paused_for_replay = True
+        elif not backup.was_paused:
+            should_resume = True
+            if not defer_live_resume:
+                self._suppress_exchange_broadcasts = False
+                await self._resume_live_exchange()
+        else:
+            self.scheduler.is_paused = True
+            if not defer_live_resume:
+                self._suppress_exchange_broadcasts = False
+        return True, should_resume
 
     async def _broadcast_historical_state(self, st: dict[str, Any]) -> None:
         st_out = dict(st)
@@ -1752,12 +1893,18 @@ class SwarmRuntime:
         if self.client.is_connected:
             await self._ensure_human_whale_account()
             await asyncio.sleep(0.02)
+
+        # Broadcast historical_reset BEFORE resuming exchange & starting _driver_loop so opening bar wires/facts are NEVER wiped!
+        st_reset = self.historical.public_state()
+        st_reset["live_preserved"] = bool(self._in_historical_sandbox)
+        await self._broadcast_ui("historical_reset", {"historical_state": st_reset})
+        await self._broadcast_arc_states()
+
+        if self.client.is_connected:
             self.scheduler.is_paused = False
             await self.client.clock_control(ClockCommand.Resume, self.scheduler.clock_mode)
         else:
             self.scheduler.is_paused = False
-
-        await self._broadcast_arc_states()
 
     def _get_ongoing_crisis_bulletins(self) -> list[WireBulletin]:
         """Provides anonymized reminders of still-unresolved crises when multiple crises overlap."""

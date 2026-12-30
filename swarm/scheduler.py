@@ -101,6 +101,7 @@ class SystemPoolRuntimeState:
     initial_balance_usd: int
     max_leverage: int = 5
     eliminated: bool = False
+    eliminated_ts_ns: int = 0
     respawn_count: int = 0
     fill_count: int = 0
     maker_fill_count: int = 0
@@ -128,6 +129,7 @@ class SystemPoolRuntimeState:
 
     def reset_metrics(self) -> None:
         self.eliminated = False
+        self.eliminated_ts_ns = 0
         self.respawn_count = 0
         self.fill_count = 0
         self.maker_fill_count = 0
@@ -600,12 +602,15 @@ class SwarmScheduler:
             elif ev.account_id in self.system_pools:
                 sp = self.system_pools[ev.account_id]
                 if ev.is_eliminated:
+                    if not sp.eliminated:
+                        sp.eliminated_ts_ns = int(ev.sim_ts_ns or self._sim_ts_ns)
                     sp.eliminated = True
                     sp._sim_pos_qty = 0.0
                     sp._sim_avg_entry = 0.0
                 else:
                     if sp.eliminated:
                         sp.eliminated = False
+                        sp.eliminated_ts_ns = 0
                         sp.respawn_count += 1
                     if ev.position_qty == 0 and abs(sp._sim_pos_qty) > 1e-6:
                         sp._sim_pos_qty = 0.0
@@ -642,6 +647,11 @@ class SwarmScheduler:
                 if not st_liq.eliminated_ts_ns:
                     st_liq.eliminated_ts_ns = int(ev.sim_ts_ns or self._sim_ts_ns)
                 st_liq.eliminated = True
+            elif ev.account_id in self.system_pools:
+                sp_liq = self.system_pools[ev.account_id]
+                if not sp_liq.eliminated_ts_ns:
+                    sp_liq.eliminated_ts_ns = int(ev.sim_ts_ns or self._sim_ts_ns)
+                sp_liq.eliminated = True
             await self._on_liquidation_wave(ev)
 
         elif msg_type == MsgType.GuardrailTriggeredEvent:
@@ -697,9 +707,13 @@ class SwarmScheduler:
 
     def _apply_local_trade_position(self, te: TradeEvent) -> None:
         """Keeps local position cache and per-desk/system-pool volume & win-rate metrics synchronized."""
+        if te.qty <= 0 or te.price <= 0:
+            return
         px = te.price / PRICE_SCALE
         qty = te.qty / QTY_SCALE
         notional = px * qty
+        # Exact fixed-point notional (QUOTE_SCALE == PRICE_SCALE * QTY_SCALE, matches C++ calc_notional)
+        exec_notional_q = int(te.price) * int(te.qty)
         for acct_id, side_mult, is_maker in (
             (te.taker_acct, 1 if te.aggressor_side == Side.Buy else -1, False),
             (te.maker_acct, -1 if te.aggressor_side == Side.Buy else 1, True),
@@ -711,7 +725,6 @@ class SwarmScheduler:
                 old_pos = st_ev.position_qty
                 delta = side_mult * te.qty
                 new_pos = old_pos + delta
-                exec_notional_q = int(round(notional * QUOTE_SCALE))
                 if old_pos == 0 or (old_pos > 0 and delta > 0) or (old_pos < 0 and delta < 0):
                     st_ev.entry_notional += exec_notional_q
                 else:
@@ -724,7 +737,7 @@ class SwarmScheduler:
                         st_ev.entry_notional = 0
                     else:
                         rem_abs = fill_abs - old_abs
-                        st_ev.entry_notional = int(round((px * (rem_abs / QTY_SCALE)) * QUOTE_SCALE))
+                        st_ev.entry_notional = int(te.price) * int(rem_abs)
                 st_ev.position_qty = new_pos
 
             st: Optional[AgentRuntimeState | SystemPoolRuntimeState] = None
@@ -883,7 +896,7 @@ class SwarmScheduler:
         if hw is not None:
             out["99"] = {
                 "points": _downsample(hw.equity_curve),
-                "eliminated_ts_ns": 0,
+                "eliminated_ts_ns": int(hw.eliminated_ts_ns),
             }
         return out
 
@@ -1031,7 +1044,7 @@ class SwarmScheduler:
             avg_entry = (
                 (acct.entry_notional / QUOTE_SCALE) / abs(pos_qty)
                 if abs(pos_qty) > 1e-9 and acct.entry_notional > 0
-                else sp._sim_avg_entry
+                else (sp._sim_avg_entry if abs(pos_qty) > 1e-9 else 0.0)
             )
         else:
             wallet_usd = float(sp.initial_balance_usd)
