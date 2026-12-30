@@ -1018,6 +1018,242 @@ console.log('EQUITY_CHART_OK', ops.length);
         self.assertIn('id="histBriefStrip"', html)
         self.assertIn('id="histDossierModal"', html)
         self.assertIn('id="histDossierTimeline"', html)
+        self.assertIn('id="histLiveSavedPill"', html)
+        self.assertIn('id="chkReplayAutoPause"', html)
+
+    def test_avg_entry_price_atomic_no_tearing_on_partial_unwind_and_flip(self) -> None:
+        rt = SwarmRuntime(provider="demo", enable_ws=False)
+        fake = _FakeClient()
+        rt.client = fake  # type: ignore[assignment]
+        rt.scheduler.client = fake  # type: ignore[assignment]
+
+        async def _run() -> None:
+            # 1. Seed atomic AccountStateEvent for MM-Chief (#10): +28.0 lots @ $10,000 ($280k notional)
+            await rt.scheduler.handle_exchange_event(
+                MsgType.AccountStateEvent,
+                AccountStateEvent(
+                    seq_no=1,
+                    sim_ts_ns=1_000_000_000,
+                    account_id=10,
+                    is_eliminated=False,
+                    role_flags=1,
+                    wallet_balance=30_000_000 * QUOTE_SCALE,
+                    position_qty=28 * QTY_SCALE,
+                    entry_notional=280_000 * QUOTE_SCALE,
+                    unrealized_pnl=0,
+                    open_order_margin=0,
+                    liq_price=0,
+                    realized_fee_total=0,
+                ),
+            )
+            # 2. High-frequency partial unwind: sell 18.0 lots @ $10,005 BEFORE next AccountStateEvent
+            #    Previously entry_notional stayed $280k / 10 lots = $28,000 (torn!). Now MUST remain $10,000!
+            await rt.scheduler.handle_exchange_event(
+                MsgType.TradeEvent,
+                TradeEvent(
+                    seq_no=2,
+                    sim_ts_ns=1_050_000_000,
+                    trade_id=1,
+                    price=10_005 * PRICE_SCALE,
+                    qty=18 * QTY_SCALE,
+                    maker_order_id=1,
+                    taker_order_id=2,
+                    maker_acct=10,
+                    taker_acct=20,
+                    aggressor_side=Side.Buy,  # taker buys -> maker (acct 10) sells 18 lots!
+                    flags=0,
+                ),
+            )
+            d1 = rt.scheduler.build_desk_detail(account_id=10)
+            assert d1 is not None
+            self.assertAlmostEqual(d1["position_qty"], 10.0, places=3)
+            self.assertAlmostEqual(d1["avg_entry_price"], 10_000.0, places=1)
+
+            # 3. Flip position across zero: sell 15.0 lots @ $10,020 -> net -5.0 lots @ AVG $10,020
+            await rt.scheduler.handle_exchange_event(
+                MsgType.TradeEvent,
+                TradeEvent(
+                    seq_no=3,
+                    sim_ts_ns=1_100_000_000,
+                    trade_id=2,
+                    price=10_020 * PRICE_SCALE,
+                    qty=15 * QTY_SCALE,
+                    maker_order_id=3,
+                    taker_order_id=4,
+                    maker_acct=10,
+                    taker_acct=20,
+                    aggressor_side=Side.Buy,
+                    flags=0,
+                ),
+            )
+            d2 = rt.scheduler.build_desk_detail(account_id=10)
+            assert d2 is not None
+            self.assertAlmostEqual(d2["position_qty"], -5.0, places=3)
+            self.assertAlmostEqual(d2["avg_entry_price"], 10_020.0, places=1)
+
+            # 4. Close completely to flat: buy 5.0 lots @ $10,010 -> net 0.0 lots, AVG MUST be 0.0!
+            await rt.scheduler.handle_exchange_event(
+                MsgType.TradeEvent,
+                TradeEvent(
+                    seq_no=4,
+                    sim_ts_ns=1_150_000_000,
+                    trade_id=3,
+                    price=10_010 * PRICE_SCALE,
+                    qty=5 * QTY_SCALE,
+                    maker_order_id=5,
+                    taker_order_id=6,
+                    maker_acct=10,
+                    taker_acct=20,
+                    aggressor_side=Side.Sell,  # taker sells -> maker (acct 10) buys 5 lots!
+                    flags=0,
+                ),
+            )
+            d3 = rt.scheduler.build_desk_detail(account_id=10)
+            assert d3 is not None
+            self.assertAlmostEqual(d3["position_qty"], 0.0, places=3)
+            self.assertEqual(d3["avg_entry_price"], 0.0)
+
+        asyncio.run(_run())
+
+    def test_live_historical_sandbox_lossless_isolation_and_replay_autopause(self) -> None:
+        import os
+        import subprocess
+        import tempfile
+
+        ex_bin = REPO_ROOT / "build" / "swanpit-exchange"
+        bots_bin = REPO_ROOT / "build" / "swanpit-bots"
+        self.assertTrue(ex_bin.is_file(), "Build swanpit-exchange first")
+        self.assertTrue(bots_bin.is_file(), "Build swanpit-bots first")
+
+        async def _run() -> None:
+            with tempfile.TemporaryDirectory(prefix="sp_iso_e2e_") as tmp:
+                uds = str(Path(tmp) / "live.sock")
+                shm = f"/sp_iso_{os.getpid() % 10000}"
+                ex_proc = subprocess.Popen(
+                    [str(ex_bin), "--eco", "--profile", "theatre", "--uds", uds, "--shm", shm],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                )
+                bots_proc = subprocess.Popen(
+                    [str(bots_bin), "--eco", "--uds", uds, "--shm", shm],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                )
+                rt = SwarmRuntime(
+                    uds_path=uds,
+                    shm_name=shm,
+                    provider="demo",
+                    clock_mode=ClockMode.RealtimeTheatre,
+                    ws_host="127.0.0.1",
+                    ws_port=0,
+                    enable_ws=False,
+                    ambient_noise_interval_s=0.0,
+                    vault_path=str(Path(tmp) / "vault.json"),
+                    isolate_historical_sandbox=True,
+                )
+                try:
+                    await asyncio.sleep(0.35)
+                    self.assertTrue(await rt.start(enable_ambient_noise=False))
+                    # Let Live Theatre trade & produce K-line bars near $10,000
+                    for _ in range(30):
+                        if rt._kline_bars and rt._total_trades >= 3:
+                            break
+                        await asyncio.sleep(0.08)
+                    self.assertGreater(len(rt._kline_bars), 0, "Live Theatre produced no K-line bars")
+                    live_first_ts = rt._kline_bars[0][0]
+                    live_bars_before = len(rt._kline_bars)
+                    live_trades_before = rt._total_trades
+                    self.assertGreater(rt._last_mark_usd, 7000.0)
+
+                    # Seed a unique marker post on Live Market Square
+                    rt.social_bus.publish(
+                        rt.scheduler._sim_ts_ns, "Whale-Predator", 30, "LIVE_MARKER_POST", 0.4
+                    )
+
+                    # Enter Historical Arena LUNA aftermath (~$1) in isolated sandbox!
+                    res = await rt.handle_god_command(
+                        {
+                            "cmd": "start_historical",
+                            "scenario_id": "crisis_02_2022_luna",
+                            "start_offset": "aftermath",
+                            "speed": 1.5,
+                            "anchor_weight": 0.85,
+                            "blind_mode": False,
+                        }
+                    )
+                    assert res is not None
+                    self.assertEqual(res["type"], "historical_state")
+                    self.assertTrue(res["data"]["live_preserved"])
+                    self.assertTrue(rt._in_historical_sandbox)
+                    sb = rt._hist_sandbox
+                    assert sb is not None
+                    sb_tmp_dir = sb.tmp_dir
+                    sb_ex_proc = sb.ex_proc
+                    sb_bots_proc = sb.bots_proc
+
+                    await asyncio.sleep(0.40)
+                    # Sandbox MUST snap to LUNA low price (<$500) & NOT contain Live Square post!
+                    self.assertIsNotNone(rt.scheduler.latest_book)
+                    assert rt.scheduler.latest_book is not None
+                    self.assertLess(rt.scheduler.latest_book.mark_price / PRICE_SCALE, 500.0)
+                    self.assertFalse(
+                        any("LIVE_MARKER_POST" in p.social_post for p in rt.social_bus.all_posts)
+                    )
+                    # Backed-up Live Theatre MUST remain completely frozen!
+                    assert rt._live_backup is not None
+                    frozen_live_trades = rt._live_backup.total_trades
+                    await asyncio.sleep(0.25)
+                    self.assertEqual(rt._live_backup.total_trades, frozen_live_trades)
+
+                    # Stop Historical Arena -> sandbox destroyed, Live Theatre restored 100% losslessly!
+                    res_stop = await rt.handle_god_command(
+                        {"cmd": "historical_control", "action": "stop"}
+                    )
+                    assert res_stop is not None
+                    self.assertFalse(res_stop["data"]["active"])
+                    self.assertFalse(rt._in_historical_sandbox)
+                    self.assertIsNone(rt._hist_sandbox)
+                    self.assertIsNotNone(sb_ex_proc.poll(), "Sandbox exchange process leaked!")
+                    self.assertIsNotNone(sb_bots_proc.poll(), "Sandbox bots process leaked!")
+                    self.assertFalse(os.path.exists(sb_tmp_dir), "Sandbox temp dir leaked!")
+
+                    # Verify Live Theatre state is 100% intact (00:00 K-line, marker post, ~$10k price!)
+                    self.assertEqual(rt._kline_bars[0][0], live_first_ts)
+                    self.assertGreaterEqual(len(rt._kline_bars), live_bars_before)
+                    self.assertGreaterEqual(rt._total_trades, live_trades_before)
+                    self.assertTrue(
+                        any("LIVE_MARKER_POST" in p.social_post for p in rt.social_bus.all_posts)
+                    )
+                    self.assertGreater(rt._last_mark_usd, 7000.0, "LUNA price contaminated Live Theatre!")
+                    self.assertFalse(rt.scheduler.is_paused)
+
+                    # Verify Replay Auto-Pause & Auto-Resume!
+                    ack_p = await rt.handle_god_command({"cmd": "enter_replay_pause"})
+                    assert ack_p is not None
+                    self.assertTrue(ack_p["is_paused"])
+                    self.assertTrue(ack_p["paused_for_replay"])
+                    await asyncio.sleep(0.20)
+                    t_frozen = rt._total_trades
+                    await asyncio.sleep(0.25)
+                    self.assertEqual(rt._total_trades, t_frozen, "Live trades kept running during Replay pause")
+
+                    ack_r = await rt.handle_god_command({"cmd": "exit_replay_resume"})
+                    assert ack_r is not None
+                    self.assertTrue(ack_r["resumed"])
+                    self.assertFalse(ack_r["is_paused"])
+                finally:
+                    await rt.stop()
+                    for proc in (bots_proc, ex_proc):
+                        try:
+                            proc.terminate()
+                            proc.wait(timeout=3.0)
+                        except Exception:
+                            try:
+                                proc.kill()
+                            except Exception:
+                                pass
+
+        asyncio.run(_run())
 
 
 if __name__ == "__main__":

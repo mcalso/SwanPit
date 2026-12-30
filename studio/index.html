@@ -254,6 +254,7 @@
                 <span id="histBriefText" class="hist-brief-text"></span>
               </div>
               <div class="hist-brief-tools">
+                <span id="histLiveSavedPill" class="pill pill-live mono hidden" data-i18n="histLivePreserved" data-i18n-title="histLivePreservedTip" title="Isolated sandbox active — Live Theatre is frozen intact and restores losslessly on exit">🟢 LIVE SAVED</span>
                 <span class="hist-ai-blind-pill mono" data-i18n="histAiAlwaysBlind" data-i18n-title="histAiAlwaysBlindTip" title="AI desks only see normalized $10,000 prices and strictly anonymized cold wires">🔒 AI 100% BLIND</span>
                 <button id="btnHistDossier" type="button" class="btn btn-cyan btn-xs" data-i18n="btnHistDossier">📖 DOSSIER &amp; TIMELINE</button>
               </div>
@@ -297,6 +298,10 @@
                 <select id="selReplayFile" class="mini-select replay-select"></select>
                 <button id="btnLoadReplay" class="btn btn-cyan" data-i18n="btnLoad">LOAD</button>
                 <span id="replayHashPill" class="pill pill-neutral mono">HASH —</span>
+                <label class="check-row hist-check" data-i18n-title="replayAutoPauseTip" title="Pause Live Theatre while inspecting recordings and auto-resume on return">
+                  <input id="chkReplayAutoPause" type="checkbox" checked />
+                  <span data-i18n="lblReplayAutoPause">Pause Live</span>
+                </label>
               </div>
               <div class="replay-transport">
                 <button id="btnReplayPlay" class="btn btn-green-outline" data-i18n="btnPlay">PLAY</button>

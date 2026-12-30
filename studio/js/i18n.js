@@ -136,9 +136,15 @@ const DICT = {
     btnLoad: "LOAD",
     btnPlay: "PLAY",
     btnReset: "RESET",
+    lblReplayAutoPause: "Pause Live",
+    replayAutoPauseTip: "Automatically pause Live Theatre while watching .swanreplay recordings and resume seamlessly when returning",
+    msgReplayPausedLive: "Live Theatre paused while inspecting Replay",
+    msgLiveRestored: "Live Theatre restored losslessly",
 
     // Historical Black Swan Arena
     hdrHistArena: "HIST ARENA",
+    histLivePreserved: "🟢 LIVE SAVED",
+    histLivePreservedTip: "Isolated Historical Sandbox active — your Live Theatre K-line, positions & PnL are frozen intact and restore losslessly on exit",
     histStartPreShock: "2h Pre-Shock",
     histStartFull: "2d Before (Full)",
     histStartPeak: "Crisis Peak",
@@ -476,9 +482,15 @@ const DICT = {
     btnLoad: "加载",
     btnPlay: "播放",
     btnReset: "重置",
+    lblReplayAutoPause: "暂停实时盘",
+    replayAutoPauseTip: "进入录像回放时自动暂停后台实时剧场，切回实时剧场时自动续播，避免错过盘面行情",
+    msgReplayPausedLive: "进入回放，实时剧场已自动暂停",
+    msgLiveRestored: "实时剧场已无损恢复",
 
     // Historical Black Swan Arena
     hdrHistArena: "历史大考",
+    histLivePreserved: "🟢 实时已保活",
+    histLivePreservedTip: "独立历史沙箱运行中——你的实时剧场 K 线、持仓与盈亏已无损冻结，退出大考即刻原样恢复",
     histStartPreShock: "爆发前 2 小时",
     histStartFull: "事件前 2 天全程",
     histStartPeak: "危机高潮切入",

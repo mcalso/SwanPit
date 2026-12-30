@@ -127,6 +127,7 @@ const state = {
   scenarios: [],
   historicalState: null,
   historicalFacts: [],
+  pendingExitReplayResume: false,
   simBaseNs: null,
   lastSimTsNs: 0,
   tradeCount: 0,
@@ -1456,6 +1457,13 @@ function ingestEvent(type, data, isFastForward = false) {
     $("kpiClock").textContent = formatSimTime(data.sim_ts_ns);
   }
 
+  if (type === "session_restored") {
+    resetVisualState();
+    ingestEvent("init_state", data, false);
+    showStudioToast(`✓ ${t("msgLiveRestored")}`, "warn");
+    return;
+  }
+
   if (type === "init_state") {
     // Authoritative synchronous session_id check eliminates ws.onopen /api/health blanking race!
     if (data.session_id) {
@@ -1888,7 +1896,10 @@ function ingestEvent(type, data, isFastForward = false) {
       }
       if (typeof data.avg_entry_price === "number") {
         d.avg_entry_price = data.avg_entry_price;
-        if (!d.fills && Math.abs(d.position_qty) > 1e-9) {
+        if (Math.abs(d.position_qty) <= 1e-9) {
+          d._localPos = 0;
+          d._localAvgEntry = 0;
+        } else if (!d.fills) {
           d._localPos = d.position_qty;
           d._localAvgEntry = data.avg_entry_price;
         }
@@ -2110,6 +2121,10 @@ function connectLiveWS() {
     const pill = $("connPill");
     pill.textContent = t("connLive");
     pill.className = "pill pill-live";
+    if (state.pendingExitReplayResume) {
+      state.pendingExitReplayResume = false;
+      sendGodCmd({ cmd: "exit_replay_resume" });
+    }
   };
 
   ws.onmessage = (evt) => {
@@ -2501,6 +2516,7 @@ function renderHistoricalState(st) {
   const pctEl = $("histProgressTxt");
   const pauseBtn = $("btnHistPause");
   const stopBtn = $("btnHistStop");
+  const liveSavedPill = $("histLiveSavedPill");
   if (!clockEl || !phaseEl || !basisEl) return;
 
   if (!st || !st.active) {
@@ -2513,8 +2529,11 @@ function renderHistoricalState(st) {
     if (pctEl) pctEl.textContent = "0%";
     pauseBtn?.classList.add("hidden");
     stopBtn?.classList.add("hidden");
+    liveSavedPill?.classList.add("hidden");
     return;
   }
+
+  liveSavedPill?.classList.toggle("hidden", !st.live_preserved);
 
   clockEl.textContent = st.hist_clock || "Day 1 · 00:00 UTC";
   const phaseMap = {
@@ -2556,11 +2575,20 @@ function switchMode(newMode) {
   if (newMode === state.mode) return;
   const prevMode = state.mode;
 
+  let flushDelayMs = 0;
   if (newMode === "replay") {
-    // Stop active Historical Arena backend driver cleanly BEFORE closing live WS!
+    const wantAutoPause = Boolean($("chkReplayAutoPause")?.checked);
+    // Stop active Historical Arena sandbox OR auto-pause Live Theatre BEFORE closing WS!
     if (prevMode === "historical" && state.historicalState?.active) {
-      sendGodCmd({ cmd: "historical_control", action: "stop" });
+      sendGodCmd({ cmd: "historical_control", action: "stop", keep_live_paused: wantAutoPause });
       state.historicalState = { active: false };
+      state.pendingExitReplayResume = wantAutoPause;
+      flushDelayMs = 80;
+    } else if (prevMode === "live" && wantAutoPause && state.ws?.readyState === WebSocket.OPEN) {
+      sendGodCmd({ cmd: "enter_replay_pause" });
+      state.pendingExitReplayResume = true;
+      flushDelayMs = 60;
+      showStudioToast(`⏸ ${t("msgReplayPausedLive")}`, "warn");
     }
     cancelReconnectTimer();
   }
@@ -2578,7 +2606,18 @@ function switchMode(newMode) {
     if (state.ws) {
       const oldWs = state.ws;
       state.ws = null;
-      oldWs.close();
+      oldWs.onmessage = null;
+      oldWs.onclose = null;
+      oldWs.onerror = null;
+      if (flushDelayMs > 0) {
+        setTimeout(() => {
+          try {
+            oldWs.close();
+          } catch (_) {}
+        }, flushDelayMs);
+      } else {
+        oldWs.close();
+      }
     }
     state.connState = "replay";
     $("connPill").textContent = t("connReplay");
@@ -3461,6 +3500,17 @@ function bindEvents() {
   });
 
   // Replay Player Controls
+  if ($("chkReplayAutoPause")) {
+    try {
+      const saved = localStorage.getItem("swanpit_replay_autopause");
+      if (saved === "0") $("chkReplayAutoPause").checked = false;
+    } catch (_) {}
+    $("chkReplayAutoPause").onchange = (e) => {
+      try {
+        localStorage.setItem("swanpit_replay_autopause", e.target.checked ? "1" : "0");
+      } catch (_) {}
+    };
+  }
   $("btnLoadReplay").onclick = () => loadSelectedReplay(true);
   $("btnReplayPlay").onclick = () => replayCtrl.togglePlay();
   $("btnReplayRestart").onclick = () => {

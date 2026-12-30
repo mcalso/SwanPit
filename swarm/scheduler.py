@@ -321,7 +321,7 @@ class SwarmScheduler:
         except asyncio.TimeoutError:
             return False
 
-    async def cancel_pending_wakeups(self) -> None:
+    async def cancel_pending_wakeups(self, *, reset_metrics: bool = True) -> None:
         """Bumps session epoch and cancels all in-flight wakeup tasks cleanly."""
         self._session_epoch += 1
         tasks = list(self._pending_tasks)
@@ -338,9 +338,11 @@ class SwarmScheduler:
             st.queued_trigger_reason = ""
             st.queued_trigger_priority = 0
             st.queued_bypass_cooldown = False
-            st.reset_metrics()
-        for sp in self.system_pools.values():
-            sp.reset_metrics()
+            if reset_metrics:
+                st.reset_metrics()
+        if reset_metrics:
+            for sp in self.system_pools.values():
+                sp.reset_metrics()
 
     async def reset_for_new_session(self, reregister_accounts: bool = True) -> None:
         """Resets all cognitive/exchange caches, agent states, and optionally re-registers accounts."""
@@ -697,7 +699,26 @@ class SwarmScheduler:
         ):
             st_ev = self.account_states.get(acct_id)
             if st_ev is not None:
-                st_ev.position_qty += side_mult * te.qty
+                # Keep entry_notional atomically synchronized with position_qty on every fill
+                # (mirrors C++ risk_engine.hpp weighted-average accounting so AVG never tears!)
+                old_pos = st_ev.position_qty
+                delta = side_mult * te.qty
+                new_pos = old_pos + delta
+                exec_notional_q = int(round(notional * QUOTE_SCALE))
+                if old_pos == 0 or (old_pos > 0 and delta > 0) or (old_pos < 0 and delta < 0):
+                    st_ev.entry_notional += exec_notional_q
+                else:
+                    old_abs = abs(old_pos)
+                    fill_abs = abs(delta)
+                    if fill_abs < old_abs:
+                        closed_entry = (st_ev.entry_notional * fill_abs) // old_abs
+                        st_ev.entry_notional = max(0, st_ev.entry_notional - closed_entry)
+                    elif fill_abs == old_abs:
+                        st_ev.entry_notional = 0
+                    else:
+                        rem_abs = fill_abs - old_abs
+                        st_ev.entry_notional = int(round((px * (rem_abs / QTY_SCALE)) * QUOTE_SCALE))
+                st_ev.position_qty = new_pos
 
             st: Optional[AgentRuntimeState | SystemPoolRuntimeState] = None
             aid = self.acct_to_agent.get(acct_id)
@@ -784,7 +805,7 @@ class SwarmScheduler:
                 avg_entry = (
                     (acct.entry_notional / QUOTE_SCALE) / abs(pos_qty)
                     if abs(pos_qty) > 1e-9 and acct.entry_notional > 0
-                    else sp._sim_avg_entry
+                    else (sp._sim_avg_entry if abs(pos_qty) > 1e-9 else 0.0)
                 )
             else:
                 wallet_usd = float(sp.initial_balance_usd)
@@ -868,7 +889,7 @@ class SwarmScheduler:
             avg_entry = (
                 (acct.entry_notional / QUOTE_SCALE) / abs(pos_qty)
                 if abs(pos_qty) > 1e-9 and acct.entry_notional > 0
-                else st._sim_avg_entry
+                else (st._sim_avg_entry if abs(pos_qty) > 1e-9 else 0.0)
             )
         else:
             wallet_usd = float(p.initial_balance_usd)
