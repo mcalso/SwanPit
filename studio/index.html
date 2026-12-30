@@ -236,15 +236,26 @@
                   <option value="0.55" data-i18n="anchorLoose">Anchor 55% (Deep Wicks)</option>
                   <option value="0.0" data-i18n="anchorFork">0% Fork Universe</option>
                 </select>
-                <label class="check-row hist-check" data-i18n-title="histBlindTip" title="Hide real historical event name in UI until Crash Autopsy reveal (AI agents are ALWAYS blind)">
-                  <input id="chkHistBlind" type="checkbox" checked />
-                  <span data-i18n="lblHistBlind">Blind Test</span>
+                <label class="check-row hist-check" data-i18n-title="histBlindTip" title="Mask real historical event names & factual timeline in YOUR UI until Crash Autopsy (AI desks are ALWAYS 100% blind)">
+                  <input id="chkHistBlind" type="checkbox" />
+                  <span data-i18n="lblHistBlind">Blind Me</span>
                 </label>
               </div>
               <div class="hist-group">
                 <button id="btnHistStart" class="btn btn-green-outline btn-xs" data-i18n="btnHistStart">▶ START EXAM</button>
                 <button id="btnHistPause" class="btn btn-ghost btn-xs hidden" data-i18n="btnPause">PAUSE</button>
                 <button id="btnHistStop" class="btn btn-red-outline btn-xs hidden" data-i18n="btnHistStop">STOP</button>
+              </div>
+            </div>
+
+            <div id="histBriefStrip" class="hist-brief-row">
+              <div class="hist-brief-main">
+                <span id="histBriefArch" class="pill pill-warn mono">—</span>
+                <span id="histBriefText" class="hist-brief-text"></span>
+              </div>
+              <div class="hist-brief-tools">
+                <span class="hist-ai-blind-pill mono" data-i18n="histAiAlwaysBlind" data-i18n-title="histAiAlwaysBlindTip" title="AI desks only see normalized $10,000 prices and strictly anonymized cold wires">🔒 AI 100% BLIND</span>
+                <button id="btnHistDossier" type="button" class="btn btn-cyan btn-xs" data-i18n="btnHistDossier">📖 DOSSIER &amp; TIMELINE</button>
               </div>
             </div>
 
@@ -608,6 +619,44 @@
           <div id="deskTabPosts" class="desk-tab-pane scroll-list feed-cards hidden"></div>
           <div id="deskTabFills" class="desk-tab-pane scroll-list hidden"></div>
         </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Historical Dossier & Real Timeline Modal -->
+  <div id="histDossierModal" class="modal-backdrop hidden" role="dialog" aria-modal="true">
+    <div class="modal-card modal-dossier">
+      <div class="modal-hdr modal-hdr-cyan">
+        <div class="modal-title-group">
+          <span id="dossierModalTitle" class="mono" data-i18n="modalDossierTitle">HISTORICAL DOSSIER &amp; REAL TIMELINE</span>
+          <span id="dossierDiffBadge" class="pill pill-warn mono"></span>
+        </div>
+        <div class="modal-actions">
+          <button id="btnDossierStart" type="button" class="btn btn-green-outline btn-xs" data-i18n="btnHistStart">▶ START EXAM</button>
+          <button id="btnCloseHistDossier" type="button" class="btn btn-red-outline btn-xs" data-i18n="btnClose">CLOSE</button>
+        </div>
+      </div>
+
+      <div class="dossier-modal-body">
+        <div id="dossierMetaBar" class="dossier-meta-bar mono"></div>
+
+        <div class="dossier-summary-card">
+          <div class="dossier-summary-hdr">
+            <span id="dossierEventTitle" class="dossier-event-title"></span>
+            <span class="hist-ai-blind-pill mono" data-i18n="histAiAlwaysBlind" data-i18n-title="histAiAlwaysBlindTip">🔒 AI 100% BLIND</span>
+          </div>
+          <p id="dossierSummaryText" class="dossier-summary-text"></p>
+          <div class="dossier-lesson-row">
+            <span class="dossier-lesson-lbl mono" data-i18n="dossierLessonLbl">EXAM FOCUS</span>
+            <span id="dossierLessonText" class="dossier-lesson-text"></span>
+          </div>
+        </div>
+
+        <div class="dossier-tl-hdr">
+          <span class="mono" data-i18n="dossierTimelineHdr">DUAL-TRACK TIMELINE (REAL FACT vs AI BLIND WIRE)</span>
+          <span id="dossierTlCount" class="mono muted"></span>
+        </div>
+        <div id="histDossierTimeline" class="dossier-tl-list scroll-list"></div>
       </div>
     </div>
   </div>

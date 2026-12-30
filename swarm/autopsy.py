@@ -123,10 +123,26 @@ def render_autopsy_markdown(report: dict[str, Any]) -> str:
                 f"- **Blind Codename (盲测代号)**: `{rev.get('blind_codename_zh', '')}` (`{rev.get('symbol', '')}` | `{rev.get('start_iso', '')[:10]}` → `{rev.get('end_iso', '')[:10]}` | Raw Start `${float(rev.get('first_open_raw', 0)):,.4f}`)",
                 f"- **Historical Max Drawdown**: `{float(rev.get('max_drawdown_pct', 0)):+.1f}%` | **Completed**: `{float(rev.get('progress_pct', 0)):.1f}%`",
                 f"- **Local Perp Basis Dislocation (Scheme B)**: Peak Discount `{float(rev.get('peak_neg_basis_bps', 0)):+.1f} bps` | Peak Premium `{float(rev.get('peak_pos_basis_bps', 0)):+.1f} bps` | Mode: `{mode_lbl}`",
-                f"- **Historical Post-Mortem**: {rev.get('reveal_note_zh', '')}",
+                f"- **Historical Post-Mortem**: {rev.get('summary_zh') or rev.get('reveal_note_zh', '')}",
+                *(
+                    [f"- **Microstructure Exam Focus**: {rev.get('microstructure_lesson_zh', '')}"]
+                    if rev.get("microstructure_lesson_zh")
+                    else []
+                ),
                 "",
             ]
         )
+        fired_tl = rev.get("fired_timeline") or []
+        if fired_tl:
+            lines.append("### Triggered Real-World Timeline Milestones (本场触发的真实历史节点对照)")
+            for item in fired_tl:
+                utc_short = str(item.get("utc_iso", ""))[:16].replace("T", " ")
+                fact_txt = item.get("fact_zh") or item.get("fact_en") or ""
+                ai_wire = item.get("headline") or ""
+                lines.append(f"- **`{item.get('hist_clock', '')}`** (`{utc_short} UTC`): {fact_txt}")
+                if ai_wire:
+                    lines.append(f"  - *AI Blind Wire*: `{ai_wire}`")
+            lines.append("")
     lines.extend([
         "## 1. Microstructure & Risk Summary",
         f"- **Final Mark Price**: `${s['final_mark_price_usd']:,.2f}` (Spread: `{s['final_spread_bps']:.2f} bps`, Peak Spread: `{s['peak_spread_bps']:.2f} bps`, OFI: `{s['final_ofi']:+.3f}`)",

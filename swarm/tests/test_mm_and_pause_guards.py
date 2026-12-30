@@ -61,6 +61,9 @@ class _FakeClient:
     async def register_account(self, *args, **kwargs) -> None:
         pass
 
+    async def set_external_index(self, *args, **kwargs) -> None:
+        pass
+
 
 class _FakeSchedulerForBroker:
     def __init__(self) -> None:
@@ -874,6 +877,147 @@ console.log('EQUITY_CHART_OK', ops.length);
         for i in range(1, len(bars)):
             self.assertGreater(bars[i][0], bars[i - 1][0])
         self.assertLess(len(bars), 4200)
+
+    def test_historical_dual_track_timelines_and_human_ai_blind_decoupling(self) -> None:
+        import re
+
+        from swarm.autopsy import render_autopsy_markdown
+        from swarm.historical import HistoricalScenarioRunner, list_scenarios
+        from swarm.isolation import EpistemicAuditor
+
+        scenarios = list_scenarios()
+        self.assertEqual(len(scenarios), 5)
+
+        leak_re = re.compile(
+            r"\b("
+            r"btc|bitcoin|eth|ethereum|luna|ust|terra|ftx|ftt|alameda|usdc|circle|svb|silicon valley|"
+            r"silvergate|signature|binance|coinbase|bitmex|okx|bybit|coindesk|trump|cz|zhao|sbf|bankman|"
+            r"do kwon|kwon|fed|federal reserve|fdic|sec|usde|wbeth|bnsol|curve|anchor|lfg|"
+            r"2019|2020|2021|2022|2023|2024|2025|2026"
+            r")\b",
+            re.IGNORECASE,
+        )
+
+        total_wires = 0
+        for sc in scenarios:
+            self.assertTrue(sc.get("summary_zh"), f"{sc['id']} missing summary_zh")
+            self.assertTrue(sc.get("summary_en"), f"{sc['id']} missing summary_en")
+            self.assertTrue(sc.get("microstructure_lesson_zh"), f"{sc['id']} missing microstructure_lesson_zh")
+            self.assertTrue(sc.get("microstructure_lesson_en"), f"{sc['id']} missing microstructure_lesson_en")
+            wires = sc.get("wires") or []
+            self.assertGreaterEqual(len(wires), 14, f"{sc['id']} should have >=14 dual-track wires")
+            self.assertEqual(sc.get("wire_count"), len(wires))
+            total_wires += len(wires)
+
+            prev_bar = -1
+            for w in wires:
+                self.assertGreaterEqual(int(w["bar_idx"]), prev_bar, f"{sc['id']} wires not sorted")
+                prev_bar = int(w["bar_idx"])
+                self.assertTrue(w.get("utc_iso"), f"{sc['id']} wire missing utc_iso")
+                self.assertTrue(w.get("fact_zh"), f"{sc['id']} wire missing fact_zh")
+                self.assertTrue(w.get("fact_en"), f"{sc['id']} wire missing fact_en")
+                # AI-facing headline MUST be 100% Truman-clean & anti-memorization-clean!
+                EpistemicAuditor.assert_clean(w["headline"])
+                m = leak_re.search(w["headline"])
+                self.assertIsNone(
+                    m,
+                    f"{sc['id']} AI headline leaked historical identifier '{m.group(0) if m else ''}': {w['headline']}",
+                )
+        self.assertGreaterEqual(total_wires, 70)
+
+        # Verify Human/AI blind-test decoupling in HistoricalScenarioRunner:
+        #   - defaults to blind_mode=False (human UI shows real title & summary)
+        #   - on_wire_inject ONLY receives anonymized AI headline (NEVER fact_zh / real event names!)
+        #   - on_wire_fact receives human-only fact & populates autopsy reveal + markdown!
+        async def _run_runner() -> None:
+            fake = _FakeClient()
+            ai_wires: list[str] = []
+            human_facts: list[dict] = []
+
+            async def _on_wire(headline: str) -> None:
+                ai_wires.append(headline)
+
+            async def _on_fact(fact: dict) -> None:
+                human_facts.append(fact)
+
+            runner = HistoricalScenarioRunner(
+                client=fake,  # type: ignore[arg-type]
+                on_wire_inject=_on_wire,
+                on_wire_fact=_on_fact,
+            )
+            self.assertFalse(runner.blind_mode)
+
+            # Start at exact bar_idx of crisis_05_2025_1011's peak tariff shock wire (bar 826)
+            st = await runner.start(
+                "crisis_05_2025_1011",
+                start_offset_key="826",
+                speed=12.0,
+                auto_slowmo=False,
+            )
+            self.assertTrue(st["active"])
+            self.assertFalse(st["blind_mode"])
+            self.assertTrue(st["revealed"])
+            self.assertIn("2025-10-11", st["real_title_zh"])
+            self.assertTrue(st.get("summary_zh"))
+
+            # Let driver loop fire the wire at bar 826
+            for _ in range(25):
+                if ai_wires and human_facts:
+                    break
+                await asyncio.sleep(0.02)
+
+            self.assertGreaterEqual(len(ai_wires), 1)
+            self.assertGreaterEqual(len(human_facts), 1)
+            for hw in ai_wires:
+                EpistemicAuditor.assert_clean(hw)
+                self.assertIsNone(leak_re.search(hw), f"AI wire leaked real entity: {hw}")
+            self.assertTrue(human_facts[0].get("fact_zh"))
+            self.assertTrue(human_facts[0].get("utc_iso"))
+
+            reveal = runner.autopsy_reveal_summary()
+            self.assertIsNotNone(reveal)
+            assert reveal is not None
+            self.assertGreaterEqual(len(reveal.get("fired_timeline", [])), 1)
+
+            md = render_autopsy_markdown(
+                {
+                    "summary": {
+                        "final_mark_price_usd": 9800.0,
+                        "final_spread_bps": 12.0,
+                        "peak_spread_bps": 85.0,
+                        "final_ofi": -0.45,
+                        "peak_liq_evap_pct": 42.0,
+                        "mm_regime_switches": 2,
+                        "total_liquidations": 1,
+                        "backstop_absorbed_usd": 0.0,
+                        "guardrail_triggers": 1,
+                        "max_guardrail_latency_us": 4.5,
+                    },
+                    "llm_cost": {
+                        "total_calls": 0,
+                        "actual_cost_usd": 0.0,
+                        "projected_deepseek_usd": 0.0,
+                        "projected_gemini_flash_usd": 0.0,
+                    },
+                    "leaderboard": [],
+                    "deception_events": [],
+                    "historical_reveal": reveal,
+                }
+            )
+            self.assertIn("Triggered Real-World Timeline Milestones", md)
+            utc_short = str(human_facts[0]["utc_iso"])[:16].replace("T", " ")
+            self.assertIn(utc_short, md)
+
+            await runner.stop()
+
+        asyncio.run(_run_runner())
+
+        # Frontend DOM check: human UI defaults to non-blind (chkHistBlind unchecked) + Dossier modal exists
+        html = (REPO_ROOT / "studio" / "index.html").read_text(encoding="utf-8")
+        self.assertIn('<input id="chkHistBlind" type="checkbox" />', html)
+        self.assertIn('id="histBriefStrip"', html)
+        self.assertIn('id="histDossierModal"', html)
+        self.assertIn('id="histDossierTimeline"', html)
 
 
 if __name__ == "__main__":

@@ -126,6 +126,7 @@ const state = {
   whaleProgram: { active: false },
   scenarios: [],
   historicalState: null,
+  historicalFacts: [],
   simBaseNs: null,
   lastSimTsNs: 0,
   tradeCount: 0,
@@ -301,6 +302,7 @@ function resetVisualState({ keepCustomDesks = false } = {}) {
   state.crowdSentiment = 0;
   state.squarePosts = [];
   state.thoughtItems = [];
+  state.historicalFacts = [];
   state.lastLlmCost = null;
   state.inspectedDeskDetail = null;
   state.whaleProgram = { active: false };
@@ -566,6 +568,9 @@ function refreshDynamicI18n() {
   renderWhaleProgramBar(state.whaleProgram);
   if (typeof renderScenarioSelector === "function") renderScenarioSelector();
   if (typeof renderHistoricalState === "function") renderHistoricalState(state.historicalState);
+  if (typeof renderHistDossierModal === "function" && $("histDossierModal") && !$("histDossierModal").classList.contains("hidden")) {
+    renderHistDossierModal();
+  }
   if (typeof renderStudioModal === "function" && $("addTraderModal") && !$("addTraderModal").classList.contains("hidden")) {
     renderStudioModal();
   }
@@ -1427,7 +1432,7 @@ function updateSentimentBar(sent) {
 
 function pushWireLog(cls, tag, tsNs, text) {
   const card = document.createElement("div");
-  const safeCls = ["", "wire-card", "mm-card", "thought-card", "deception-card"].includes(cls) ? cls : "";
+  const safeCls = ["", "wire-card", "mm-card", "fact-card", "thought-card", "deception-card"].includes(cls) ? cls : "";
   card.className = `feed-card ${safeCls}`.trim();
   card.innerHTML = `<div class="card-meta"><span class="card-author">${escHtml(tag)}</span><span>${formatSimTime(tsNs)}</span></div><div class="card-body"></div>`;
   card.querySelector(".card-body").textContent = text;
@@ -1605,6 +1610,9 @@ function ingestEvent(type, data, isFastForward = false) {
     }
     if (data.historical_state) {
       state.historicalState = data.historical_state;
+      if (data.historical_state.active && typeof data.historical_state.blind_mode === "boolean" && $("chkHistBlind")) {
+        $("chkHistBlind").checked = data.historical_state.blind_mode;
+      }
       if (data.historical_state.active && state.mode === "live") {
         // Restore active Historical Arena console automatically after page reload!
         switchMode("historical");
@@ -1613,8 +1621,10 @@ function ingestEvent(type, data, isFastForward = false) {
         state.paused = data.historical_state.paused;
         syncPauseUI();
       }
+      renderScenarioSelector();
       renderHistoricalState(state.historicalState);
     }
+    state.historicalFacts = Array.isArray(data.historical_facts) ? data.historical_facts.slice(-40) : [];
     const hasServerMarkers = Array.isArray(data.kline_markers);
     for (const w of data.recent_wires || []) {
       if (hasServerMarkers) {
@@ -1622,6 +1632,11 @@ function ingestEvent(type, data, isFastForward = false) {
         pushWireLog(isAmb ? "" : "wire-card", isAmb ? `AMBIENT #${w.wire_id || ""}` : `WIRE #${w.wire_id || ""}`, w.sim_ts_ns, String(w.text || ""));
       } else {
         ingestEvent("wire_bulletin", w, true);
+      }
+    }
+    if (!$("chkHistBlind")?.checked) {
+      for (const fact of state.historicalFacts) {
+        renderHistoricalFactCard(fact);
       }
     }
     return;
@@ -1939,6 +1954,9 @@ function ingestEvent(type, data, isFastForward = false) {
         syncPauseUI();
       }
       renderHistoricalState(state.historicalState);
+      if ($("histDossierModal") && !$("histDossierModal").classList.contains("hidden")) {
+        renderHistDossierModal();
+      }
     }
     return;
   }
@@ -1951,6 +1969,18 @@ function ingestEvent(type, data, isFastForward = false) {
       syncPauseUI();
     }
     renderHistoricalState(data);
+    return;
+  }
+
+  if (type === "historical_wire_fact") {
+    state.historicalFacts.push(data);
+    if (state.historicalFacts.length > 40) state.historicalFacts = state.historicalFacts.slice(-40);
+    if (!$("chkHistBlind")?.checked) {
+      renderHistoricalFactCard(data);
+    }
+    if ($("histDossierModal") && !$("histDossierModal").classList.contains("hidden")) {
+      renderHistDossierModal();
+    }
     return;
   }
 
@@ -2240,14 +2270,35 @@ async function fetchScenarios() {
   } catch (_) {}
 }
 
+function getSelectedScenario() {
+  const sid = $("selScenario")?.value || state.historicalState?.scenario_id || "";
+  return state.scenarios.find((s) => s.id === sid) || state.scenarios[0] || null;
+}
+
+function formatHistUtcShort(isoStr) {
+  const s = String(isoStr || "").trim();
+  if (!s) return "";
+  return s.length >= 16 ? `${s.slice(0, 16).replace("T", " ")} UTC` : s;
+}
+
+function renderHistoricalFactCard(fact) {
+  if (!fact) return;
+  const isZh = getLang() === "zh";
+  const body = isZh ? (fact.fact_zh || fact.fact_en || "") : (fact.fact_en || fact.fact_zh || "");
+  if (!body) return;
+  const tag = `📜 ${t("wireRealFactTag")}${fact.hist_clock ? ` · ${fact.hist_clock}` : ""}`;
+  pushWireLog("fact-card", tag, fact.sim_ts_ns || state.lastSimTsNs, body);
+}
+
 function renderScenarioSelector() {
   const sel = $("selScenario");
   if (!sel) return;
-  const prevVal = sel.value;
+  const prevVal = sel.value || state.historicalState?.scenario_id || "";
   const isZh = getLang() === "zh";
   const blind = Boolean($("chkHistBlind")?.checked);
   if (!state.scenarios.length) {
     sel.innerHTML = `<option value="">(no scenarios archived)</option>`;
+    renderScenarioBriefStrip();
     return;
   }
   sel.innerHTML = state.scenarios
@@ -2257,13 +2308,189 @@ function renderScenarioSelector() {
         : (isZh ? sc.real_title_zh : sc.real_title_en);
       const days = sc.stats?.duration_days ?? "";
       const dd = sc.stats?.max_drawdown_pct ?? 0;
-      const meta = blind ? `${days}d` : `${days}d · ${Number(dd).toFixed(0)}%`;
+      const wCnt = Number(sc.wire_count || (sc.wires || []).length || 0);
+      const wTag = wCnt ? (isZh ? ` · ${wCnt}条` : ` · ${wCnt}w`) : "";
+      const meta = blind ? `${days}d${wTag}` : `${Number(dd).toFixed(0)}%${wTag}`;
       return `<option value="${escHtml(sc.id)}">${escHtml(title)} (${meta})</option>`;
     })
     .join("");
   if (prevVal && state.scenarios.some((s) => s.id === prevVal)) {
     sel.value = prevVal;
   }
+  renderScenarioBriefStrip();
+  if ($("histDossierModal") && !$("histDossierModal").classList.contains("hidden")) {
+    renderHistDossierModal();
+  }
+}
+
+function renderScenarioBriefStrip() {
+  const strip = $("histBriefStrip");
+  const archEl = $("histBriefArch");
+  const textEl = $("histBriefText");
+  const btnEl = $("btnHistDossier");
+  if (!strip || !archEl || !textEl) return;
+
+  const sc = getSelectedScenario();
+  if (!sc) {
+    archEl.textContent = "—";
+    textEl.textContent = "";
+    textEl.title = "";
+    return;
+  }
+  const isZh = getLang() === "zh";
+  const blind = Boolean($("chkHistBlind")?.checked);
+  const archFull = isZh ? (sc.archetype_zh || sc.archetype_en || "") : (sc.archetype_en || sc.archetype_zh || "");
+  const archShort = archFull.split(/[（(]/)[0].trim() || archFull;
+  const diff = sc.difficulty || "";
+  archEl.textContent = diff ? `${archShort} ${diff}` : archShort;
+  archEl.title = diff ? `${archFull} ${diff}` : archFull;
+
+  const summary = isZh ? (sc.summary_zh || sc.reveal_note_zh || "") : (sc.summary_en || sc.reveal_note_en || "");
+  const lesson = isZh
+    ? (sc.microstructure_lesson_zh || sc.microstructure_lesson_en || "")
+    : (sc.microstructure_lesson_en || sc.microstructure_lesson_zh || "");
+
+  const line = blind
+    ? `${t("dossierLessonLbl")}: ${lesson || arch}`
+    : summary && lesson
+      ? `${summary} · ${t("dossierLessonLbl")}: ${lesson}`
+      : summary || lesson;
+  textEl.textContent = line;
+  textEl.title = line;
+
+  if (btnEl) {
+    const wCnt = Number(sc.wire_count || (sc.wires || []).length || 0);
+    btnEl.textContent = wCnt ? `${t("btnHistDossier")} (${wCnt})` : t("btnHistDossier");
+  }
+}
+
+function openHistDossierModal() {
+  if (!state.scenarios.length) {
+    fetchScenarios().then(() => {
+      renderHistDossierModal();
+      $("histDossierModal")?.classList.remove("hidden");
+    });
+    return;
+  }
+  renderHistDossierModal();
+  $("histDossierModal")?.classList.remove("hidden");
+}
+
+function closeHistDossierModal() {
+  $("histDossierModal")?.classList.add("hidden");
+}
+
+function jumpOrStartHistoricalBar(scenarioId, barIdx) {
+  if (!scenarioId || !Number.isFinite(barIdx)) return;
+  const barStr = String(Math.max(0, Math.round(barIdx)));
+  if ($("selScenario")) $("selScenario").value = scenarioId;
+  renderScenarioBriefStrip();
+  if (state.historicalState?.active && state.historicalState.scenario_id === scenarioId) {
+    sendGodCmd({ cmd: "historical_control", action: "jump", value: barStr });
+  } else {
+    sendGodCmd({
+      cmd: "start_historical",
+      scenario_id: scenarioId,
+      start_offset: barStr,
+      speed: Number($("selHistSpeed")?.value) || 2.5,
+      anchor_weight: Number($("selHistAnchor")?.value ?? 0.85),
+      blind_mode: Boolean($("chkHistBlind")?.checked),
+      auto_slowmo: Boolean($("chkHistSlowmo")?.checked),
+    });
+  }
+  closeHistDossierModal();
+}
+
+function renderHistDossierModal() {
+  const sc = getSelectedScenario();
+  if (!sc) return;
+  const isZh = getLang() === "zh";
+  const blind = Boolean($("chkHistBlind")?.checked);
+  const st = state.historicalState;
+  const isSameActive = Boolean(st?.active && st.scenario_id === sc.id);
+
+  if ($("dossierDiffBadge")) {
+    const arch = isZh ? (sc.archetype_zh || "") : (sc.archetype_en || "");
+    $("dossierDiffBadge").textContent = `${arch}${sc.difficulty ? ` · ${sc.difficulty}` : ""}`;
+  }
+  if ($("dossierEventTitle")) {
+    $("dossierEventTitle").textContent = blind
+      ? (isZh ? sc.blind_codename_zh : sc.blind_codename_en)
+      : (isZh ? sc.real_title_zh : sc.real_title_en);
+  }
+  if ($("dossierSummaryText")) {
+    $("dossierSummaryText").textContent = blind
+      ? t("dossierBlindMasked")
+      : (isZh ? (sc.summary_zh || sc.reveal_note_zh || "") : (sc.summary_en || sc.reveal_note_en || ""));
+  }
+  if ($("dossierLessonText")) {
+    $("dossierLessonText").textContent = isZh
+      ? (sc.microstructure_lesson_zh || sc.microstructure_lesson_en || "")
+      : (sc.microstructure_lesson_en || sc.microstructure_lesson_zh || "");
+  }
+
+  const metaEl = $("dossierMetaBar");
+  if (metaEl) {
+    const days = sc.stats?.duration_days ?? "—";
+    const dd = sc.stats?.max_drawdown_pct;
+    const ddStr = blind ? "???" : `${Number(dd || 0).toFixed(2)}%`;
+    const wiresLen = (sc.wires || []).length;
+    const winStr = blind
+      ? "BLIND"
+      : `${String(sc.start_iso || "").slice(0, 16).replace("T", " ")} → ${String(sc.end_iso || "").slice(0, 16).replace("T", " ")} UTC`;
+    metaEl.innerHTML = [
+      `<span class="dossier-meta-chip"><span class="dossier-meta-lbl">${escHtml(t("dossierMetaDuration"))}</span><span class="dossier-meta-val">${escHtml(`${days}d`)}</span></span>`,
+      `<span class="dossier-meta-chip"><span class="dossier-meta-lbl">${escHtml(t("dossierMetaDrawdown"))}</span><span class="dossier-meta-val ${blind ? "" : "down"}">${escHtml(ddStr)}</span></span>`,
+      `<span class="dossier-meta-chip"><span class="dossier-meta-lbl">${escHtml(t("dossierMetaWires"))}</span><span class="dossier-meta-val">${escHtml(`${wiresLen} ${t("dossierWiresUnit")}`)}</span></span>`,
+      `<span class="dossier-meta-chip"><span class="dossier-meta-lbl">${escHtml(t("dossierMetaWindow"))}</span><span class="dossier-meta-val">${escHtml(winStr)}</span></span>`,
+    ].join("");
+  }
+
+  const wires = Array.isArray(sc.wires) ? sc.wires : [];
+  if ($("dossierTlCount")) {
+    const firedCnt = isSameActive ? Number(st.fired_wire_count || 0) : 0;
+    $("dossierTlCount").textContent = isSameActive
+      ? `${firedCnt} / ${wires.length} ${t("dossierWiresUnit")}`
+      : `${wires.length} ${t("dossierWiresUnit")}`;
+  }
+
+  const tlEl = $("histDossierTimeline");
+  if (!tlEl) return;
+  const firedBarSet = new Set(
+    state.historicalFacts.filter((f) => f.scenario_id === sc.id).map((f) => Number(f.bar_idx))
+  );
+  const curBarIdx = isSameActive ? Number(st.bar_idx || 0) : -1;
+  const validStages = new Set(["calm", "warn", "shock", "audit", "resume"]);
+  const jumpLbl = t(isSameActive ? "dossierJumpBtn" : "dossierStartHereBtn");
+
+  tlEl.innerHTML = wires
+    .map((w) => {
+      const bIdx = Number(w.bar_idx || 0);
+      const rawStage = String(w.stage || "warn").toLowerCase();
+      const stageCls = validStages.has(rawStage) ? `stage-${rawStage}` : "stage-warn";
+      const isFired = firedBarSet.has(bIdx) || (isSameActive && curBarIdx >= bIdx);
+      const factTxt = isZh ? (w.fact_zh || w.fact_en || "") : (w.fact_en || w.fact_zh || "");
+      const utcShort = formatHistUtcShort(w.utc_iso);
+      const utcBadge = !blind && utcShort ? `<span class="dossier-tl-utc">${escHtml(utcShort)}</span>` : "";
+      const firedBadge = isFired ? `<span class="dossier-fired-tag">${escHtml(t("dossierFiredTag"))}</span>` : "";
+      const factHtml = blind
+        ? `<div class="dossier-tl-fact is-masked">🔒 ${escHtml(t("dossierBlindMasked"))}</div>`
+        : `<div class="dossier-tl-fact">${escHtml(factTxt)}</div>`;
+      return `<div class="dossier-tl-item ${stageCls}${isFired ? " is-fired" : ""}">
+        <div class="dossier-tl-top">
+          <div class="dossier-tl-meta mono">
+            <span class="dossier-tl-clock">${escHtml(w.hist_clock || "")}</span>
+            ${utcBadge}
+            <span class="dossier-stage-tag ${stageCls}">${escHtml(rawStage.toUpperCase())}</span>
+            ${firedBadge}
+          </div>
+          <button type="button" class="chip chip-mm" data-dossier-jump="${bIdx}">▶ ${escHtml(jumpLbl)}</button>
+        </div>
+        ${factHtml}
+        <div class="dossier-tl-ai mono"><span class="dossier-tl-ai-lbl">🤖 ${escHtml(t("dossierAiWireLbl"))}:</span>${escHtml(w.headline || "")}</div>
+      </div>`;
+    })
+    .join("");
 }
 
 function renderHistoricalState(st) {
@@ -2317,7 +2544,10 @@ function renderHistoricalState(st) {
   stopBtn?.classList.remove("hidden");
 
   if ($("selScenario") && st.scenario_id) {
-    $("selScenario").value = st.scenario_id;
+    if ($("selScenario").value !== st.scenario_id) {
+      $("selScenario").value = st.scenario_id;
+      renderScenarioBriefStrip();
+    }
   }
 }
 
@@ -2883,6 +3113,34 @@ function bindEvents() {
   $("btnModeReplay").onclick = () => switchMode("replay");
 
   // Historical Black Swan Arena Controls (Scheme B)
+  if ($("selScenario")) {
+    $("selScenario").onchange = () => {
+      renderScenarioBriefStrip();
+      if ($("histDossierModal") && !$("histDossierModal").classList.contains("hidden")) {
+        renderHistDossierModal();
+      }
+    };
+  }
+  if ($("btnHistDossier")) {
+    $("btnHistDossier").onclick = () => openHistDossierModal();
+  }
+  if ($("btnCloseHistDossier")) {
+    $("btnCloseHistDossier").onclick = () => closeHistDossierModal();
+  }
+  if ($("btnDossierStart")) {
+    $("btnDossierStart").onclick = () => {
+      closeHistDossierModal();
+      $("btnHistStart")?.click();
+    };
+  }
+  if ($("histDossierTimeline")) {
+    $("histDossierTimeline").onclick = (e) => {
+      const btn = e.target.closest("[data-dossier-jump]");
+      if (!btn) return;
+      const sc = getSelectedScenario();
+      if (sc) jumpOrStartHistoricalBar(sc.id, Number(btn.dataset.dossierJump));
+    };
+  }
   if ($("chkHistBlind")) {
     $("chkHistBlind").onchange = () => {
       renderScenarioSelector();
@@ -3717,12 +3975,13 @@ function bindEvents() {
   };
 
   // Backdrop click & Escape key dismissal for modals (P2 UX)
-  for (const modalId of ["addTraderModal", "autopsyModal", "deskDetailModal"]) {
+  for (const modalId of ["addTraderModal", "autopsyModal", "deskDetailModal", "histDossierModal"]) {
     const modalEl = $(modalId);
     if (modalEl) {
       modalEl.addEventListener("click", (e) => {
         if (e.target === modalEl) {
           if (modalId === "deskDetailModal") closeDeskDetailModal();
+          else if (modalId === "histDossierModal") closeHistDossierModal();
           else modalEl.classList.add("hidden");
         }
       });
@@ -3730,6 +3989,10 @@ function bindEvents() {
   }
   window.addEventListener("keydown", (e) => {
     if (e.key !== "Escape") return;
+    if ($("histDossierModal") && !$("histDossierModal").classList.contains("hidden")) {
+      closeHistDossierModal();
+      return;
+    }
     if ($("deskDetailModal") && !$("deskDetailModal").classList.contains("hidden")) {
       closeDeskDetailModal();
       return;

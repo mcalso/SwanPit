@@ -268,6 +268,7 @@ class SwarmRuntime:
             get_clock_mode=lambda: self.scheduler.clock_mode,
             on_state_broadcast=self._broadcast_historical_state,
             on_wire_inject=self._inject_historical_wire,
+            on_wire_fact=self._broadcast_historical_wire_fact,
             on_mode_change=self._on_historical_mode_change,
             on_pause_change=self._on_pause_change,
             on_session_reset=self._reset_session_for_historical,
@@ -296,6 +297,7 @@ class SwarmRuntime:
         self._kline_archive_5s: list[list[Any]] = []
         self._kline_bars: list[list[Any]] = []
         self._kline_markers: list[dict[str, Any]] = []
+        self._historical_facts: list[dict[str, Any]] = []
         self._recent_tape: list[dict[str, Any]] = []
         self._latest_book_payload: Optional[dict[str, Any]] = None
         self._total_trades: int = 0
@@ -1151,7 +1153,7 @@ class SwarmRuntime:
                     start_offset_key=str(cmd.get("start_offset", "pre_shock")),
                     speed=float(cmd.get("speed", 2.5)),
                     anchor_weight=float(cmd.get("anchor_weight", 0.85)),
-                    blind_mode=bool(cmd.get("blind_mode", True)),
+                    blind_mode=bool(cmd.get("blind_mode", False)),
                     auto_slowmo=bool(cmd.get("auto_slowmo", True)),
                 )
                 await self._broadcast_ui("historical_reset", {"historical_state": st})
@@ -1255,6 +1257,7 @@ class SwarmRuntime:
                     "ambient_interval_s": self.scheduler.ambient_noise_interval_s,
                     "whale_program": dict(self._whale_prog_state),
                     "historical_state": self.historical.public_state(),
+                    "historical_facts": self._historical_facts[-30:],
                     "sim_base_ns": self._sim_base_ns or 0,
                     "latest_sim_ts_ns": self.scheduler._sim_ts_ns,
                     "kline_bars": self._kline_archive_5s + self._kline_bars,
@@ -1275,6 +1278,15 @@ class SwarmRuntime:
     async def _inject_historical_wire(self, headline: str) -> None:
         self._god_shock_id += 1
         await self.client.inject_shock(self._god_shock_id, headline)
+
+    async def _broadcast_historical_wire_fact(self, fact: dict[str, Any]) -> None:
+        """Human-UI-only dual-track factual context (NEVER injected into exchange or AI prompts!)."""
+        payload = {**fact, "sim_ts_ns": self.scheduler._sim_ts_ns}
+        self._historical_facts.append(payload)
+        if len(self._historical_facts) > 40:
+            self._historical_facts = self._historical_facts[-40:]
+        if self.enable_ws:
+            await self.ws_server.broadcast("historical_wire_fact", payload)
 
     def _on_historical_mode_change(self, active: bool) -> None:
         # Sparse AI wakeups in Historical Arena save LLM API spend over 9-day event spans
@@ -1303,6 +1315,7 @@ class SwarmRuntime:
         self._kline_archive_5s.clear()
         self._kline_bars.clear()
         self._kline_markers.clear()
+        self._historical_facts.clear()
         self._recent_tape.clear()
         self._latest_book_payload = None
         self._total_trades = 0

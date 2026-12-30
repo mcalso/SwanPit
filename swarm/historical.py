@@ -44,6 +44,21 @@ def list_scenarios(scenarios_dir: str = DEFAULT_SCENARIOS_DIR) -> list[dict[str,
                 doc = json.load(fh)
             if not isinstance(doc, dict) or not doc.get("id") or not doc.get("bars"):
                 continue
+            raw_wires = doc.get("wires") or []
+            wires_meta = [
+                {
+                    "bar_idx": int(w.get("bar_idx", 0)),
+                    "rel_min": float(w.get("rel_min", 0.0)),
+                    "hist_clock": format_relative_hist_clock(float(w.get("rel_min", 0.0))),
+                    "utc_iso": str(w.get("utc_iso", "")),
+                    "stage": str(w.get("stage", "warn")),
+                    "headline": str(w.get("headline", "")),
+                    "fact_zh": str(w.get("fact_zh", "")),
+                    "fact_en": str(w.get("fact_en", "")),
+                }
+                for w in raw_wires
+                if isinstance(w, dict) and w.get("headline")
+            ]
             out.append(
                 {
                     "id": doc["id"],
@@ -58,11 +73,17 @@ def list_scenarios(scenarios_dir: str = DEFAULT_SCENARIOS_DIR) -> list[dict[str,
                     "real_title_en": doc.get("real_title_en", doc["id"]),
                     "archetype_zh": doc.get("archetype_zh", ""),
                     "archetype_en": doc.get("archetype_en", ""),
+                    "summary_zh": doc.get("summary_zh", doc.get("reveal_note_zh", "")),
+                    "summary_en": doc.get("summary_en", doc.get("reveal_note_en", "")),
+                    "microstructure_lesson_zh": doc.get("microstructure_lesson_zh", ""),
+                    "microstructure_lesson_en": doc.get("microstructure_lesson_en", ""),
+                    "difficulty": doc.get("difficulty", "★★★★☆"),
                     "reveal_note_zh": doc.get("reveal_note_zh", ""),
                     "reveal_note_en": doc.get("reveal_note_en", ""),
                     "stats": doc.get("stats", {}),
                     "key_indices": doc.get("key_indices", {}),
-                    "wire_count": len(doc.get("wires") or []),
+                    "wire_count": len(wires_meta),
+                    "wires": wires_meta,
                 }
             )
         except Exception:
@@ -107,6 +128,7 @@ class HistoricalScenarioRunner:
         get_clock_mode: Optional[Callable[[], ClockMode]] = None,
         on_state_broadcast: Optional[Callable[[dict[str, Any]], Awaitable[None]]] = None,
         on_wire_inject: Optional[Callable[[str], Awaitable[None]]] = None,
+        on_wire_fact: Optional[Callable[[dict[str, Any]], Awaitable[None]]] = None,
         on_mode_change: Optional[Callable[[bool], None]] = None,
         on_pause_change: Optional[Callable[[bool], None]] = None,
         on_session_reset: Optional[Callable[[float, float, bool], Awaitable[None]]] = None,
@@ -117,13 +139,14 @@ class HistoricalScenarioRunner:
         self._get_clock_mode = get_clock_mode
         self._on_state_broadcast = on_state_broadcast
         self._on_wire_inject = on_wire_inject
+        self._on_wire_fact = on_wire_fact
         self._on_mode_change = on_mode_change
         self._on_pause_change = on_pause_change
         self._on_session_reset = on_session_reset
 
         self.active: bool = False
         self.bundle: Optional[dict[str, Any]] = None
-        self.blind_mode: bool = True
+        self.blind_mode: bool = False    # Human UI blind toggle ONLY; AI desks are ALWAYS 100% Truman-blind!
         self.bar_idx: int = 0
         self.paused: bool = False
         self.speed: float = 2.5          # 5m bars per wall-clock second (calm pace)
@@ -137,6 +160,7 @@ class HistoricalScenarioRunner:
         self.peak_neg_basis_bps: float = 0.0
         self.peak_pos_basis_bps: float = 0.0
         self._fired_wire_indices: set[int] = set()
+        self._fired_facts: list[dict[str, Any]] = []
         self._task: Optional[asyncio.Task[None]] = None
         self._lock = asyncio.Lock()
         self._jump_epoch: int = 0
@@ -187,6 +211,13 @@ class HistoricalScenarioRunner:
             "real_title_en": self.bundle.get("real_title_en", "") if revealed else "",
             "archetype_zh": self.bundle.get("archetype_zh", ""),
             "archetype_en": self.bundle.get("archetype_en", ""),
+            "summary_zh": self.bundle.get("summary_zh", self.bundle.get("reveal_note_zh", "")) if revealed else "",
+            "summary_en": self.bundle.get("summary_en", self.bundle.get("reveal_note_en", "")) if revealed else "",
+            "microstructure_lesson_zh": self.bundle.get("microstructure_lesson_zh", ""),
+            "microstructure_lesson_en": self.bundle.get("microstructure_lesson_en", ""),
+            "difficulty": self.bundle.get("difficulty", "★★★★☆"),
+            "fired_wire_count": len(self._fired_facts),
+            "total_wires": len(self.bundle.get("wires") or []),
             "bar_idx": idx,
             "total_bars": total,
             "progress_pct": round((idx / max(1, total - 1)) * 100.0, 1),
@@ -224,6 +255,11 @@ class HistoricalScenarioRunner:
             "real_title_en": self.bundle.get("real_title_en", ""),
             "reveal_note_zh": self.bundle.get("reveal_note_zh", ""),
             "reveal_note_en": self.bundle.get("reveal_note_en", ""),
+            "summary_zh": self.bundle.get("summary_zh", self.bundle.get("reveal_note_zh", "")),
+            "summary_en": self.bundle.get("summary_en", self.bundle.get("reveal_note_en", "")),
+            "microstructure_lesson_zh": self.bundle.get("microstructure_lesson_zh", ""),
+            "microstructure_lesson_en": self.bundle.get("microstructure_lesson_en", ""),
+            "fired_timeline": list(self._fired_facts[-15:]),
             "max_drawdown_pct": stats.get("max_drawdown_pct", 0.0),
             "progress_pct": round((self.bar_idx / max(1, len(self.bundle.get("bars") or []) - 1)) * 100.0, 1),
             "anchor_weight": round(self.anchor_weight, 2),
@@ -256,7 +292,7 @@ class HistoricalScenarioRunner:
         start_offset_key: str = "pre_shock",
         speed: float = 2.5,
         anchor_weight: float = 0.85,
-        blind_mode: bool = True,
+        blind_mode: bool = False,
         auto_slowmo: bool = True,
     ) -> dict[str, Any]:
         bundle = load_scenario_bundle(scenario_id, self.scenarios_dir)
@@ -290,6 +326,7 @@ class HistoricalScenarioRunner:
             self.peak_neg_basis_bps = 0.0
             self.peak_pos_basis_bps = 0.0
             self._fired_wire_indices.clear()
+            self._fired_facts.clear()
 
             self.bar_idx = self._resolve_offset_idx(bundle, self._start_offset_key)
 
@@ -328,6 +365,7 @@ class HistoricalScenarioRunner:
         self.forked = False
         self.finished = False
         self.bundle = None
+        self._fired_facts.clear()
         if self._on_mode_change:
             self._on_mode_change(False)
         if was_paused:
@@ -410,6 +448,7 @@ class HistoricalScenarioRunner:
                     for w_i, w in enumerate(self.bundle.get("wires") or [])
                     if int(w.get("bar_idx", 0)) < self.bar_idx
                 }
+                self._fired_facts.clear()
                 self.spot_index_usd = float(bars[self.bar_idx][1])
                 was_paused = self.paused
                 if self._on_session_reset is not None:
@@ -467,7 +506,9 @@ class HistoricalScenarioRunner:
                 _, o, h, l, c, _qv = bar
                 range_bps = int(round(((h - l) / max(0.01, o)) * 10_000.0))
 
-                # Fire any chronologically aligned Truman-anonymized historical wires on this bar
+                # Fire any chronologically aligned dual-track historical wires on this bar:
+                #   Track A (AI-blind): strictly anonymized `headline` -> C++ exchange -> NewsWireFormatter -> LLM
+                #   Track B (Human-only): real historical fact annotation -> Studio UI ONLY (NEVER enters AI prompts!)
                 for w_i, w in enumerate(self.bundle.get("wires") or []):
                     if self._jump_epoch != epoch or not self.active or self.paused:
                         break
@@ -478,6 +519,21 @@ class HistoricalScenarioRunner:
                                 await self._on_wire_inject(str(w["headline"]))
                             except OSError:
                                 break
+                        if not self.forked:
+                            fact_payload = {
+                                "scenario_id": str(self.bundle.get("id", "")),
+                                "bar_idx": int(w.get("bar_idx", cur_idx)),
+                                "rel_min": float(w.get("rel_min", 0.0)),
+                                "hist_clock": format_relative_hist_clock(float(w.get("rel_min", 0.0))),
+                                "utc_iso": str(w.get("utc_iso", "")),
+                                "stage": str(w.get("stage", "warn")),
+                                "headline": str(w.get("headline", "")),
+                                "fact_zh": str(w.get("fact_zh", "")),
+                                "fact_en": str(w.get("fact_en", "")),
+                            }
+                            self._fired_facts.append(fact_payload)
+                            if self._on_wire_fact:
+                                await self._on_wire_fact(fact_payload)
 
                 if self._jump_epoch != epoch or not self.active or self.paused:
                     continue
